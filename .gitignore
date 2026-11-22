@@ -2,3 +2,4 @@
 *.apk
 .hestia-rs/
 /.hestia-ffmpeg/
+/apks
