@@ -8,7 +8,7 @@ use hestia_core::appearance::{Appearance, LaunchStyle, PaletteRole, ThemePack, r
 use hestia_core::store::{AppearanceTheme, Store};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, StyledText, VecModel};
 
-use crate::{AppWindow, InstalledThemePack, PaletteOverride, Theme, ThemeStyle, VoltagePaths, theme_file};
+use crate::{AppWindow, InstalledThemePack, PaletteOverride, Theme, ThemeStyle, VoltageBurst, theme_file};
 
 const APPEARANCE_ERROR: i32 = -2;
 
@@ -252,7 +252,7 @@ pub(crate) fn install(ui: &AppWindow, data_dir: PathBuf, picker: theme_file::Pic
         let [r, g, b] = spectrum_rgb(phase, 0);
         Color::from_rgb_u8(r, g, b)
     });
-    ui.global::<Theme>().on_voltage_paths(voltage_paths);
+    ui.global::<Theme>().on_voltage_bursts(voltage_bursts);
     let saved = Store::open(&data_dir)
         .and_then(|store| store.load_appearance())
         .unwrap_or_else(|error| {
@@ -411,49 +411,91 @@ pub(crate) fn install(ui: &AppWindow, data_dir: PathBuf, picker: theme_file::Pic
     });
 }
 
-pub(crate) fn voltage_paths(width: f32, height: f32, radius: f32, tick: i32) -> VoltagePaths {
-    let radius = radius.min(width / 4.0).min(height / 4.0);
+pub(crate) fn voltage_bursts(width: f32, height: f32, radius: f32, tick: i32) -> ModelRc<VoltageBurst> {
+    if width <= 0.0 || height <= 0.0 {
+        return ModelRc::default();
+    }
+    let radius = radius.clamp(0.0, width.min(height) / 4.0);
     let perimeter = 2.0 * (width + height - 4.0 * radius) + std::f32::consts::TAU * radius;
-    if perimeter <= 0.0 {
-        return VoltagePaths::default();
-    }
-    let time = tick as f32 / 30.0;
-    let mut arc = String::new();
-    let mut forks = String::new();
-    for bolt in 0..2 {
-        let phase = bolt as f32 * 2.3;
-        let head = time * 220.0 + perimeter * bolt as f32 / 2.0;
-        let length = (perimeter * 0.27).min(164.0);
-        let point = |step: f32, reach: f32| {
-            let angle = step * 1.14 - time * 9.0 + phase;
-            // The hot strand and its branches cross from inside to outside
-            // the panel edge as they wind around it.
-            let bend = angle.sin() * 5.0 + (step * 2.7 + time * 18.0 + phase).sin() * 3.0;
-            edge_point(
-                width,
-                height,
-                radius,
-                (head - length * step / 16.0).rem_euclid(perimeter),
-                bend + reach,
-            )
+    let scale = (width.min(height) / 38.0).clamp(0.45, 1.0);
+    let panel = width.to_bits().rotate_left(13) ^ height.to_bits();
+    let mut bursts = Vec::new();
+    for (lane, period) in [41, 59, 83].into_iter().enumerate() {
+        let slot = tick.div_euclid(period) as u32;
+        let seed = slot.wrapping_mul(0x9e37_79b9) ^ (lane as u32 * 0x3cd9_1a5f) ^ panel;
+        let random = |n: u32| arc_unit(seed.wrapping_add(n * 0x0001_359b));
+        let start = if slot == 0 && lane == 0 {
+            0
+        } else {
+            (random(1) * (period - 14) as f32) as i32
         };
-        for step in 0..=16 {
-            let (x, y) = point(step as f32, 0.0);
-            let command = if step == 0 { 'M' } else { 'L' };
-            let _ = write!(arc, "{command}{x:.1} {y:.1} ");
+        let age = tick.rem_euclid(period) - start;
+        let life = 7 + (random(2) * 7.0) as i32;
+        if !(0..life).contains(&age) {
+            continue;
         }
-        for step in [2.0_f32, 6.0, 11.0] {
-            let reach = (step * 2.1 + time * 9.0 + phase).sin() * 12.0;
-            let (x1, y1) = point(step, 0.0);
-            let (x2, y2) = point(step + 0.8, reach);
-            let (x3, y3) = point(step + 2.2, reach * 0.65);
-            let _ = write!(forks, "M{x1:.1} {y1:.1} L{x2:.1} {y2:.1} L{x3:.1} {y3:.1} ");
+        // Each strike keeps its origin. Its tip snaps outward over the first
+        // few frames, then the whole channel cools and disappears.
+        let anchor = random(3) * perimeter;
+        let direction = if random(4) < 0.5 { -1.0 } else { 1.0 };
+        let reach = (12.0 + 12.0 * random(5)) * scale * if random(6) < 0.42 { -1.0 } else { 1.0 };
+        let span = (perimeter * 0.15).min(52.0) * (0.54 + 0.46 * random(7));
+        let grow = (0.62 + age as f32 * 0.19).min(1.0);
+        let origin = edge_point(width, height, radius, anchor, -1.0);
+        let tip = edge_point(
+            width,
+            height,
+            radius,
+            (anchor + direction * span * grow).rem_euclid(perimeter),
+            reach * grow,
+        );
+        let dx = tip.0 - origin.0;
+        let dy = tip.1 - origin.1;
+        let distance = dx.hypot(dy).max(1.0);
+        let normal = (-dy / distance, dx / distance);
+        let points: [(f32, f32); 10] = std::array::from_fn(|step| {
+            let portion = step as f32 / 9.0;
+            let kink = (random(10 + step as u32) - 0.5) * 15.0 * scale * (std::f32::consts::PI * portion).sin();
+            (
+                origin.0 + dx * portion + normal.0 * kink,
+                origin.1 + dy * portion + normal.1 * kink,
+            )
+        });
+        let trace = |points: &[(f32, f32)]| {
+            let (x, y) = points[0];
+            let mut path = String::new();
+            let _ = write!(path, "M{x:.1} {y:.1} ");
+            for (x, y) in &points[1..] {
+                let _ = write!(path, "L{x:.1} {y:.1} ");
+            }
+            path.into()
+        };
+        let mut branches = String::new();
+        for step in [3, 6] {
+            let (x, y) = points[step];
+            let wavering = random(23 + step as u32);
+            let fork = (if wavering < 0.5 { -1.0 } else { 1.0 }) * (6.0 + 10.0 * wavering) * scale;
+            let x2 = x + dx * 0.14 + normal.0 * fork * 0.48;
+            let y2 = y + dy * 0.14 + normal.1 * fork * 0.48;
+            let x3 = x + dx * 0.22 + normal.0 * fork;
+            let y3 = y + dy * 0.22 + normal.1 * fork;
+            let _ = write!(branches, "M{x:.1} {y:.1} L{x2:.1} {y2:.1} L{x3:.1} {y3:.1} ");
         }
+        let fade = 1.0 - age as f32 / life as f32;
+        bursts.push(VoltageBurst {
+            root_trace: trace(&points[..3]),
+            arc: trace(&points[2..]),
+            branches: branches.into(),
+            strength: fade * (0.72 + 0.28 * random(31 + (age / 2) as u32)),
+        });
     }
-    VoltagePaths {
-        arc: arc.into(),
-        forks: forks.into(),
-    }
+    model(bursts)
+}
+
+fn arc_unit(mut seed: u32) -> f32 {
+    seed = (seed ^ (seed >> 16)).wrapping_mul(0x7feb_352d);
+    seed = (seed ^ (seed >> 15)).wrapping_mul(0x846c_a68b);
+    ((seed ^ (seed >> 16)) & 0xffff) as f32 / 65_536.0
 }
 
 fn edge_point(width: f32, height: f32, radius: f32, mut distance: f32, offset: f32) -> (f32, f32) {
@@ -527,6 +569,33 @@ pub(crate) fn spectrum_heading(title: SharedString, phase: i32) -> StyledText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn electric_discharges_stay_anchored_and_leave_quiet_intervals() {
+        let sample = |tick| voltage_bursts(360.0, 132.0, 7.0, tick);
+        let origin = |burst: &VoltageBurst| {
+            burst
+                .root_trace
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let first = sample(0).row_data(0).unwrap();
+        let extending = sample(1).row_data(0).unwrap();
+        assert_eq!(origin(&first), origin(&extending));
+        assert_ne!(first.arc, extending.arc);
+
+        let mut origins = HashSet::new();
+        let mut was_quiet = false;
+        for tick in 0..250 {
+            let frame = sample(tick);
+            was_quiet |= frame.row_count() == 0;
+            origins.extend(frame.iter().map(|burst| origin(&burst)));
+        }
+        assert!(was_quiet);
+        assert!(origins.len() > 5);
+    }
 
     #[test]
     fn removing_a_pack_preserves_surviving_selection_and_changes_state_only_after_save() {

@@ -61,9 +61,11 @@ struct ThemePalette {
     scrim: color,
 }
 
-export struct VoltagePaths {
+export struct VoltageBurst {
+    root-trace: string,
     arc: string,
-    forks: string,
+    branches: string,
+    strength: float,
 }
 
 export struct PaletteOverride {
@@ -258,7 +260,7 @@ export global Theme {
     }
     pure callback spectrum-heading(string, int) -> styled-text;
     pure callback spectrum-color(int) -> color;
-    pure callback voltage-paths(float, float, float, int) -> VoltagePaths;
+    pure callback voltage-bursts(float, float, float, int) -> [VoltageBurst];
     out property <color> primary-fill: root.rainbow-effects ? #241334 : root.accent;
     out property <color> primary-hover: root.rainbow-effects ? #301b46 : root.accent-hover;
     out property <color> primary-pressed: root.rainbow-effects ? #1c102e : root.accent-pressed;
@@ -376,53 +378,67 @@ export component FrostGlints inherits Rectangle {
     }
 }
 
-// The strands wind in and out across the outline while following all four edges.
+// Short discharges start at separate points on the edge and fade independently.
 export component VoltageTrace inherits Rectangle {
     in property <length> corner-radius: Theme.radius;
     in property <length> phase-offset;
     in property <duration> clock: animation-tick();
     private property <int> tick: floor(mod(root.clock, 900000ms) / 33ms + root.phase-offset / 6px);
-    private property <VoltagePaths> strands: Theme.voltage-paths(root.width / 1px, root.height / 1px, root.corner-radius / 1px, root.tick);
+    private property <[VoltageBurst]> bursts: Theme.voltage-bursts(root.width / 1px, root.height / 1px, root.corner-radius / 1px, root.tick);
 
-    Path {
+    for burst in root.bursts: Rectangle {
         width: root.width;
         height: root.height;
-        viewbox-width: root.width / 1px;
-        viewbox-height: root.height / 1px;
-        fill: transparent;
-        stroke: #5375ff46;
-        stroke-width: 7px;
-        commands: root.strands.arc;
-    }
-    Path {
-        width: root.width;
-        height: root.height;
-        viewbox-width: root.width / 1px;
-        viewbox-height: root.height / 1px;
-        fill: transparent;
-        stroke: @linear-gradient(115deg, #58ddff, #99adff 52%, #60ddfe);
-        stroke-width: 3px;
-        commands: root.strands.arc;
-    }
-    Path {
-        width: root.width;
-        height: root.height;
-        viewbox-width: root.width / 1px;
-        viewbox-height: root.height / 1px;
-        fill: transparent;
-        stroke: #ecffff;
-        stroke-width: 1.15px;
-        commands: root.strands.arc;
-    }
-    Path {
-        width: root.width;
-        height: root.height;
-        viewbox-width: root.width / 1px;
-        viewbox-height: root.height / 1px;
-        fill: transparent;
-        stroke: @linear-gradient(145deg, #caffff, #777bffba);
-        stroke-width: 1.1px;
-        commands: root.strands.forks;
+        Path {
+            width: 100%;
+            height: 100%;
+            fill: transparent;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: #a7a4ff.with-alpha(0.46 * burst.strength);
+            stroke-width: 0.9px;
+            commands: burst.root-trace;
+        }
+        Path {
+            width: 100%;
+            height: 100%;
+            fill: transparent;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: #608dff.with-alpha(0.26 * burst.strength);
+            stroke-width: 4px;
+            commands: burst.arc;
+        }
+        Path {
+            width: 100%;
+            height: 100%;
+            fill: transparent;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: #76dfff.with-alpha(0.85 * burst.strength);
+            stroke-width: 1.9px;
+            commands: burst.arc;
+        }
+        Path {
+            width: 100%;
+            height: 100%;
+            fill: transparent;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: #effcff.with-alpha(burst.strength);
+            stroke-width: 0.8px;
+            commands: burst.arc;
+        }
+        Path {
+            width: 100%;
+            height: 100%;
+            fill: transparent;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: #addefc.with-alpha(0.75 * burst.strength);
+            stroke-width: 0.7px;
+            commands: burst.branches;
+        }
     }
 }
 
