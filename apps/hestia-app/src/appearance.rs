@@ -408,48 +408,74 @@ pub(crate) fn install(ui: &AppWindow, data_dir: PathBuf, picker: theme_file::Pic
 }
 
 pub(crate) fn voltage_paths(width: f32, height: f32, radius: f32, tick: i32) -> VoltagePaths {
-    let radius = radius.min(width / 4.0).min(height / 4.0);
-    let perimeter = 2.0 * (width + height - 4.0 * radius) + std::f32::consts::TAU * radius;
-    if perimeter <= 0.0 {
+    if width <= 0.0 || height <= 0.0 {
         return VoltagePaths::default();
     }
+    let radius = radius.clamp(0.0, width.min(height) / 4.0);
+    let perimeter = 2.0 * (width + height - 4.0 * radius) + std::f32::consts::TAU * radius;
     let time = tick as f32 / 30.0;
     let mut arc = String::new();
+    let mut rear = String::new();
     let mut forks = String::new();
-    for bolt in 0..2 {
-        let phase = bolt as f32 * 2.3;
-        let head = time * 220.0 + perimeter * bolt as f32 / 2.0;
-        let length = (perimeter * 0.27).min(164.0);
-        let point = |step: f32, reach: f32| {
-            let angle = step * 1.14 - time * 9.0 + phase;
-            // The hot strand and its branches cross from inside to outside
-            // the panel edge as they wind around it.
-            let bend = angle.sin() * 5.0 + (step * 2.7 + time * 18.0 + phase).sin() * 3.0;
-            edge_point(
-                width,
-                height,
-                radius,
-                (head - length * step / 16.0).rem_euclid(perimeter),
-                bend + reach,
-            )
+    let depth_scale = (height.min(width) / 30.0).clamp(0.45, 1.0);
+    for bolt in 0..2u32 {
+        let seed = 101 * bolt;
+        let base_speed = 62.0 + 14.0 * bolt as f32;
+        let head = time * base_speed + perimeter * bolt as f32 * 0.5 + 9.0 * arc_noise(seed, time * 0.62);
+        let length = (perimeter * 0.21).min(78.0) * (0.86 + 0.14 * arc_noise(seed + 1, time * 0.9));
+        let point = |step: u32, back: f32, reach: f32| {
+            let time_phase = time * 1.5 + bolt as f32 * 2.2;
+            // Project a winding strand around the edge. The facing segments
+            // are brighter, while the far side sits below the panel outline.
+            let angle = step as f32 * 0.58 - time_phase;
+            let bend = 3.8 * angle.sin() + 2.4 * arc_noise(seed + 10 + step, time * 2.1);
+            let distance = (head - length * (step as f32 + back) / 12.0).rem_euclid(perimeter);
+            let (x, y) = edge_point(width, height, radius, distance, (bend + reach) * depth_scale);
+            (x, y, angle.cos())
         };
-        for step in 0..=16 {
-            let (x, y) = point(step as f32, 0.0);
-            let command = if step == 0 { 'M' } else { 'L' };
-            let _ = write!(arc, "{command}{x:.1} {y:.1} ");
+        let mut previous = point(0, 0.0, 0.0);
+        let mut previous_front = None;
+        for step in 1..=12 {
+            let (x, y, depth) = point(step, 0.0, 0.0);
+            let (px, py, previous_depth) = previous;
+            let front = depth + previous_depth >= 0.0;
+            let path = if front { &mut arc } else { &mut rear };
+            if previous_front != Some(front) {
+                let _ = write!(path, "M{px:.1} {py:.1} ");
+            }
+            let _ = write!(path, "L{x:.1} {y:.1} ");
+            previous_front = Some(front);
+            previous = (x, y, depth);
         }
-        for step in [2.0_f32, 6.0, 11.0] {
-            let reach = (step * 2.1 + time * 9.0 + phase).sin() * 12.0;
-            let (x1, y1) = point(step, 0.0);
-            let (x2, y2) = point(step + 0.8, reach);
-            let (x3, y3) = point(step + 2.2, reach * 0.65);
-            let _ = write!(forks, "M{x1:.1} {y1:.1} L{x2:.1} {y2:.1} L{x3:.1} {y3:.1} ");
+        for step in [2, 6, 10] {
+            let (x, y, depth) = point(step, 0.0, 0.0);
+            if depth > 0.1 {
+                let reach = 7.0 * arc_noise(seed + 50 + step, time * 1.4);
+                let (x2, y2, _) = point(step, 0.65, reach * 0.55);
+                let (x3, y3, _) = point(step, 1.8, reach);
+                let _ = write!(forks, "M{x:.1} {y:.1} L{x2:.1} {y2:.1} L{x3:.1} {y3:.1} ");
+            }
         }
     }
     VoltagePaths {
         arc: arc.into(),
+        rear: rear.into(),
         forks: forks.into(),
     }
+}
+
+fn arc_noise(seed: u32, time: f32) -> f32 {
+    let sample = |cell: i32| {
+        let mut bits = (cell as u32).wrapping_add(seed.wrapping_mul(0x9e37_79b9));
+        bits = (bits ^ (bits >> 16)).wrapping_mul(0x7feb_352d);
+        bits = (bits ^ (bits >> 15)).wrapping_mul(0x846c_a68b);
+        ((bits ^ (bits >> 16)) & 0xffff) as f32 / 32_767.5 - 1.0
+    };
+    let cell = time.floor();
+    let fraction = time - cell;
+    let weight = fraction * fraction * (3.0 - 2.0 * fraction);
+    let first = sample(cell as i32);
+    first + (sample(cell as i32 + 1) - first) * weight
 }
 
 fn edge_point(width: f32, height: f32, radius: f32, mut distance: f32, offset: f32) -> (f32, f32) {
