@@ -63,6 +63,7 @@ struct ThemePalette {
 
 export struct VoltagePaths {
     arc: string,
+    rear: string,
     forks: string,
 }
 
@@ -376,7 +377,7 @@ export component FrostGlints inherits Rectangle {
     }
 }
 
-// The strands wind in and out across the outline while following all four edges.
+// Dimmer segments complete the turns behind the brighter front of the strand.
 export component VoltageTrace inherits Rectangle {
     in property <length> corner-radius: Theme.radius;
     in property <length> phase-offset;
@@ -390,8 +391,18 @@ export component VoltageTrace inherits Rectangle {
         viewbox-width: root.width / 1px;
         viewbox-height: root.height / 1px;
         fill: transparent;
-        stroke: #5375ff46;
-        stroke-width: 7px;
+        stroke: #899bff90;
+        stroke-width: 0.9px;
+        commands: root.strands.rear;
+    }
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        fill: transparent;
+        stroke: #568aff36;
+        stroke-width: 4px;
         commands: root.strands.arc;
     }
     Path {
@@ -400,8 +411,8 @@ export component VoltageTrace inherits Rectangle {
         viewbox-width: root.width / 1px;
         viewbox-height: root.height / 1px;
         fill: transparent;
-        stroke: @linear-gradient(115deg, #58ddff, #99adff 52%, #60ddfe);
-        stroke-width: 3px;
+        stroke: @linear-gradient(115deg, #62d9ff, #9cafff 52%, #6be2ff);
+        stroke-width: 1.9px;
         commands: root.strands.arc;
     }
     Path {
@@ -410,8 +421,8 @@ export component VoltageTrace inherits Rectangle {
         viewbox-width: root.width / 1px;
         viewbox-height: root.height / 1px;
         fill: transparent;
-        stroke: #ecffff;
-        stroke-width: 1.15px;
+        stroke: #f1fcff;
+        stroke-width: 0.85px;
         commands: root.strands.arc;
     }
     Path {
@@ -420,8 +431,8 @@ export component VoltageTrace inherits Rectangle {
         viewbox-width: root.width / 1px;
         viewbox-height: root.height / 1px;
         fill: transparent;
-        stroke: @linear-gradient(145deg, #caffff, #777bffba);
-        stroke-width: 1.1px;
+        stroke: @linear-gradient(145deg, #c2f7ffd9, #818bffa0);
+        stroke-width: 0.75px;
         commands: root.strands.forks;
     }
 }
