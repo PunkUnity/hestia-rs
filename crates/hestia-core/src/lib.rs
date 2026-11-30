@@ -650,6 +650,10 @@ pub struct DeviceInfo {
     pub display_width: u32,
     pub display_height: u32,
     pub refresh_rate: u32,
+    /// A decoder here can show 10-bit video, which HDR needs. No decoder
+    /// backend does yet, so it defaults to false; a front end sets it once
+    /// one decodes HEVC Main10 or AV1 10-bit.
+    pub ten_bit_video: bool,
 }
 
 impl Default for DeviceInfo {
@@ -669,6 +673,7 @@ impl Default for DeviceInfo {
             display_width: 1920,
             display_height: 1080,
             refresh_rate: 60,
+            ten_bit_video: false,
         }
     }
 }
@@ -1436,6 +1441,15 @@ impl HestiaClient {
             AudioLayout::Surround51 => AudioConfig::Surround51,
             AudioLayout::Surround71 => AudioConfig::Surround71,
         };
+        // HDR needs a decoder that shows 10-bit video. Without one, asking
+        // the host for HDR only gets an HDR display prepared and then an SDR
+        // stream negotiated from the 8-bit formats offered, which a host that
+        // captures the HDR display refuses: the stream ends at once.
+        let mut settings = settings;
+        if settings.hdr && !device.ten_bit_video {
+            warn!("HDR is on, but no decoder here shows 10-bit video yet; asking {} for SDR", record.name);
+            settings.hdr = false;
+        }
         request.hdr = settings.hdr;
         request.virtual_display = settings.virtual_display && server_info.virtual_display_capable;
         if settings.scale_factor != 100 {
