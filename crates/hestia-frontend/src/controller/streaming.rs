@@ -816,6 +816,9 @@ impl Controller {
                 ui.set_screen(Screen::Stream);
                 revealed.store(true, Ordering::Relaxed);
                 platform::set_gamepads_streaming(true);
+                if launch.hdr_fallback {
+                    self.toast(super::launch::HDR_FALLBACK_NOTICE);
+                }
             }
             LaunchStatus::TimedOut => {
                 self.end_stream(

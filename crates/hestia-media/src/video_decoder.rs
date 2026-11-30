@@ -92,14 +92,17 @@ pub fn decoder_with(colorimetry: Colorimetry, hardware: bool) -> Result<DecoderC
 /// Constructs the MediaCodec choice from components already matched to the
 /// requested stream mode by Android's codec discovery API.
 #[cfg(target_os = "android")]
+/// `ten_bit`: codecs whose decoder shows HDR10 on this display, offered as
+/// 10-bit when the stream uses direct video.
 pub fn probe_android_decoder(
     colorimetry: Colorimetry,
     candidates: Vec<(crate::VideoCodec, String)>,
     output: Option<Arc<GpuOutput>>,
     balanced_pacing: bool,
+    ten_bit: Vec<crate::VideoCodec>,
 ) -> Option<DecoderChoice> {
     MediaCodecDecoder::with_components(colorimetry, candidates, output)
-        .map(|decoder| mediacodec_choice(decoder.with_balanced_pacing(balanced_pacing)))
+        .map(|decoder| mediacodec_choice(decoder.with_balanced_pacing(balanced_pacing).with_ten_bit(ten_bit)))
 }
 
 #[cfg(target_os = "android")]
@@ -109,7 +112,7 @@ pub fn decoder_with_android_capabilities(
     output: Option<Arc<GpuOutput>>,
 ) -> Result<DecoderChoice, String> {
     select_decoder(colorimetry, true, |colorimetry| {
-        probe_android_decoder(colorimetry, candidates, output, false)
+        probe_android_decoder(colorimetry, candidates, output, false, Vec::new())
     })
 }
 

@@ -4,15 +4,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use hestia_core::StreamSettings;
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
-use hestia_media::{AudioFormat, AudioSink};
+use hestia_media::{AudioFormat, AudioSink, VideoFormat};
 
 const MINIMUM_DISPLAY: Duration = Duration::from_secs(2);
+pub(super) const HDR_FALLBACK_NOTICE: &str = "HDR is unavailable with this decoder. Streaming in SDR.";
 
 #[derive(Clone, Copy)]
 pub(super) struct Launch {
     pub seq: u64,
     pub shown_at: Instant,
+    pub hdr_fallback: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -23,6 +26,13 @@ pub(super) enum LaunchStatus {
 }
 
 impl Launch {
+    pub fn apply_decoder_hdr_limit(&mut self, settings: &mut StreamSettings, formats: &[VideoFormat]) {
+        self.hdr_fallback = settings.hdr && !formats.iter().any(|format| format.ten_bit);
+        if self.hdr_fallback {
+            settings.hdr = false;
+        }
+    }
+
     pub fn status(self, now: Instant, connected: Instant, picture_ready: bool) -> LaunchStatus {
         let minimum_left = MINIMUM_DISPLAY.saturating_sub(now.duration_since(self.shown_at));
         if !minimum_left.is_zero() {
@@ -75,6 +85,7 @@ mod tests {
         let launch = Launch {
             seq: 1,
             shown_at: start,
+            hdr_fallback: false,
         };
         let early = start + Duration::from_millis(450);
         assert_eq!(
@@ -92,5 +103,36 @@ mod tests {
             launch.status(late + FIRST_DATA_TIMEOUT, late, false),
             LaunchStatus::TimedOut
         );
+    }
+
+    #[test]
+    fn only_request_hdr_from_the_host_when_the_decoder_offers_ten_bit() {
+        const SDR: VideoFormat = VideoFormat {
+            codec: hestia_media::VideoCodec::Hevc,
+            ten_bit: false,
+            yuv444: false,
+        };
+        let hdr = VideoFormat { ten_bit: true, ..SDR };
+        let mut settings = StreamSettings {
+            hdr: true,
+            ..Default::default()
+        };
+        let mut launch = Launch {
+            seq: 1,
+            shown_at: Instant::now(),
+            hdr_fallback: false,
+        };
+
+        launch.apply_decoder_hdr_limit(&mut settings, &[SDR, hdr]);
+        assert!(settings.hdr);
+        assert!(!launch.hdr_fallback);
+
+        launch.apply_decoder_hdr_limit(&mut settings, &[SDR]);
+        assert!(!settings.hdr);
+        assert!(launch.hdr_fallback);
+
+        launch.apply_decoder_hdr_limit(&mut settings, &[SDR]);
+        assert!(!settings.hdr);
+        assert!(!launch.hdr_fallback);
     }
 }

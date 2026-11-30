@@ -62,6 +62,10 @@ fn monotonic_ns() -> i64 {
 const COLOR_YUV420_PLANAR: i32 = 19;
 const COLOR_YUV420_PACKED_PLANAR: i32 = 20;
 const COLOR_YUV420_SEMI_PLANAR: i32 = 21;
+// MediaFormat colour keys (android.media.MediaFormat COLOR_*).
+const COLOR_STANDARD_BT2020: i32 = 6;
+const COLOR_TRANSFER_ST2084: i32 = 6;
+const COLOR_RANGE_LIMITED: i32 = 2;
 const COLOR_YUV420_PACKED_SEMI_PLANAR: i32 = 39;
 const COLOR_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
 /// Qualcomm's NV12 with 128-byte rows and 32-row planes.
@@ -144,6 +148,10 @@ impl Drop for Running {
 pub struct MediaCodecDecoder {
     colorimetry: Colorimetry,
     components: Vec<(VideoCodec, Option<String>)>,
+    /// Codecs whose decoder shows 10-bit HDR10 on this display. Offered as
+    /// 10-bit only with direct video, the one output that hands the decoded
+    /// picture to the system compositor as it is.
+    ten_bit: Vec<VideoCodec>,
     running: Option<Running>,
     /// What `configure` was asked for, to restart the codec differently.
     config: Option<(VideoFormat, u32, u32, u32)>,
@@ -193,6 +201,7 @@ impl MediaCodecDecoder {
         (!components.is_empty()).then_some(Self {
             colorimetry,
             components,
+            ten_bit: Vec::new(),
             running: None,
             config: None,
             last_output: None,
@@ -207,6 +216,16 @@ impl MediaCodecDecoder {
         })
     }
 
+    /// Offer `codecs` as 10-bit too (HDR10 through direct video).
+    pub(crate) fn with_ten_bit(mut self, codecs: Vec<VideoCodec>) -> Self {
+        self.ten_bit = codecs;
+        self
+    }
+
+    fn decodes_ten_bit(&self, codec: VideoCodec) -> bool {
+        crate::direct_video::wanted() && self.ten_bit.contains(&codec)
+    }
+
     pub(crate) fn with_balanced_pacing(mut self, enabled: bool) -> Self {
         self.balanced_pacing = enabled;
         self
@@ -217,14 +236,22 @@ impl MediaCodecDecoder {
         if cfg!(feature = "openh264") && !codecs.contains(&VideoCodec::H264) {
             codecs.push(VideoCodec::H264);
         }
-        codecs
-            .into_iter()
-            .map(|codec| VideoFormat {
+        // 10-bit first: a stream that asks for HDR takes the first match.
+        let mut formats: Vec<_> = codecs
+            .iter()
+            .filter(|&&codec| self.decodes_ten_bit(codec))
+            .map(|&codec| VideoFormat {
                 codec,
-                ten_bit: false,
+                ten_bit: true,
                 yuv444: false,
             })
-            .collect()
+            .collect();
+        formats.extend(codecs.into_iter().map(|codec| VideoFormat {
+            codec,
+            ten_bit: false,
+            yuv444: false,
+        }));
+        formats
     }
 
     fn start(
@@ -237,6 +264,9 @@ impl MediaCodecDecoder {
         component: Option<&str>,
     ) -> Result<Running, String> {
         let mime = mime(format.codec).ok_or("not a MediaCodec format")?;
+        if format.ten_bit && output != Output::Direct {
+            return Err(format!("10-bit {mime} is shown through direct video only"));
+        }
         let create_codec = || {
             match component {
                 Some(name) => MediaCodec::from_codec_name(name),
@@ -274,6 +304,15 @@ impl MediaCodecDecoder {
         };
         let media = |color: Option<i32>| {
             let mut media = Self::media_format(mime, w, h, fps);
+            if format.ten_bit {
+                // HDR10 as Hermes sends it: BT.2020 primaries, the PQ curve,
+                // limited range. The stream's own colour description says the
+                // same; stating it lets the codec tag its output buffers for
+                // the compositor before the first frame.
+                media.set_i32("color-standard", COLOR_STANDARD_BT2020);
+                media.set_i32("color-transfer", COLOR_TRANSFER_ST2084);
+                media.set_i32("color-range", COLOR_RANGE_LIMITED);
+            }
             if let Some(color) = color {
                 media.set_i32("color-format", color);
             }
@@ -851,7 +890,7 @@ impl FrameDecoder for MediaCodecDecoder {
     }
 
     fn supports(&self, format: VideoFormat) -> bool {
-        !format.ten_bit
+        (!format.ten_bit || self.decodes_ten_bit(format.codec))
             && !format.yuv444
             && (self.components.iter().any(|(codec, _)| *codec == format.codec)
                 || (cfg!(feature = "openh264") && format.codec == VideoCodec::H264))

@@ -85,11 +85,18 @@ impl StreamVideo {
                         log::warn!("could not check Android video decoders: {e}");
                         Vec::new()
                     });
+                // HDR goes through direct video only; ask Java only then.
+                let ten_bit = if settings.hdr && settings.direct_video {
+                    crate::platform::hdr10_codecs(&candidates)
+                } else {
+                    Vec::new()
+                };
                 probe_android_decoder(
                     colorimetry,
                     candidates,
                     gpu.clone(),
                     settings.frame_pacing == hestia_core::FramePacing::Balanced,
+                    ten_bit,
                 )
             },
             // Android's renderer draws hardware buffers only: OpenH264

@@ -884,9 +884,10 @@ impl Controller {
             ui.set_session_lines(lines(&["Starting on the host…"]));
             ui.set_session_busy(true);
             ui.set_screen(Screen::Launching);
-            let launch = launch::Launch {
+            let mut launch = launch::Launch {
                 seq,
                 shown_at: std::time::Instant::now(),
+                hdr_fallback: false,
             };
 
             // This display, landscape (streams are), else the window.
@@ -945,6 +946,12 @@ impl Controller {
                 let launched = decoder.and_then(|decoder| {
                     if !c.launch_current(seq) {
                         return Err("cancelled".into());
+                    }
+                    // Prepare and negotiate the same dynamic range. A decoder
+                    // that only offers SDR must not trigger an HDR display.
+                    launch.apply_decoder_hdr_limit(&mut settings, &decoder.decoder.1);
+                    if launch.hdr_fallback {
+                        report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
                     }
                     let host_modes = c
                         .state()

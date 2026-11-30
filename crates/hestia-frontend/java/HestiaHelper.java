@@ -64,6 +64,58 @@ public final class HestiaHelper {
     static native void nativeVideoSurface(Surface surface);
 
     /** A regular decoder that can accept the requested stream mode. */
+    /**
+     * Whether the named decoder lists an HDR10 profile for {@code mime}: HEVC
+     * Main 10 HDR10 or AV1 Main 10 HDR10 (HDR10+ included). The profile
+     * values are the platform's, written out so AV1's (API 29) compile into
+     * the older API levels the app still runs on.
+     */
+    public static boolean decoderSupportsHdr10(String name, String mime) {
+        final int hevcMain10Hdr10 = 0x1000;     // HEVCProfileMain10HDR10
+        final int hevcMain10Hdr10Plus = 0x2000; // HEVCProfileMain10HDR10Plus
+        final int av1Main10Hdr10 = 0x1000;      // AV1ProfileMain10HDR10
+        final int av1Main10Hdr10Plus = 0x2000;  // AV1ProfileMain10HDR10Plus
+        boolean hevc = "video/hevc".equalsIgnoreCase(mime);
+        boolean av1 = "video/av01".equalsIgnoreCase(mime);
+        if (!hevc && !av1) {
+            return false;
+        }
+        for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (codec.isEncoder() || !codec.getName().equals(name)) {
+                continue;
+            }
+            try {
+                for (MediaCodecInfo.CodecProfileLevel level : codec.getCapabilitiesForType(mime).profileLevels) {
+                    if ((hevc && (level.profile == hevcMain10Hdr10 || level.profile == hevcMain10Hdr10Plus))
+                            || (av1 && (level.profile == av1Main10Hdr10 || level.profile == av1Main10Hdr10Plus))) {
+                        return true;
+                    }
+                }
+            } catch (IllegalArgumentException ignored) {
+                // The decoder does not handle this type after all.
+            }
+        }
+        return false;
+    }
+
+    /** Whether the activity's display shows HDR10 (API 24+). */
+    public static boolean displaySupportsHdr10(Activity activity) {
+        if (Build.VERSION.SDK_INT < 24) {
+            return false;
+        }
+        android.view.Display display = activity.getWindowManager().getDefaultDisplay();
+        android.view.Display.HdrCapabilities caps = display == null ? null : display.getHdrCapabilities();
+        if (caps == null) {
+            return false;
+        }
+        for (int type : caps.getSupportedHdrTypes()) {
+            if (type == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static String findVideoDecoder(String mime, int width, int height, int fps) {
         for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (codec.isEncoder()) {
