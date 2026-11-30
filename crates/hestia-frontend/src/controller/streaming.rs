@@ -738,6 +738,8 @@ impl Controller {
         if clipboard && launched.settings.clipboard_sync {
             self.start_clipboard_sync(generation, clipboard_host);
         }
+        let overrides = launched.hermes_setting_overrides();
+        let settings_notice = (!overrides.is_empty()).then(|| format!("Hermes · {}", overrides.join(" · ")));
         let c = self.clone();
         self.ui(move |ui| {
             if !c.stream_is(generation) {
@@ -754,7 +756,7 @@ impl Controller {
             ui.set_stream_mouse_capture(false);
             ui.set_pointer_capture(false);
             ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
-            c.await_launch_picture(ui, generation, connected);
+            c.await_launch_picture(ui, generation, connected, settings_notice);
         });
         if pad && view.0 > 0.0 {
             self.push_pad_view();
@@ -779,7 +781,13 @@ impl Controller {
         }
     }
 
-    fn await_launch_picture(self: &Shared, ui: &dyn View, generation: u64, connected: Instant) {
+    fn await_launch_picture(
+        self: &Shared,
+        ui: &dyn View,
+        generation: u64,
+        connected: Instant,
+        settings_notice: Option<String>,
+    ) {
         let (launch, ready, revealed) = {
             let guard = self.active_stream();
             let Some(active) = guard.as_ref().filter(|a| a.generation == generation) else {
@@ -804,7 +812,9 @@ impl Controller {
         match launch.status(Instant::now(), connected, ready) {
             LaunchStatus::Wait(delay) => {
                 let c = self.clone();
-                self.ui_after(delay, move |ui| c.await_launch_picture(ui, generation, connected));
+                self.ui_after(delay, move |ui| {
+                    c.await_launch_picture(ui, generation, connected, settings_notice)
+                });
             }
             LaunchStatus::Reveal => {
                 self.finish_launch(launch.seq);
@@ -812,6 +822,9 @@ impl Controller {
                 ui.set_screen(Screen::Stream);
                 revealed.store(true, Ordering::Relaxed);
                 platform::set_gamepads_streaming(true);
+                if let Some(notice) = settings_notice {
+                    self.toast(notice);
+                }
             }
             LaunchStatus::TimedOut => {
                 self.end_stream(

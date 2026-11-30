@@ -151,6 +151,50 @@ pub struct SessionPrepareResponse {
     pub session_id: String,
     pub virtual_display: PreparedDisplay,
     pub warnings: Vec<String>,
+    #[serde(deserialize_with = "optional_setting", skip_serializing_if = "Option::is_none")]
+    pub settings: Option<PreparedSettings>,
+}
+
+/// Settings selected by Hermes for this preparation. Older hosts omit them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreparedSettings {
+    #[serde(deserialize_with = "optional_setting")]
+    pub virtual_display: Option<SettingDecision<bool>>,
+    #[serde(deserialize_with = "optional_setting")]
+    pub scale_factor: Option<SettingDecision<u32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingDecision<T> {
+    pub requested: T,
+    pub effective: T,
+    #[serde(default)]
+    pub source: SettingSource,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingSource {
+    Client,
+    AppForced,
+    App,
+    HostDefault,
+    Headless,
+    IsolatedSession,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+// A malformed optional decision must not invalidate an accepted preparation.
+fn optional_setting<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -258,6 +302,34 @@ mod tests {
         )
         .unwrap();
         assert!(!caps.is_compatible());
+    }
+
+    #[test]
+    fn prepare_settings_keep_the_valid_decision_and_ignore_bad_optional_data() {
+        let response: SessionPrepareResponse = serde_json::from_str(
+            r#"{"ok":true,"session_id":"abc","settings":{
+                "virtual_display":{"requested":false,"effective":true,"source":"future_policy"},
+                "scale_factor":{"requested":"bad","effective":75,"source":"app_forced"}
+            }}"#,
+        )
+        .unwrap();
+        let settings = response.settings.unwrap();
+        let display = settings.virtual_display.unwrap();
+        assert!(!display.requested);
+        assert!(display.effective);
+        assert!(matches!(display.source, SettingSource::Unknown));
+        assert!(settings.scale_factor.is_none());
+
+        for json in [
+            r#"{"ok":true,"session_id":"abc"}"#,
+            r#"{"ok":true,"session_id":"abc","settings":null}"#,
+            r#"{"ok":true,"session_id":"abc","settings":false}"#,
+        ] {
+            let response: SessionPrepareResponse = serde_json::from_str(json).unwrap();
+            assert!(response.ok);
+            assert_eq!(response.session_id, "abc");
+            assert!(response.settings.is_none());
+        }
     }
 }
 

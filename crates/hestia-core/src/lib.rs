@@ -471,6 +471,47 @@ fn release_hermes_session(client: &NvHttpClient) {
 }
 
 impl LaunchedSession {
+    /// Explains differences between the requested and effective Hermes settings.
+    pub fn hermes_setting_overrides(&self) -> Vec<String> {
+        use hestia_api::SettingSource;
+
+        let Some(settings) = self.prepared.as_ref().and_then(|p| p.settings.as_ref()) else {
+            return Vec::new();
+        };
+        let reason = |source| match source {
+            SettingSource::Client => "the client setting",
+            SettingSource::AppForced => "forced by the host app",
+            SettingSource::App => "the host app setting",
+            SettingSource::HostDefault => "the host default",
+            SettingSource::Headless => "the host is headless",
+            SettingSource::IsolatedSession => "the app runs in an isolated session",
+            SettingSource::Unknown => "set by Hermes",
+        };
+        let on_off = |enabled| if enabled { "on" } else { "off" };
+        let mut overrides = Vec::new();
+        if let Some(display) = &settings.virtual_display
+            && display.requested != display.effective
+        {
+            overrides.push(format!(
+                "Virtual display {} → {} ({})",
+                on_off(display.requested),
+                on_off(display.effective),
+                reason(display.source),
+            ));
+        }
+        if let Some(scale) = &settings.scale_factor
+            && scale.requested != scale.effective
+        {
+            overrides.push(format!(
+                "Resolution scale {}% → {}% ({})",
+                scale.requested,
+                scale.effective,
+                reason(scale.source),
+            ));
+        }
+        overrides
+    }
+
     /// Adds what was asked for and what `/launch` (and Hermes session
     /// preparation) answered to a session report.
     pub fn add_to_report(&self, r: &mut report::StreamReport) {
@@ -513,6 +554,9 @@ impl LaunchedSession {
                 );
                 for w in &p.warnings {
                     r.field("Launch", "Hermes warning", w);
+                }
+                for setting in self.hermes_setting_overrides() {
+                    r.field("Launch", "Hermes override", setting);
                 }
             }
             None => match &self.prepare_error {
@@ -1730,6 +1774,36 @@ mod tests {
             ..caps
         };
         assert!(session_prepare_capabilities(Ok(compatible)).unwrap().is_some());
+    }
+
+    #[test]
+    fn launch_reports_only_effective_hermes_setting_changes() {
+        use hestia_api::{PreparedSettings, SettingDecision, SettingSource};
+
+        let mut launch = session("rtspenc://192.168.1.20:48010", CodecPreference::Auto);
+        assert!(launch.hermes_setting_overrides().is_empty());
+        launch.prepared = Some(SessionPrepareResponse {
+            settings: Some(PreparedSettings {
+                virtual_display: Some(SettingDecision {
+                    requested: false,
+                    effective: true,
+                    source: SettingSource::IsolatedSession,
+                }),
+                scale_factor: Some(SettingDecision {
+                    requested: 100,
+                    effective: 100,
+                    source: SettingSource::Client,
+                }),
+            }),
+            ..Default::default()
+        });
+        let expected = "Virtual display off → on (the app runs in an isolated session)";
+        assert_eq!(launch.hermes_setting_overrides(), [expected]);
+        let mut report = report::StreamReport::new("Desktop", 0);
+        launch.add_to_report(&mut report);
+        let rendered = report.render();
+        assert!(rendered.contains(expected));
+        assert!(!rendered.contains("Resolution scale"));
     }
 
     const H264: VideoFormat = VideoFormat {
