@@ -639,12 +639,16 @@ impl Controller {
         {
             hestia_media::direct_video::set_wanted(direct);
         }
+        let (width, height) = (config.width, config.height);
+        let scale = launched.settings.video_scale;
         if direct {
-            platform::set_direct_video(true, config.width, config.height, config.fps);
+            platform::set_direct_video(true, width, height, config.fps, scale);
         }
         self.ui(move |ui| {
             ui.clear_video();
             ui.set_stream_direct_video(direct);
+            ui.set_stream_source_size(width, height);
+            ui.set_stream_video_scale(scale.index());
             ui.set_stream_status("Waiting for video…".into());
         });
         // The counting playback sink, held silent until the reveal.
@@ -769,7 +773,7 @@ impl Controller {
     fn stop_direct_video() {
         #[cfg(target_os = "android")]
         hestia_media::direct_video::set_wanted(false);
-        platform::set_direct_video(false, 0, 0, 0);
+        platform::set_direct_video(false, 0, 0, 0, hestia_core::VideoScale::Fit);
     }
 
     pub(super) fn stop_launch_stream(self: &Shared, seq: u64) {

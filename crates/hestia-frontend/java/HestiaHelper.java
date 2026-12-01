@@ -519,13 +519,13 @@ public final class HestiaHelper {
     /**
      * Direct video on: a SurfaceView behind the native window, which the
      * decoder renders to and the system composes itself (often as a
-     * hardware overlay), sized to the stream's aspect ratio and centred.
+     * hardware overlay), centred in the window at the selected picture scale.
      * The window becomes translucent so the UI drawn over it can leave the
      * stream area clear. Off: the view is removed (its surface is destroyed,
      * which tells the decoder through nativeVideoSurface(null)).
      */
     public static void setDirectVideo(final Activity activity, final boolean on,
-            final int width, final int height, final int fps) {
+            final int width, final int height, final int fps, final int scale) {
         activity.runOnUiThread(() -> {
             if (sVideoView != null) {
                 ViewGroup parent = (ViewGroup) sVideoView.getParent();
@@ -538,7 +538,7 @@ public final class HestiaHelper {
                 return;
             }
             activity.getWindow().setFormat(PixelFormat.TRANSLUCENT);
-            VideoView view = new VideoView(activity, width, height, fps);
+            VideoView view = new VideoView(activity, width, height, fps, scale);
             sVideoView = view;
             activity.addContentView(view, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
@@ -546,30 +546,55 @@ public final class HestiaHelper {
         });
     }
 
-    /** The stream's surface: the largest rectangle of its aspect ratio that fits. */
+    public static void setDirectVideoScale(final Activity activity, final int scale) {
+        activity.runOnUiThread(() -> {
+            if (sVideoView != null && sVideoView.getContext() == activity) {
+                sVideoView.setVideoScale(scale);
+            }
+        });
+    }
+
+    /** The stream's surface, measured using the client's selected picture scale. */
     static final class VideoView extends SurfaceView implements SurfaceHolder.Callback {
+        // VideoScale indices from hestia-core. Fit is the default.
+        private static final int FILL = 1;
+        private static final int STRETCH = 2;
         private final int videoWidth;
         private final int videoHeight;
         private final int fps;
+        private int scale;
 
-        VideoView(Context context, int width, int height, int fps) {
+        VideoView(Context context, int width, int height, int fps, int scale) {
             super(context);
             this.videoWidth = Math.max(width, 1);
             this.videoHeight = Math.max(height, 1);
             this.fps = fps;
+            this.scale = scale;
             setFocusable(false);
             setZOrderOnTop(false);
             getHolder().addCallback(this);
+        }
+
+        void setVideoScale(int scale) {
+            if (this.scale != scale) {
+                this.scale = scale;
+                requestLayout();
+            }
         }
 
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
             int w = MeasureSpec.getSize(widthSpec);
             int h = MeasureSpec.getSize(heightSpec);
-            if ((long) w * videoHeight > (long) h * videoWidth) {
-                w = (int) ((long) h * videoWidth / videoHeight);
-            } else {
-                h = (int) ((long) w * videoHeight / videoWidth);
+            if (scale != STRETCH) {
+                boolean windowIsWider = (long) w * videoHeight > (long) h * videoWidth;
+                // Fill lets the centred surface extend past the window edges.
+                boolean matchHeight = scale == FILL ? !windowIsWider : windowIsWider;
+                if (matchHeight) {
+                    w = (int) ((long) h * videoWidth / videoHeight);
+                } else {
+                    h = (int) ((long) w * videoHeight / videoWidth);
+                }
             }
             setMeasuredDimension(w, h);
         }

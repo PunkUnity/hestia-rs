@@ -385,6 +385,10 @@ impl View for SlintView<'_> {
     fn set_stream_direct_video(&self, on: bool) {
         self.0.set_stream_direct_video(on);
     }
+    fn set_stream_source_size(&self, width: u32, height: u32) {
+        self.0.set_stream_source_width(width as i32);
+        self.0.set_stream_source_height(height as i32);
+    }
     fn set_stream_show_stats(&self, on: bool) {
         self.0.set_stream_show_stats(on);
     }
@@ -448,6 +452,9 @@ impl View for SlintView<'_> {
     }
     fn set_stream_video_scale(&self, scale: i32) {
         self.0.set_stream_video_scale(scale);
+    }
+    fn stream_video_scale(&self) -> Option<i32> {
+        Some(self.0.get_stream_video_scale())
     }
     fn set_stream_mouse_capture(&self, on: bool) {
         self.0.set_stream_mouse_capture(on);

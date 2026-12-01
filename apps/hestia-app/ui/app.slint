@@ -198,6 +198,8 @@ export component AppWindow inherits Window {
     in property <image> stream-frame;
     in property <bool> stream-picture-in-picture: false;
     in property <bool> stream-direct-video: false;
+    in property <int> stream-source-width: 16;
+    in property <int> stream-source-height: 9;
     property <float> stream-picture-aspect: root.stream-frame.height > 0
         ? 1.0 * root.stream-frame.width / root.stream-frame.height : 0;
     callback stream-pip-config(bool, float);
@@ -629,6 +631,8 @@ export component AppWindow inherits Window {
             frame: root.stream-frame;
             picture-in-picture: root.stream-picture-in-picture;
             direct-video: root.stream-direct-video;
+            source-width: root.stream-source-width;
+            source-height: root.stream-source-height;
             stats: root.stream-stats;
             status: root.stream-status;
             title: root.session-title;
