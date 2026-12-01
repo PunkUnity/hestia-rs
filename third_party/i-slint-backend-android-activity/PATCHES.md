@@ -15,6 +15,8 @@
    A and B buttons map to Return and Escape (upstream: nothing), and the
    application can make the D-pad's up/down send Shift+Tab/Tab so form
    screens can be navigated with a remote.
+   In `process_inputs`, joystick motion left by the input hook goes back to
+   Android so its joystick handler can synthesize directional key events.
 4. **Mice are mice** (`androidwindowadapter.rs`: `is_mouse`, at the top of
    the motion-event handling). Android frames a mouse button's
    `ButtonPress`/`ButtonRelease` with `Down`/`Up`, and upstream turns those

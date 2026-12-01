@@ -345,6 +345,11 @@ impl AndroidWindowAdapter {
                     None => InputStatus::Unhandled,
                 },
                 InputEvent::MotionEvent(motion_event) => {
+                    // Let Android synthesize D-pad keys from joystick motion
+                    // that the stream input hook did not consume.
+                    if motion_event.source().is_joystick_class() {
+                        return InputStatus::Unhandled;
+                    }
                     let offset = self.offset.get();
                     let scale = self.window.scale_factor();
                     let touch_pos = |x: f32, y: f32| {
