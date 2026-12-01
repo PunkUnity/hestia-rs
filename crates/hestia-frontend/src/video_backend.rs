@@ -86,7 +86,9 @@ impl StreamVideo {
                         Vec::new()
                     });
                 // HDR goes through direct video only; ask Java only then.
-                let ten_bit = if settings.hdr && settings.direct_video {
+                // These are the settings start_stream uses to turn direct
+                // video on (PyroWave returned above).
+                let ten_bit = if settings.hdr && settings.direct_video && settings.hardware_decoding {
                     crate::platform::hdr10_codecs(&candidates)
                 } else {
                     Vec::new()

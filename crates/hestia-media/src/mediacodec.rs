@@ -222,8 +222,12 @@ impl MediaCodecDecoder {
         self
     }
 
+    /// The caller fills `ten_bit` only for streams that use direct video,
+    /// so this does not check `direct_video::wanted()`: that flag is set
+    /// when the stream starts, after the launch has read `formats()`.
+    /// `start()` still refuses 10-bit on any other output.
     fn decodes_ten_bit(&self, codec: VideoCodec) -> bool {
-        crate::direct_video::wanted() && self.ten_bit.contains(&codec)
+        self.ten_bit.contains(&codec)
     }
 
     pub(crate) fn with_balanced_pacing(mut self, enabled: bool) -> Self {
