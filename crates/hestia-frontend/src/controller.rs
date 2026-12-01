@@ -1211,22 +1211,28 @@ impl Controller {
     /// Fit → Fill → Stretch, from the stream menu; remembered for next time.
     pub fn cycle_video_scale(self: &Shared) {
         let Some(core) = self.core() else { return };
-        let mut settings = core.settings();
-        settings.video_scale = settings.video_scale.next();
-        let scale = settings.video_scale;
+        let controller = self.clone();
         self.ui(move |ui| {
+            let mut settings = core.settings();
+            let current = ui
+                .stream_video_scale()
+                .and_then(|index| view::VIDEO_SCALES.get(index as usize).copied())
+                .unwrap_or(settings.video_scale);
+            let scale = current.next();
+            settings.video_scale = scale;
+            platform::set_direct_video_scale(scale);
             ui.set_stream_video_scale(scale.index());
             ui.set_cfg_video_scale(scale.index());
-        });
-        self.toast(match scale {
-            hestia_core::VideoScale::Fit => "Picture: fit (whole picture, black bars if needed)",
-            hestia_core::VideoScale::Fill => "Picture: fill (no bars, edges cropped)",
-            hestia_core::VideoScale::Stretch => "Picture: stretch (no bars, distorted)",
-        });
-        spawn("hestia-settings", move || {
-            if let Err(e) = core.set_settings(settings) {
-                warn!("saving the picture scale failed: {e}");
-            }
+            controller.toast(match scale {
+                hestia_core::VideoScale::Fit => "Picture: fit (whole picture, black bars if needed)",
+                hestia_core::VideoScale::Fill => "Picture: fill (no bars, edges cropped)",
+                hestia_core::VideoScale::Stretch => "Picture: stretch (no bars, distorted)",
+            });
+            spawn("hestia-settings", move || {
+                if let Err(e) = core.set_settings(settings) {
+                    warn!("saving the picture scale failed: {e}");
+                }
+            });
         });
     }
 }

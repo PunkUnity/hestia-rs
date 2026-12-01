@@ -231,9 +231,13 @@ export component StreamView inherits Rectangle {
     callback quit-app();
 
     in-out property <bool> menu-open: false;
-    property <float> frame-w: root.frame.width > 0 ? root.frame.width : 16;
-    property <float> frame-h: root.frame.height > 0 ? root.frame.height : 9;
-    property <float> picture-zoom: root.picture-in-picture ? 1 : root.zoom;
+    in property <int> source-width: 16;
+    in property <int> source-height: 9;
+    property <float> frame-w: root.frame.width > 0 ? root.frame.width : root.source-width;
+    property <float> frame-h: root.frame.height > 0 ? root.frame.height : root.source-height;
+    // The native Android surface stays centred. Match its bounds for input.
+    property <bool> transform-picture: !root.picture-in-picture && !root.direct-video;
+    property <float> picture-zoom: root.transform-picture ? root.zoom : 1;
     property <bool> stretch-picture: !root.picture-in-picture && root.video-scale == 2;
     property <float> scale: !root.picture-in-picture && root.video-scale == 1
         ? max(root.width / 1px / root.frame-w, root.height / 1px / root.frame-h)
@@ -374,12 +378,12 @@ export component StreamView inherits Rectangle {
         video := Rectangle {
             width: (root.stretch-picture ? parent.width : root.frame-w * root.scale * 1px) * root.picture-zoom;
             height: (root.stretch-picture ? parent.height : root.frame-h * root.scale * 1px) * root.picture-zoom;
-            x: (parent.width - self.width) / 2 + (root.picture-in-picture ? 0 : root.pan-x * 1px);
+            x: (parent.width - self.width) / 2 + (root.transform-picture ? root.pan-x * 1px : 0px);
             // Portrait with the on-screen controller: the picture goes to
             // the top, the controller under it (same ratio as the layout).
-            y: (!root.picture-in-picture && root.pad-visible && parent.height >= parent.width * 1.3
+            y: (root.transform-picture && root.pad-visible && parent.height >= parent.width * 1.3
                 ? (self.height / root.picture-zoom - self.height) / 2
-                : (parent.height - self.height) / 2) + (root.picture-in-picture ? 0 : root.pan-y * 1px);
+                : (parent.height - self.height) / 2) + (root.transform-picture ? root.pan-y * 1px : 0px);
 
             Image {
                 width: 100%;

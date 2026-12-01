@@ -303,6 +303,8 @@ pub trait View {
     /// The stream's picture is on the direct video surface behind the
     /// window: the stream view leaves its area clear.
     fn set_stream_direct_video(&self, _on: bool) {}
+    /// Source picture size for input and overlays before the UI has an image.
+    fn set_stream_source_size(&self, _width: u32, _height: u32) {}
     fn set_stream_show_stats(&self, on: bool);
     fn stream_show_stats(&self) -> bool;
     fn set_stream_fullscreen(&self, on: bool);
@@ -326,6 +328,9 @@ pub trait View {
     fn set_stream_soft_keyboard(&self, on: bool);
     /// `VideoScale` index.
     fn set_stream_video_scale(&self, scale: i32);
+    fn stream_video_scale(&self) -> Option<i32> {
+        None
+    }
     /// The stream menu's Mouse entry: captured (relative motion) or free.
     fn set_stream_mouse_capture(&self, on: bool);
     /// Whether the menu offers mouse capture (desktop).

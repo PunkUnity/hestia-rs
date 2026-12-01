@@ -184,7 +184,7 @@ pub fn set_stream_mode(on: bool, orientation: hestia_core::StreamOrientation) {
 
 /// Android direct video on/off: the helper adds (or removes) the surface
 /// behind the window that the decoder renders to, sized to the stream.
-pub fn set_direct_video(on: bool, width: u32, height: u32, fps: u32) {
+pub fn set_direct_video(on: bool, width: u32, height: u32, fps: u32, scale: hestia_core::VideoScale) {
     #[cfg(target_os = "android")]
     {
         let result = with_helper(|env, activity, helper| {
@@ -192,13 +192,14 @@ pub fn set_direct_video(on: bool, width: u32, height: u32, fps: u32) {
             env.call_static_method(
                 helper,
                 "setDirectVideo",
-                "(Landroid/app/Activity;ZIII)V",
+                "(Landroid/app/Activity;ZIIII)V",
                 &[
                     JValue::Object(activity),
                     JValue::Bool(u8::from(on)),
                     JValue::Int(width as i32),
                     JValue::Int(height as i32),
                     JValue::Int(fps as i32),
+                    JValue::Int(scale.index()),
                 ],
             )?;
             Ok(())
@@ -208,5 +209,24 @@ pub fn set_direct_video(on: bool, width: u32, height: u32, fps: u32) {
         }
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (on, width, height, fps);
+    let _ = (on, width, height, fps, scale);
+}
+
+/// Resize the current Android direct-video surface in place.
+pub(crate) fn set_direct_video_scale(scale: hestia_core::VideoScale) {
+    #[cfg(target_os = "android")]
+    if let Err(e) = with_helper(|env, activity, helper| {
+        use jni::objects::JValue;
+        env.call_static_method(
+            helper,
+            "setDirectVideoScale",
+            "(Landroid/app/Activity;I)V",
+            &[JValue::Object(activity), JValue::Int(scale.index())],
+        )?;
+        Ok(())
+    }) {
+        log::warn!("changing direct video scale failed: {e}");
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = scale;
 }
