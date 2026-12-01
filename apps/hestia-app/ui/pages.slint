@@ -192,17 +192,30 @@ export component HostsPage inherits Page {
 
     // Focus: a host card (0…), the header's Refresh (-2), Settings (-3) and
     // Add host (-4, the floating button on phones), or the empty page's
-    // buttons (10, 11).
+    // buttons (-5, -6).
     property <int> nav: -1;
+    property <int> host-count: root.hosts.length;
     focus-first => {
         if (root.nav == -1) {
-            root.nav = root.hosts.length > 0 ? 0 : 10;
+            root.nav = root.host-count > 0 ? 0 : -5;
+        }
+    }
+    function restore-focus() {
+        home-scope.focus();
+        root.nav = -1;
+        if (Nav.keyboard) {
+            root.focus-first();
         }
     }
     in property <int> refocus;
     changed refocus => {
-        home-scope.focus();
-        root.nav = -1;
+        root.restore-focus();
+    }
+    changed host-count => {
+        if (!root.actions-open && !root.delete-open &&
+            (root.nav >= root.host-count || (root.host-count > 0 && root.nav <= -5))) {
+            root.restore-focus();
+        }
     }
 
     property <length> pad: Theme.page-padding;
@@ -216,11 +229,11 @@ export component HostsPage inherits Page {
 
     function move(from: int, key: string) -> bool {
         let n = root.hosts.length;
-        if (from >= 10) {
-            if (key == Key.RightArrow && from == 10) {
-                root.nav = 11;
-            } else if (key == Key.LeftArrow && from == 11) {
-                root.nav = 10;
+        if (from <= -5) {
+            if (key == Key.RightArrow && from == -5) {
+                root.nav = -6;
+            } else if (key == Key.LeftArrow && from == -6) {
+                root.nav = -5;
             } else if (key == Key.UpArrow) {
                 root.nav = -2;
             } else {
@@ -264,7 +277,7 @@ export component HostsPage inherits Page {
         } else if (key == Key.LeftArrow && from < -2) {
             root.nav = from + 1;
         } else if (key == Key.DownArrow) {
-            root.nav = n > 0 ? 0 : 10;
+            root.nav = n > 0 ? 0 : -5;
         } else {
             return false;
         }
@@ -279,7 +292,7 @@ export component HostsPage inherits Page {
         }
         key-pressed(event) => {
             if (event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.LeftArrow || event.text == Key.RightArrow) {
-                root.nav = root.hosts.length > 0 ? 0 : 10;
+                root.nav = root.host-count > 0 ? 0 : -5;
                 return accept;
             }
             return reject;
@@ -408,12 +421,12 @@ export component HostsPage inherits Page {
                     text: "Add host";
                     icon: "add";
                     kind: 1;
-                    want-focus: root.nav == 10;
+                    want-focus: root.nav == -5;
                     nav(key) => {
-                        return root.move(10, key);
+                        return root.move(-5, key);
                     }
                     entered => {
-                        root.nav = 10;
+                        root.nav = -5;
                     }
                     clicked => {
                         root.add-host();
@@ -422,12 +435,12 @@ export component HostsPage inherits Page {
                 ActionButton {
                     text: "Search again";
                     icon: "refresh";
-                    want-focus: root.nav == 11;
+                    want-focus: root.nav == -6;
                     nav(key) => {
-                        return root.move(11, key);
+                        return root.move(-6, key);
                     }
                     entered => {
-                        root.nav = 11;
+                        root.nav = -6;
                     }
                     clicked => {
                         root.refresh();
@@ -823,10 +836,16 @@ export component AppsPage inherits Page {
             root.nav = root.app-running ? -6 : (root.apps.length > 0 ? 0 : -2);
         }
     }
-    in property <int> refocus;
-    changed refocus => {
+    function restore-focus() {
         home-scope.focus();
         root.nav = -1;
+        if (Nav.keyboard) {
+            root.focus-first();
+        }
+    }
+    in property <int> refocus;
+    changed refocus => {
+        root.restore-focus();
     }
     // Overlays: 1 confirm quitting the app, 2 confirm forgetting the host;
     // the profile list.
@@ -834,6 +853,14 @@ export component AppsPage inherits Page {
     property <int> confirm-choice: 0;
     property <bool> sheet-open;
     property <bool> overlay: root.confirm != 0 || root.sheet-open;
+    property <bool> focus-target-missing: !root.overlay && (root.nav >= root.apps.length
+        || (!root.app-running && (root.nav == -6 || root.nav == -4))
+        || (!root.has-profiles && root.nav == -7));
+    changed focus-target-missing => {
+        if (root.focus-target-missing) {
+            root.restore-focus();
+        }
+    }
     changed overlay => {
         if (!root.overlay && root.nav == -1) {
             home-scope.focus();
