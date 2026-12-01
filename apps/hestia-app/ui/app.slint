@@ -295,6 +295,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-gamescope;
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-clipboard;
+    in-out property <bool> cfg-show-stats-overlay: true;
     in-out property <bool> cfg-show-report: true;
     in-out property <bool> cfg-show-menu-button: false;
     in-out property <bool> cfg-hardware-decoding: true;
@@ -833,6 +834,7 @@ export component AppWindow inherits Window {
             client-id: root.client-id;
             data-dir: root.data-dir;
             version: root.version-text;
+            show-stats-overlay <=> root.cfg-show-stats-overlay;
             show-report <=> root.cfg-show-report;
             show-menu-button <=> root.cfg-show-menu-button;
             hardware-decoding <=> root.cfg-hardware-decoding;

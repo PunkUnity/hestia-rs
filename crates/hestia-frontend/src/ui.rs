@@ -176,6 +176,7 @@ pub struct SettingsForm {
     pub gamescope: bool,
     pub optimize: bool,
     pub clipboard: bool,
+    pub show_stats_overlay: bool,
     pub show_report: bool,
     pub show_menu_button: bool,
     pub hardware_decoding: bool,

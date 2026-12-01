@@ -225,6 +225,7 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         gamescope: s.launch_mode == LaunchMode::Gamescope,
         optimize: s.optimize_game_settings,
         clipboard: s.clipboard_sync,
+        show_stats_overlay: s.show_stats_overlay,
         show_report: s.show_stream_report,
         show_menu_button: s.show_menu_button,
         hardware_decoding: s.hardware_decoding,
@@ -282,6 +283,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         },
         optimize_game_settings: form.optimize,
         clipboard_sync: form.clipboard,
+        show_stats_overlay: form.show_stats_overlay,
         show_stream_report: form.show_report,
         show_menu_button: form.show_menu_button,
         hardware_decoding: form.hardware_decoding,
@@ -371,6 +373,7 @@ mod mode_tests {
         s.allow_tearing = true;
         s.frame_pacing = hestia_core::FramePacing::Balanced;
         s.show_video_through_loss = true;
+        s.show_stats_overlay = false;
         s.orientation = hestia_core::StreamOrientation::Portrait;
         s.launch_mode = LaunchMode::Gamescope;
         let form = settings_form(&s, native);

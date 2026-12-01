@@ -641,6 +641,7 @@ impl Controller {
         }
         let (width, height) = (config.width, config.height);
         let scale = launched.settings.video_scale;
+        let show_stats_overlay = launched.settings.show_stats_overlay;
         if direct {
             platform::set_direct_video(true, width, height, config.fps, scale);
         }
@@ -649,6 +650,7 @@ impl Controller {
             ui.set_stream_direct_video(direct);
             ui.set_stream_source_size(width, height);
             ui.set_stream_video_scale(scale.index());
+            ui.set_stream_show_stats(show_stats_overlay);
             ui.set_stream_status("Waiting for video…".into());
         });
         // The counting playback sink, held silent until the reveal.

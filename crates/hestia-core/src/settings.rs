@@ -201,6 +201,8 @@ pub struct StreamSettings {
     /// Touch drives the host cursor like a trackpad (relative); otherwise
     /// a touch clicks where the finger lands.
     pub touch_trackpad: bool,
+    /// Show the live statistics overlay when a stream starts.
+    pub show_stats_overlay: bool,
     /// Show the session report (stats + logs) when a stream ends.
     pub show_stream_report: bool,
     /// Preset that produced resolution/fps/bitrate (Custom once edited).
@@ -261,6 +263,7 @@ impl Default for StreamSettings {
             optimize_game_settings: true,
             clipboard_sync: false,
             touch_trackpad: true,
+            show_stats_overlay: true,
             show_stream_report: true,
             preset: crate::Preset::Custom,
             video_scale: VideoScale::Fit,
@@ -372,12 +375,15 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<StreamSettings>(&json).unwrap(), s);
         // Missing fields fall back to defaults.
-        let partial: StreamSettings = serde_json::from_str(r#"{"fps": 120, "codec": "av1"}"#).unwrap();
+        let partial: StreamSettings =
+            serde_json::from_str(r#"{"fps": 120, "codec": "av1", "show_stream_report": false}"#).unwrap();
         assert_eq!(partial.fps, 120);
         assert_eq!(partial.codec, CodecPreference::Av1);
         assert_eq!(partial.width, 1920);
         assert_eq!(partial.frame_pacing, FramePacing::MinLatency);
         assert_eq!(partial.bitrate_for_network(true), partial.bitrate_kbps);
+        assert!(partial.show_stats_overlay);
+        assert!(!partial.show_stream_report);
     }
 
     #[test]

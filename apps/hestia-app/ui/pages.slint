@@ -1440,6 +1440,7 @@ export component SettingsPage inherits Page {
     in property <string> client-id;
     in property <string> data-dir;
     in property <string> version;
+    in-out property <bool> show-stats-overlay;
     in-out property <bool> show-report;
     in-out property <bool> show-menu-button;
     in-out property <bool> hardware-decoding;
@@ -1510,6 +1511,7 @@ export component SettingsPage inherits Page {
     property <int> launch-row: 37;
     property <int> preview-row: 38;
     property <int> hide-debug-row: 39;
+    property <int> statistics-row: 40;
     property <string> custom-text;
     property <string> profile-text;
 
@@ -1517,8 +1519,8 @@ export component SettingsPage inherits Page {
     // order: Theme (36), loading screen (37, 38), 0…3, Frame pacing (35), 4,
     // Metered bitrate (24), 5…7, Direct video (19), 8, Allow tearing (34),
     // Video through losses (28), 9…18,
-    // saved profiles (100…), keyboard shortcuts (25…27), 20…23, then
-    // Debug (31…33, 39) once unlocked.
+    // saved profiles (100…), keyboard shortcuts (25…27), Report (20),
+    // Statistics overlay (40), 21…23, then Debug (31…33, 39) once unlocked.
     property <int> nav: -1;
     focus-first => {
         if (root.nav == -1) {
@@ -1603,6 +1605,8 @@ export component SettingsPage inherits Page {
         if (dir > 0 && (from == 8 || (from == 7 && !root.valid(8)))) { return !root.android ? 34 : 28; }
         if (from == 9 && dir < 0) { return 28; }
         if (root.mediacodec && ((from == 7 && dir > 0) || (from == 8 && dir < 0))) { return 19; }
+        if (from == root.statistics-row) { return dir > 0 ? 21 : 20; }
+        if ((from == 20 && dir > 0) || (from == 21 && dir < 0)) { return root.statistics-row; }
         let p = root.pos(from) + dir;
         let last = 22 + root.profile-count + root.shortcut-count + root.debug-count;
         if (p < 0 || p > last) {
@@ -2244,6 +2248,18 @@ export component SettingsPage inherits Page {
                             }
                             entered => {
                                 root.nav = 20;
+                            }
+                        }
+                        SwitchRow {
+                            label: "Statistics overlay";
+                            hint: "Show live statistics when a stream starts";
+                            checked <=> root.show-stats-overlay;
+                            want-focus: root.at(root.statistics-row);
+                            nav(k) => {
+                                return root.move(root.statistics-row, k);
+                            }
+                            entered => {
+                                root.nav = root.statistics-row;
                             }
                         }
                         ActionRow {

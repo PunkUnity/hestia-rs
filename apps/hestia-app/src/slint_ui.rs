@@ -501,6 +501,7 @@ impl View for SlintView<'_> {
         w.set_cfg_gamescope(form.gamescope);
         w.set_cfg_optimize(form.optimize);
         w.set_cfg_clipboard(form.clipboard);
+        w.set_cfg_show_stats_overlay(form.show_stats_overlay);
         w.set_cfg_show_report(form.show_report);
         w.set_cfg_show_menu_button(form.show_menu_button);
         w.set_cfg_hardware_decoding(form.hardware_decoding);
@@ -533,6 +534,7 @@ impl View for SlintView<'_> {
             gamescope: w.get_cfg_gamescope(),
             optimize: w.get_cfg_optimize(),
             clipboard: w.get_cfg_clipboard(),
+            show_stats_overlay: w.get_cfg_show_stats_overlay(),
             show_report: w.get_cfg_show_report(),
             show_menu_button: w.get_cfg_show_menu_button(),
             hardware_decoding: w.get_cfg_hardware_decoding(),
