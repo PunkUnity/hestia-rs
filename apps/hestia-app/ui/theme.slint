@@ -795,6 +795,7 @@ export component TextField inherits Rectangle {
     in property <bool> multiline: false;
     in property <bool> want-focus;
     in property <bool> auto-edit: false;
+    in property <bool> select-on-focus: false;
     out property <bool> editing: input.has-focus;
     out property <bool> focused: fs.has-focus || input.has-focus;
     callback accepted(string);
@@ -912,6 +913,9 @@ export component TextField inherits Rectangle {
 
     changed editing => {
         if (root.editing) {
+            if (root.select-on-focus) {
+                input.select-all();
+            }
             root.entered();
         }
     }

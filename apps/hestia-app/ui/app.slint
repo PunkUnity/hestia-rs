@@ -317,7 +317,6 @@ export component AppWindow inherits Window {
     in property <bool> has-touch-input;
     in-out property <int> cfg-orientation: 0;
     callback settings-custom-resolution(string);
-    callback settings-custom-bitrate(float);
     in property <string> client-id;
     in property <string> cfg-host-name;
     in property <bool> cfg-physical-keyboard;
@@ -857,6 +856,7 @@ export component AppWindow inherits Window {
             theme-save-failed: root.theme-save-failed;
             show-video-through-loss <=> root.cfg-show-video-through-loss;
             android: root.is-android;
+            keyboard-overlap: root.keyboard-overlap;
             physical-keyboard: root.cfg-physical-keyboard;
             host-name: root.cfg-host-name;
             shortcut-disconnect <=> root.cfg-shortcut-disconnect;
@@ -878,9 +878,6 @@ export component AppWindow inherits Window {
             }
             custom-resolution(text) => {
                 root.settings-custom-resolution(text);
-            }
-            custom-bitrate(mbps) => {
-                root.settings-custom-bitrate(mbps);
             }
             open-last-report => {
                 root.open-last-report();

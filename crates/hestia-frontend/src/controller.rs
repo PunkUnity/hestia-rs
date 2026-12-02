@@ -1208,25 +1208,6 @@ impl Controller {
         self.toast(format!("Resolution set to {width}×{height}; Save to keep it"));
     }
 
-    /// Settings → Custom bitrate: changes the rate on the current form.
-    pub fn custom_bitrate(self: &Shared, mbps: f32) {
-        let Some(kbps) = view::custom_bitrate_kbps(mbps) else {
-            self.toast("Enter a bitrate from 0.5 to 500 Mbps");
-            return;
-        };
-        let Some(core) = self.core() else { return };
-        self.ui(move |ui| {
-            let mut settings = view::read_settings_from(ui, &core.settings());
-            settings.bitrate_kbps = kbps;
-            settings.preset = Preset::Custom;
-            view::load_settings_into(ui, &settings, platform::native_display());
-        });
-        self.toast(format!(
-            "Bitrate set to {} Mbps. Save to keep it",
-            f64::from(kbps) / 1_000.0
-        ));
-    }
-
     /// Fit → Fill → Stretch, from the stream menu; remembered for next time.
     pub fn cycle_video_scale(self: &Shared) {
         let Some(core) = self.core() else { return };

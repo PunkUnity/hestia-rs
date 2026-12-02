@@ -243,8 +243,22 @@ pub fn build_announce(p: &AnnounceParams) -> String {
     a("x-nv-video[0].timeoutLengthMs", "7000".into());
     a("x-nv-video[0].framesWithInvalidRefThreshold", "0".into());
 
+    // Hermes' FFmpeg path multiplies kbps by 1000 in a signed int.
+    // PyroWave budgets bytes per frame using a wider integer.
+    let bitrate_kbps = if p.format.codec == VideoCodec::PyroWave {
+        p.bitrate_kbps
+    } else {
+        p.bitrate_kbps.min(i32::MAX as u32 / 1_000)
+    };
+    if bitrate_kbps < p.bitrate_kbps {
+        log::warn!(
+            "Requested bitrate limited from {} to {bitrate_kbps} kbps for FFmpeg host compatibility",
+            p.bitrate_kbps,
+        );
+    }
+
     // 20% of the requested bitrate is left for FEC.
-    let mut adjusted = (p.bitrate_kbps as u64 * 80 / 100) as u32;
+    let mut adjusted = (u64::from(bitrate_kbps) * 80 / 100) as u32;
     if p.streaming_remotely && adjusted > 500 {
         adjusted -= 500;
     }
@@ -253,7 +267,7 @@ pub fn build_announce(p: &AnnounceParams) -> String {
     a("x-nv-video[0].initialPeakBitrateKbps", adjusted.clone());
     a("x-nv-vqos[0].bw.minimumBitrateKbps", adjusted.clone());
     a("x-nv-vqos[0].bw.maximumBitrateKbps", adjusted);
-    a("x-ml-video.configuredBitrateKbps", p.bitrate_kbps.to_string());
+    a("x-ml-video.configuredBitrateKbps", bitrate_kbps.to_string());
 
     a("x-nv-vqos[0].fec.enable", "1".into());
     a("x-nv-vqos[0].videoQualityScoreUpdateTime", "5000".into());
@@ -453,9 +467,13 @@ a=fmtp:97 surround-params=88001234567\n";
             encoder_csc_mode: 0,
         };
         let sdp = build_announce(&p);
-        let mut pyro_params = p;
-        pyro_params.format.codec = VideoCodec::PyroWave;
-        let pyro = build_announce(&pyro_params);
+        let mut high_bitrate = p;
+        high_bitrate.bitrate_kbps = 3_000_000;
+        let ffmpeg = build_announce(&high_bitrate);
+        assert!(ffmpeg.contains("a=x-ml-video.configuredBitrateKbps:2147483 \r\n"));
+        high_bitrate.format.codec = VideoCodec::PyroWave;
+        let pyro = build_announce(&high_bitrate);
+        assert!(pyro.contains("a=x-ml-video.configuredBitrateKbps:3000000 \r\n"));
         assert!(
             pyro.lines()
                 .any(|line| line.trim() == "a=x-nv-vqos[0].bitStreamFormat:64")

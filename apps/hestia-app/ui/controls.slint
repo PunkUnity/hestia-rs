@@ -193,23 +193,26 @@ export component ChoiceRow inherits RowBase {
     }
 }
 
-// A number on a track: drag it, or left / right in steps.
-export component SliderRow inherits RowBase {
+// Use more of the track for ordinary rates while keeping 3 Gbps reachable.
+export component BitrateRow inherits RowBase {
     in property <string> label;
     in property <string> hint;
-    in property <string> value-text;
-    in property <float> minimum: 0;
-    in property <float> maximum: 100;
-    // Dragging snaps to `step`; the arrow keys move by `key-step`.
-    in property <float> step: 1;
+    in property <float> minimum;
+    in property <float> maximum;
     in property <float> key-step: 1;
     in-out property <float> value;
     callback moved(float);
 
-    property <float> ratio: Math.max(0, Math.min(1, (root.value - root.minimum) / (root.maximum - root.minimum)));
+    private property <float> displayed: Math.round(root.value * 1000) / 1000;
+    private property <string> value-text: root.value == 0 ? "Off"
+        : root.displayed + " Mbps" + (root.displayed >= 1024
+            ? " (" + (Math.round(root.displayed) / 1000) + " Gbps)" : "");
+    private property <float> range: root.maximum / root.minimum;
+    private property <float> ratio:
+        Math.ln(Math.max(root.minimum, Math.min(root.value, root.maximum)) / root.minimum) / Math.ln(root.range);
 
     pure function snap(v: float) -> float {
-        return Math.max(root.minimum, Math.min(root.maximum, Math.round(v / root.step) * root.step));
+        return Math.max(root.minimum, Math.min(root.maximum, Math.round(v * 2) / 2));
     }
     function apply-value(v: float) {
         if (root.snap(v) != root.value) {
@@ -218,7 +221,8 @@ export component SliderRow inherits RowBase {
         }
     }
     function apply-at(x: length, w: length) {
-        root.apply-value(root.minimum + Math.max(0, Math.min(1, (x - 12px) / (w - 24px))) * (root.maximum - root.minimum));
+        let position = Math.max(0, Math.min(1, (x - 12px) / (w - 24px)));
+        root.apply-value(root.minimum * Math.pow(root.range, position));
     }
 
     accessible-role: slider;
@@ -227,7 +231,9 @@ export component SliderRow inherits RowBase {
     height: body.preferred-height;
     key(k) => {
         if (k == Key.LeftArrow) {
-            root.apply-value(root.value - root.key-step);
+            if (root.value > 0) {
+                root.apply-value(root.value - root.key-step);
+            }
             return true;
         }
         if (k == Key.RightArrow) {
@@ -255,7 +261,10 @@ export component SliderRow inherits RowBase {
                 color: Theme.accent;
                 font-size: Theme.heading-size;
                 font-weight: 700;
+                horizontal-alignment: right;
                 vertical-alignment: center;
+                max-width: root.width * 0.54;
+                wrap: word-wrap;
             }
         }
         Rectangle {
@@ -299,6 +308,101 @@ export component SliderRow inherits RowBase {
                     if (self.pressed) {
                         root.apply-at(self.mouse-x, self.width);
                     }
+                }
+            }
+        }
+    }
+}
+
+export component BitrateEditor inherits Modal {
+    in property <string> title;
+    in property <float> current-value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <bool> can-disable;
+    callback applied(float);
+
+    private property <string> draft: root.current-value > 0 ? root.current-value + "" : "";
+    private property <bool> invalid;
+    private property <int> nav: 0;
+
+    changed draft => { root.invalid = false; }
+    changed available-height => {
+        if (rate.editing) {
+            rate.ensure-visible(ScrollBehavior.instant);
+        }
+    }
+
+    function submit() {
+        let mbps = root.draft.to-float();
+        if (mbps >= root.minimum && mbps <= root.maximum) {
+            root.applied(Math.round(mbps * 1000) / 1000);
+        } else {
+            root.invalid = true;
+            root.nav = 0;
+        }
+    }
+
+    FocusScope {
+        height: editor.preferred-height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Back || event.text == Key.Escape) {
+                if (event.text == Key.Back) {
+                    Nav.back-taken = true;
+                }
+                root.dismissed();
+                return accept;
+            }
+            return reject;
+        }
+        editor := VerticalLayout {
+            spacing: 12px;
+            DialogTitle { text: root.title + " (Mbps)"; }
+            rate := TextField {
+                accessible-label: root.title + " in Mbps";
+                placeholder: root.minimum + "–" + root.maximum;
+                input-type: InputType.decimal;
+                text <=> root.draft;
+                auto-edit: true;
+                select-on-focus: true;
+                want-focus: root.nav == 0;
+                entered => { root.nav = 0; }
+                accepted(t) => { root.submit(); }
+                nav(k) => {
+                    if (k == Key.DownArrow) { root.nav = 1; return true; }
+                    return false;
+                }
+            }
+            if root.invalid: DialogText {
+                text: "Enter a value from " + root.minimum + " to " + root.maximum + " Mbps.";
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                if root.can-disable: ActionButton {
+                    text: "Use regular bitrate";
+                    want-focus: root.nav == 2;
+                    entered => { root.nav = 2; }
+                    nav(k) => {
+                        if (k == Key.UpArrow) { root.nav = 0; return true; }
+                        if (k == Key.RightArrow) { root.nav = 1; return true; }
+                        return false;
+                    }
+                    clicked => { root.applied(0); }
+                }
+                ActionButton {
+                    text: "Apply";
+                    kind: 1;
+                    want-focus: root.nav == 1;
+                    entered => { root.nav = 1; }
+                    nav(k) => {
+                        if (k == Key.UpArrow) { root.nav = 0; return true; }
+                        if (k == Key.LeftArrow && root.can-disable) { root.nav = 2; return true; }
+                        return false;
+                    }
+                    clicked => { root.submit(); }
                 }
             }
         }

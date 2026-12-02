@@ -649,8 +649,6 @@ pub(crate) fn wire(ui: &AppWindow, controller: &Arc<Controller>) {
     let c = controller.clone();
     ui.on_settings_custom_resolution(move |text| c.custom_resolution(&text));
     let c = controller.clone();
-    ui.on_settings_custom_bitrate(move |mbps| c.custom_bitrate(mbps));
-    let c = controller.clone();
     ui.on_stream_scroll(move |dx, dy| c.stream_scroll(dx, dy));
     let c = controller.clone();
     ui.on_stream_keyboard(move |visible| c.set_soft_keyboard(visible));
