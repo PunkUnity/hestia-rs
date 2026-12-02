@@ -317,6 +317,7 @@ export component AppWindow inherits Window {
     in property <bool> has-touch-input;
     in-out property <int> cfg-orientation: 0;
     callback settings-custom-resolution(string);
+    callback settings-custom-bitrate(float);
     in property <string> client-id;
     in property <string> cfg-host-name;
     in property <bool> cfg-physical-keyboard;
@@ -877,6 +878,9 @@ export component AppWindow inherits Window {
             }
             custom-resolution(text) => {
                 root.settings-custom-resolution(text);
+            }
+            custom-bitrate(mbps) => {
+                root.settings-custom-bitrate(mbps);
             }
             open-last-report => {
                 root.open-last-report();

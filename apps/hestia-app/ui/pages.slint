@@ -1429,6 +1429,7 @@ export component SettingsPage inherits Page {
     in-out property <int> fps;
     in-out property <float> bitrate-mbps;
     in-out property <float> metered-bitrate-mbps;
+    callback custom-bitrate(float);
     in-out property <int> codec;
     in-out property <int> audio;
     in-out property <bool> hdr;
@@ -1513,11 +1514,14 @@ export component SettingsPage inherits Page {
     property <int> hide-debug-row: 39;
     property <int> statistics-row: 40;
     property <string> custom-text;
+    property <int> custom-bitrate-row: 41;
+    property <string> custom-bitrate-text;
     property <string> profile-text;
 
     // Focus: the header's Back (-2) and Save (-3), then the rows in page
     // order: Theme (36), loading screen (37, 38), 0…3, Frame pacing (35), 4,
-    // Metered bitrate (24), 5…7, Direct video (19), 8, Allow tearing (34),
+    // Custom bitrate (41), Metered bitrate (24), 5…7, Direct video (19),
+    // 8, Allow tearing (34),
     // Video through losses (28), 9…18,
     // saved profiles (100…), keyboard shortcuts (25…27), Report (20),
     // Statistics overlay (40), 21…23, then Debug (31…33, 39) once unlocked.
@@ -1595,8 +1599,10 @@ export component SettingsPage inherits Page {
         if (from == 0 && dir < 0) { return root.preview-row; }
         if (from == 35) { return dir > 0 ? 4 : 3; }
         if (root.android && ((from == 3 && dir > 0) || (from == 4 && dir < 0))) { return 35; }
-        if (from == 24) { return dir > 0 ? 5 : 4; }
-        if (root.android && ((from == 4 && dir > 0) || (from == 5 && dir < 0))) { return 24; }
+        if (from == 4 && dir > 0) { return root.custom-bitrate-row; }
+        if (from == root.custom-bitrate-row) { return dir < 0 ? 4 : root.android ? 24 : 5; }
+        if (from == 24) { return dir > 0 ? 5 : root.custom-bitrate-row; }
+        if (from == 5 && dir < 0) { return root.android ? 24 : root.custom-bitrate-row; }
         if (from == 19) { return dir > 0 ? 8 : 7; }
         // 28 closes the Decoding group, after 8 when that row is shown and
         // after 34 on the desktop.
@@ -1886,9 +1892,9 @@ export component SettingsPage inherits Page {
                         SliderRow {
                             label: "Bitrate";
                             hint: "Higher looks sharper and needs a faster network";
-                            value-text: (Math.round(root.bitrate-mbps * 4) / 4) + " Mbps";
-                            minimum: 1;
-                            maximum: 200;
+                            value-text: (Math.round(root.bitrate-mbps * 1000) / 1000) + " Mbps";
+                            minimum: 0.5;
+                            maximum: 500;
                             step: 0.5;
                             key-step: 1;
                             value <=> root.bitrate-mbps;
@@ -1902,6 +1908,18 @@ export component SettingsPage inherits Page {
                             moved(v) => {
                                 root.preset = 0;
                             }
+                        }
+                        FieldRow {
+                            label: "Custom bitrate";
+                            hint: "Enter a value from 0.5 to 500 Mbps";
+                            placeholder: "12.375";
+                            input-type: InputType.decimal;
+                            action: "Use";
+                            text <=> root.custom-bitrate-text;
+                            want-focus: root.at(root.custom-bitrate-row);
+                            nav(k) => { return root.move(root.custom-bitrate-row, k); }
+                            entered => { root.nav = root.custom-bitrate-row; }
+                            submit(t) => { root.custom-bitrate(t.to-float()); }
                         }
                         if root.android: SliderRow {
                             label: "Metered bitrate";
