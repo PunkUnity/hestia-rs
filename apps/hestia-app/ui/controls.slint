@@ -203,10 +203,10 @@ export component BitrateRow inherits RowBase {
     in-out property <float> value;
     callback moved(float);
 
-    private property <float> displayed: Math.round(root.value * 1000) / 1000;
+    private property <int> displayed-kbps: Math.round(root.value * 1000);
     private property <string> value-text: root.value == 0 ? "Off"
-        : root.displayed + " Mbps" + (root.displayed >= 1024
-            ? " (" + (Math.round(root.displayed) / 1000) + " Gbps)" : "");
+        : (root.displayed-kbps / 1000) + " Mbps" + (root.displayed-kbps >= 500000
+            ? " (" + (root.displayed-kbps / 1000000) + " Gbps)" : "");
     private property <float> range: root.maximum / root.minimum;
     private property <float> ratio:
         Math.ln(Math.max(root.minimum, Math.min(root.value, root.maximum)) / root.minimum) / Math.ln(root.range);
