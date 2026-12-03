@@ -62,10 +62,6 @@ fn monotonic_ns() -> i64 {
 const COLOR_YUV420_PLANAR: i32 = 19;
 const COLOR_YUV420_PACKED_PLANAR: i32 = 20;
 const COLOR_YUV420_SEMI_PLANAR: i32 = 21;
-// MediaFormat colour keys (android.media.MediaFormat COLOR_*).
-const COLOR_STANDARD_BT2020: i32 = 6;
-const COLOR_TRANSFER_ST2084: i32 = 6;
-const COLOR_RANGE_LIMITED: i32 = 2;
 const COLOR_YUV420_PACKED_SEMI_PLANAR: i32 = 39;
 const COLOR_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
 /// Qualcomm's NV12 with 128-byte rows and 32-row planes.
@@ -308,15 +304,8 @@ impl MediaCodecDecoder {
         };
         let media = |color: Option<i32>| {
             let mut media = Self::media_format(mime, w, h, fps);
-            if format.ten_bit {
-                // HDR10 as Hermes sends it: BT.2020 primaries, the PQ curve,
-                // limited range. The stream's own colour description says the
-                // same; stating it lets the codec tag its output buffers for
-                // the compositor before the first frame.
-                media.set_i32("color-standard", COLOR_STANDARD_BT2020);
-                media.set_i32("color-transfer", COLOR_TRANSFER_ST2084);
-                media.set_i32("color-range", COLOR_RANGE_LIMITED);
-            }
+            // MediaCodec reads colour from the bitstream. A Main 10 stream
+            // can also carry SDR when the host output cannot switch to HDR.
             if let Some(color) = color {
                 media.set_i32("color-format", color);
             }
@@ -736,10 +725,12 @@ impl Running {
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
                     let format = self.codec.output_format();
                     info!(
-                        "MediaCodec output: {}x{} colour format {:?} (direct)",
+                        "MediaCodec output: {}x{} colour format {:?}, standard {:?}, transfer {:?} (direct)",
                         format.i32("width").unwrap_or(0),
                         format.i32("height").unwrap_or(0),
-                        format.i32("color-format")
+                        format.i32("color-format"),
+                        format.i32("color-standard"),
+                        format.i32("color-transfer"),
                     );
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}

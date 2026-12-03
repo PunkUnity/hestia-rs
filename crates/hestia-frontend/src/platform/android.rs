@@ -2,6 +2,8 @@
 
 use std::sync::{OnceLock, RwLock};
 
+use hestia_media::VideoCodec;
+
 use super::keyboard::ime_event;
 use crate::stream_input::ImeEvent;
 
@@ -58,89 +60,70 @@ pub(super) fn with_helper(
     })
 }
 
-/// Candidates ordered for Auto. Java can verify size/rate and hardware
-/// support on the Android API levels covered by the app.
-pub fn video_decoders(width: u32, height: u32, fps: u32) -> Result<Vec<(hestia_media::VideoCodec, String)>, String> {
-    use hestia_media::VideoCodec;
+type VideoDecoders = Vec<(VideoCodec, String)>;
+
+/// SDR candidates in Auto order, checked for the requested size and frame rate.
+pub fn video_decoders(width: u32, height: u32, fps: u32) -> Result<VideoDecoders, String> {
+    stream_video_decoders(width, height, fps, false).map(|(decoders, _)| decoders)
+}
+
+/// Prefer an HDR10 decoder for each codec when the stream and display support HDR10.
+/// Return the chosen components and the codecs those components can show in HDR10.
+pub(crate) fn stream_video_decoders(
+    width: u32,
+    height: u32,
+    fps: u32,
+    hdr: bool,
+) -> Result<(VideoDecoders, Vec<VideoCodec>), String> {
     use jni::objects::{JString, JValue};
 
     let mut decoders = Vec::new();
-    with_helper(|env, _, helper| {
+    let mut ten_bit = Vec::new();
+    with_helper(|env, activity, helper| {
+        let hdr10 = hdr
+            && env
+                .call_static_method(
+                    helper,
+                    "displaySupportsHdr10",
+                    "(Landroid/app/Activity;)Z",
+                    &[JValue::Object(activity)],
+                )?
+                .z()?;
         for (codec, mime) in [
             (VideoCodec::Hevc, "video/hevc"),
             (VideoCodec::H264, "video/avc"),
             (VideoCodec::Av1, "video/av01"),
         ] {
             let mime = env.new_string(mime)?;
-            let name = env
-                .call_static_method(
-                    helper,
-                    "findVideoDecoder",
-                    "(Ljava/lang/String;III)Ljava/lang/String;",
-                    &[
-                        JValue::Object(&mime),
-                        JValue::Int(width as i32),
-                        JValue::Int(height as i32),
-                        JValue::Int(fps as i32),
-                    ],
-                )?
-                .l()?;
-            if !name.is_null() {
-                let name = env.get_string(&JString::from(name))?.into();
-                decoders.push((codec, name));
+            let try_hdr10 = hdr10 && matches!(codec, VideoCodec::Hevc | VideoCodec::Av1);
+            for require_hdr10 in [true, false].into_iter().filter(|&require| !require || try_hdr10) {
+                let name = env
+                    .call_static_method(
+                        helper,
+                        "findVideoDecoder",
+                        "(Ljava/lang/String;IIIZ)Ljava/lang/String;",
+                        &[
+                            JValue::Object(&mime),
+                            JValue::Int(width as i32),
+                            JValue::Int(height as i32),
+                            JValue::Int(fps as i32),
+                            JValue::Bool(require_hdr10.into()),
+                        ],
+                    )?
+                    .l()?;
+                if !name.is_null() {
+                    let name = env.get_string(&JString::from(name))?.into();
+                    decoders.push((codec, name));
+                    if require_hdr10 {
+                        ten_bit.push(codec);
+                    }
+                    break;
+                }
             }
         }
         Ok(())
     })?;
-    Ok(decoders)
-}
-
-/// The codecs among `decoders` that show HDR10 here: the display shows HDR10
-/// and the codec's decoder lists a 10-bit HDR10 profile. Empty otherwise.
-pub fn hdr10_codecs(decoders: &[(hestia_media::VideoCodec, String)]) -> Vec<hestia_media::VideoCodec> {
-    use hestia_media::VideoCodec;
-    use jni::objects::JValue;
-
-    let mut codecs = Vec::new();
-    let result = with_helper(|env, activity, helper| {
-        let display = env
-            .call_static_method(
-                helper,
-                "displaySupportsHdr10",
-                "(Landroid/app/Activity;)Z",
-                &[JValue::Object(activity)],
-            )?
-            .z()?;
-        if !display {
-            return Ok(());
-        }
-        for (codec, name) in decoders {
-            let mime = match codec {
-                VideoCodec::Hevc => "video/hevc",
-                VideoCodec::Av1 => "video/av01",
-                _ => continue,
-            };
-            let name = env.new_string(name)?;
-            let mime = env.new_string(mime)?;
-            let supported = env
-                .call_static_method(
-                    helper,
-                    "decoderSupportsHdr10",
-                    "(Ljava/lang/String;Ljava/lang/String;)Z",
-                    &[JValue::Object(&name), JValue::Object(&mime)],
-                )?
-                .z()?;
-            if supported {
-                codecs.push(*codec);
-            }
-        }
-        Ok(())
-    });
-    if let Err(e) = result {
-        log::warn!("could not check HDR10 support: {e}");
-        codecs.clear();
-    }
-    codecs
+    Ok((decoders, ten_bit))
 }
 
 /// Loads HestiaHelper from the dex built by build.rs (embedded here) and

@@ -63,8 +63,17 @@ repeated failures space the requests out instead of flooding the host.
 | Linux desktop | OpenH264, software (fallback, H.264) | YUV planes converted by the GPU, or RGBA on the CPU |
 
 `video_decoder::select_decoder_for_renderer` picks the decoder before the
-stream starts and tells the host which formats it can take. "Hardware
-decoding" off forces OpenH264 everywhere.
+stream starts and tells the host which formats it can take. For SDR,
+turning off **Hardware decoding** selects the OpenH264 fallback.
+
+### HDR10 on Android
+
+Turn on **HDR** to stream from an HDR-capable host to an HDR10 display.
+Hestia RS checks for a hardware HEVC or AV1 HDR10 decoder at the requested
+resolution and frame rate. It selects direct playback for that session and
+offers compatible ten-bit formats first. The decoder reads the stream's
+colour information. If the client cannot present HDR10, the launch requests
+SDR with the usual playback settings and records the reason in the report.
 
 ### VA-API (Linux)
 
@@ -271,7 +280,7 @@ and the screen's own delay after the refresh.
 * VA-API on real hardware: latency next to OpenH264, compressed (Intel
   CCS) surfaces, AMD; then keeping each buffer's EGL images instead of
   importing per picture.
-* HDR: 10-bit formats and BT.2020/PQ end to end.
+* Verify BT.2020/PQ presentation on Linux and test HDR10 across Android TV decoders.
 
 ### PyroWave with Hermes
 

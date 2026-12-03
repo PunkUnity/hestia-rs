@@ -940,7 +940,7 @@ impl Controller {
                     info!("launching with stream profile “{name}”");
                     report::lock(&session_report).field("Settings", "profile", name);
                 }
-                let decoder = crate::video_backend::StreamVideo::select(&settings, &c.gpu_window);
+                let decoder = crate::video_backend::StreamVideo::for_launch(&mut settings, &c.gpu_window);
                 let launched = decoder.and_then(|decoder| {
                     if !c.launch_current(seq) {
                         return Err("cancelled".into());

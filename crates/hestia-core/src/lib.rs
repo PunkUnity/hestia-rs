@@ -533,7 +533,7 @@ impl LaunchedSession {
 
     /// Parameters for [`hestia_stream::StreamSession`] matching this launch.
     /// `decoder_formats` are the formats the chosen decoder handles; they are
-    /// reordered by the user's codec preference.
+    /// ordered by requested dynamic range, then by the user's codec preference.
     pub fn stream_config(&self, decoder_formats: &[hestia_stream::VideoFormat]) -> Result<hestia_stream::StreamConfig> {
         use hestia_stream::{SessionUrl, StreamConfig, VideoCodec, is_private_address};
 
@@ -565,9 +565,7 @@ impl LaunchedSession {
             .filter(|f| (f.codec == VideoCodec::PyroWave) == (preferred == Some(VideoCodec::PyroWave)))
             .filter(|f| self.request.hdr || !f.ten_bit)
             .collect();
-        if let Some(codec) = preferred {
-            video_formats.sort_by_key(|f| f.codec != codec);
-        }
+        video_formats.sort_by_key(|f| (!f.ten_bit, preferred.is_some_and(|codec| f.codec != codec)));
         if video_formats.is_empty() {
             return Err(CoreError::Invalid("the decoder supports no usable video format".into()));
         }
@@ -1761,6 +1759,22 @@ mod tests {
         assert_eq!(c.packet_size, StreamConfig::LAN_PACKET_SIZE);
         // No HDR requested: 10-bit formats are not offered.
         assert_eq!(c.video_formats, vec![HEVC, H264]);
+    }
+
+    #[test]
+    fn hdr_launch_offers_ten_bit_before_sdr_codec_choices() {
+        // The benchmark can put a fast SDR decoder first. A saved AV1
+        // preference can also coexist with HEVC as the only HDR10 decoder.
+        let av1 = VideoFormat {
+            codec: VideoCodec::Av1,
+            ..HEVC
+        };
+        for codec in [CodecPreference::Auto, CodecPreference::Av1] {
+            let mut launched = session("", codec);
+            launched.request.hdr = true;
+            let config = launched.stream_config(&[av1, H264, HEVC, HEVC10]).unwrap();
+            assert_eq!(config.video_formats, [HEVC10, av1, H264, HEVC]);
+        }
     }
 
     #[test]

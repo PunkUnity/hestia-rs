@@ -63,36 +63,17 @@ public final class HestiaHelper {
     /** The direct video surface appeared, or went away (null). */
     static native void nativeVideoSurface(Surface surface);
 
-    /** A regular decoder that can accept the requested stream mode. */
     /**
-     * Whether the named decoder lists an HDR10 profile for {@code mime}: HEVC
-     * Main 10 HDR10 or AV1 Main 10 HDR10 (HDR10+ included). The profile
-     * values are the platform's, written out so AV1's (API 29) compile into
-     * the older API levels the app still runs on.
+     * Whether a HEVC or AV1 decoder lists a Main 10 HDR10 or HDR10+ profile.
      */
-    public static boolean decoderSupportsHdr10(String name, String mime) {
-        final int hevcMain10Hdr10 = 0x1000;     // HEVCProfileMain10HDR10
-        final int hevcMain10Hdr10Plus = 0x2000; // HEVCProfileMain10HDR10Plus
-        final int av1Main10Hdr10 = 0x1000;      // AV1ProfileMain10HDR10
-        final int av1Main10Hdr10Plus = 0x2000;  // AV1ProfileMain10HDR10Plus
-        boolean hevc = "video/hevc".equalsIgnoreCase(mime);
-        boolean av1 = "video/av01".equalsIgnoreCase(mime);
-        if (!hevc && !av1) {
+    private static boolean supportsHdr10(MediaCodecInfo.CodecCapabilities caps, String mime) {
+        if (!"video/hevc".equalsIgnoreCase(mime) && !"video/av01".equalsIgnoreCase(mime)) {
             return false;
         }
-        for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-            if (codec.isEncoder() || !codec.getName().equals(name)) {
-                continue;
-            }
-            try {
-                for (MediaCodecInfo.CodecProfileLevel level : codec.getCapabilitiesForType(mime).profileLevels) {
-                    if ((hevc && (level.profile == hevcMain10Hdr10 || level.profile == hevcMain10Hdr10Plus))
-                            || (av1 && (level.profile == av1Main10Hdr10 || level.profile == av1Main10Hdr10Plus))) {
-                        return true;
-                    }
-                }
-            } catch (IllegalArgumentException ignored) {
-                // The decoder does not handle this type after all.
+        // HEVC and AV1 use the same values for these two profiles.
+        for (MediaCodecInfo.CodecProfileLevel level : caps.profileLevels) {
+            if (level.profile == 0x1000 || level.profile == 0x2000) {
+                return true;
             }
         }
         return false;
@@ -116,7 +97,8 @@ public final class HestiaHelper {
         return false;
     }
 
-    public static String findVideoDecoder(String mime, int width, int height, int fps) {
+    /** A regular hardware decoder for the requested stream mode. */
+    public static String findVideoDecoder(String mime, int width, int height, int fps, boolean hdr10) {
         for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (codec.isEncoder()) {
                 continue;
@@ -140,6 +122,7 @@ public final class HestiaHelper {
                     if (video != null
                             && !caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
                             && !caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_TunneledPlayback)
+                            && (!hdr10 || supportsHdr10(caps, mime))
                             && video.areSizeAndRateSupported(width, height, fps)) {
                         return name;
                     }
