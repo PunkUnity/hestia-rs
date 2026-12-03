@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build an arm64 "Hestia RS (test)" APK from the current checkout.
+# Build a "Hestia RS (test)" APK for the Pixel or a 32-bit Android TV.
 #
 # The test app has its own ID (com.mroz59.hestia.rs.test), so it installs
 # beside the official nightly, and every build is signed with the same test
 # key from the existing local test build with a higher version code, so it installs over
 # the previous test build and keeps its pairing and settings.
 #
-# Needs the Android SDK and NDK (setup-android.sh), JDK 17, rustup with the
-# aarch64-linux-android target, and cargo-ndk.
+# Needs Android SDK 34, NDK 30, JDK 17, rustup, and cargo-ndk.
+# HESTIA_TEST_ABI selects arm64-v8a (default) or armeabi-v7a.
 #
 # HESTIA_TEST_VARIANT=baseline builds "Hestia RS (baseline)"
 # (com.mroz59.hestia.rs.baseline) instead: a third app for A/B runs, so a
@@ -43,8 +43,28 @@ if [ -z "${JAVA_HOME:-}" ]; then
 fi
 [ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
 for need in "$ANDROID_NDK_HOME" "$ANDROID_JAR" "$ANDROID_HOME/build-tools/34.0.0"; do
-    [ -e "$need" ] || { echo "missing $need: run tools/test-apk/setup-android.sh" >&2; exit 1; }
+    [ -e "$need" ] || { echo "Missing Android build dependency $need" >&2; exit 1; }
 done
+
+abi=${HESTIA_TEST_ABI:-arm64-v8a}
+case "$abi" in
+    arm64-v8a)
+        rust_target=aarch64-linux-android
+        apk_suffix=arm64
+        ;;
+    armeabi-v7a)
+        rust_target=armv7-linux-androideabi
+        apk_suffix=armeabi-v7a
+        ndk_lib="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/lib"
+        if [[ -z "${LIBCLANG_PATH:-}" && -r "$ndk_lib/libclang.so" ]]; then
+            export LIBCLANG_PATH="$ndk_lib"
+        fi
+        ;;
+    *)
+        printf 'Choose arm64-v8a or armeabi-v7a. Received %s.\n' "$abi" >&2
+        exit 2
+        ;;
+esac
 
 variant=${HESTIA_TEST_VARIANT:-test}
 case $variant in
@@ -59,13 +79,16 @@ branch=$(git rev-parse --abbrev-ref HEAD)
 [ "$branch" = HEAD ] && branch=${GITHUB_REF_NAME:-detached}
 # Settings → About shows "Hestia RS <version> (<commit>)".
 export HESTIA_BUILD_ID=$commit
-cargo ndk -t arm64-v8a --platform 26 build --release -p hestia-app --lib
+if ! rustup target list --installed | grep -Fxq "$rust_target"; then
+    rustup target add "$rust_target"
+fi
+cargo ndk -t "$abi" --platform 26 build --release -p hestia-app --lib
 
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/jni/arm64-v8a" "$work/pkg/scripts" "$work/pkg/apps/hestia-app"
-cp "$target_dir/aarch64-linux-android/release/libhestia_app.so" "$work/jni/arm64-v8a/"
+mkdir -p "$work/jni/$abi" "$work/pkg/scripts" "$work/pkg/apps/hestia-app"
+cp "$target_dir/$rust_target/release/libhestia_app.so" "$work/jni/$abi/"
 cp scripts/android-package.sh "$work/pkg/scripts/"
 cp -r apps/hestia-app/android "$work/pkg/apps/hestia-app/"
 # The activity class keeps its Java package (com.mroz59.hestia.rs), so its
@@ -77,6 +100,7 @@ version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 # Minutes since 2026-01-01: always higher than the last build's.
 code=$(( ($(date +%s) - 1767225600) / 60 ))
 bash "$work/pkg/scripts/android-package.sh" "$work/jni" "$work/apks" "$code" "$version-$variant+$commit"
-cp "$work/apks/hestia-rs-android-arm64-v8a.apk" "$out/hestia-rs-$variant-arm64.apk"
-printf '%s\n' "$app_label $version-$variant+$commit, branch $branch, version code $code" | tee "$out/hestia-rs-$variant-arm64.txt"
-echo "APK: $out/hestia-rs-$variant-arm64.apk"
+name="hestia-rs-$variant-$apk_suffix"
+cp "$work/apks/hestia-rs-android-$abi.apk" "$out/$name.apk"
+printf '%s\n' "$app_label $version-$variant+$commit, $abi, branch $branch, version code $code" | tee "$out/$name.txt"
+echo "APK: $out/$name.apk"
