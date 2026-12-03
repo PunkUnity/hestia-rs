@@ -154,6 +154,8 @@ pub struct MediaCodecDecoder {
     last_output: Option<Instant>,
     last_input: Option<Instant>,
     failures: u32,
+    /// Bound recovery when Direct is the only output for the negotiated format.
+    restarted_ten_bit: bool,
     /// Nothing left to try: every decode reports this.
     fatal: Option<String>,
     stats: Option<Arc<DecodeStats>>,
@@ -203,6 +205,7 @@ impl MediaCodecDecoder {
             last_output: None,
             last_input: None,
             failures: 0,
+            restarted_ten_bit: false,
             fatal: None,
             stats: None,
             gpu_output,
@@ -422,17 +425,35 @@ impl MediaCodecDecoder {
                 Err(e) => error = e,
             }
         }
-        let hint = if format.codec == VideoCodec::H264 {
+        let hint = if format.ten_bit {
+            " Try a lower stream resolution or frame rate."
+        } else if format.codec == VideoCodec::H264 {
             ""
         } else {
             " Choose H.264 to try another decoder."
         };
-        let fatal = format!("{:?} decoder failed: {reason} ({error}).{hint}", format.codec);
+        let detail = if error == reason {
+            error
+        } else {
+            format!("{reason} ({error})")
+        };
+        let fatal = format!("{:?} decoder failed: {detail}.{hint}", format.codec);
         self.fatal = Some(fatal.clone());
         Err(fatal)
     }
 
     fn fall_back(&mut self, why: &str) -> Result<(), String> {
+        warn!("MediaCodec output failed: {why}");
+        if self.config.is_some_and(|(format, _, _, _)| format.ten_bit) {
+            if self.restarted_ten_bit {
+                return self.start_output(&[], why);
+            }
+            // All the other outputs are SDR-only. Reopen the codec on the
+            // same Direct surface and let the decode queue request an IDR.
+            self.restarted_ten_bit = true;
+            info!("Restarting MediaCodec Direct output to recover 10-bit video");
+            return self.start_output(&[Output::Direct], why);
+        }
         if self
             .running
             .as_ref()
@@ -449,7 +470,6 @@ impl MediaCodecDecoder {
             Some(Output::Images) => &[Output::Buffers],
             Some(Output::Buffers) | None => &[],
         };
-        warn!("MediaCodec output failed: {why}");
         self.start_output(outputs, why)
     }
 }
@@ -894,8 +914,14 @@ impl FrameDecoder for MediaCodecDecoder {
     fn configure(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
         self.config = Some((format, width, height, fps));
         self.fatal = None;
+        self.restarted_ten_bit = false;
         let gpu = self.gpu_output.as_ref().is_some_and(|output| output.available());
-        let outputs: &[_] = match (crate::direct_video::wanted(), gpu) {
+        let direct = crate::direct_video::wanted();
+        if format.ten_bit {
+            let outputs: &[_] = if direct { &[Output::Direct] } else { &[] };
+            return self.start_output(outputs, "could not initialize 10-bit Direct video");
+        }
+        let outputs: &[_] = match (direct, gpu) {
             (true, true) => &[Output::Direct, Output::Gpu, Output::Images, Output::Buffers],
             (true, false) => &[Output::Direct, Output::Images, Output::Buffers],
             (false, true) => &[Output::Gpu, Output::Images, Output::Buffers],
@@ -1054,7 +1080,7 @@ impl MediaCodecDecoder {
             }
             Ok(None) if feeding && self.last_output.is_some_and(|at| at.elapsed() >= OUTPUT_STALL) => {
                 self.fall_back("packets arrive but the decoder produced no pictures for one second")?;
-                return Err("switched video output; waiting for a keyframe".into());
+                return Err("recovering video output; waiting for a keyframe".into());
             }
             Err(e) => {
                 self.failures += 1;
