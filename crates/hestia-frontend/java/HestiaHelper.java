@@ -9,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.graphics.PixelFormat;
+import android.graphics.Region;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaCodecInfo;
@@ -545,6 +546,7 @@ public final class HestiaHelper {
         private final int videoWidth;
         private final int videoHeight;
         private final int fps;
+        private final int[] windowLocation = new int[2];
         private int scale;
 
         VideoView(Context context, int width, int height, int fps, int scale) {
@@ -556,6 +558,20 @@ public final class HestiaHelper {
             setFocusable(false);
             setZOrderOnTop(false);
             getHolder().addCallback(this);
+        }
+
+        @Override
+        public boolean gatherTransparentRegion(Region region) {
+            // Slint draws the menu directly into the NativeActivity window's
+            // buffer. SurfaceView's rectangular hint can hide those pixels.
+            // Use the window buffer's alpha throughout the video bounds.
+            if (region != null) {
+                getLocationInWindow(windowLocation);
+                int left = windowLocation[0];
+                int top = windowLocation[1];
+                region.op(left, top, left + getWidth(), top + getHeight(), Region.Op.DIFFERENCE);
+            }
+            return false;
         }
 
         void setVideoScale(int scale) {
