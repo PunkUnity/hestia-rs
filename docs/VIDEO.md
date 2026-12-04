@@ -79,6 +79,10 @@ Hestia RS asks MediaCodec decoders for real-time, low-latency decoding. On
 direct video, Realtek's Codec2 decoders (`c2.realtek.*`, used by TCL Google
 TVs) get `vdec-lowlatency` only. With `low-latency`, they switch to a
 tunnelled output that never returns buffers, and the picture freezes.
+If 10-bit direct video still stops producing pictures, or the decoder
+refuses input three times within ten seconds, Hestia RS reopens it once
+without any low-latency keys. That costs latency but avoids output paths
+that some decoders select only for low-latency playback.
 
 ### VA-API (Linux)
 
