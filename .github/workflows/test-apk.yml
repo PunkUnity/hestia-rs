@@ -1,0 +1,174 @@
+name: Universal HDR test APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  HESTIA_BUILD_ID: ${{ github.sha }}
+
+jobs:
+  android:
+    name: Android (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    # The universal test APK requires all four ABIs.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { abi: arm64-v8a, target: aarch64-linux-android, sysroot: aarch64-linux-android, skia-from-source: false }
+          - { abi: x86_64, target: x86_64-linux-android, sysroot: x86_64-linux-android, skia-from-source: false }
+          - { abi: armeabi-v7a, target: armv7-linux-androideabi, sysroot: arm-linux-androideabi, skia-from-source: true }
+          - { abi: x86, target: i686-linux-android, sysroot: i686-linux-android, skia-from-source: true }
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Slint's Android backend compiles a small Java helper at build time, so
+      # it needs a JDK plus an SDK platform and build-tools.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;30.0.16248370"
+
+      # Slint renders with Skia on Android, and skia-bindings downloads a
+      # prebuilt libskia.a built with a recent NDK: its libc++ calls
+      # std::__hash_memory, which older NDKs' libc++ (r27, r29) lacks, so the
+      # app would fail to load ("cannot locate symbol"). Build with the same
+      # NDK, and point every tool (cargo-ndk, cc) at it.
+      - name: Android environment
+        run: |
+          ndk="$ANDROID_HOME/ndk/30.0.16248370"
+          for v in ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK ANDROID_NDK_LATEST_HOME ANDROID_NDK_PATH NDK_HOME; do
+            echo "$v=$ndk" >> "$GITHUB_ENV"
+          done
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar" >> "$GITHUB_ENV"
+
+      # OpenH264's SIMD code for the x86_64 APK (ARM builds compile their
+      # NEON code with the NDK's compiler). Not for 32-bit x86: that
+      # assembly isn't position independent as openh264-sys2 builds it, and
+      # Android refuses libraries with text relocations.
+      - name: nasm for OpenH264
+        if: matrix.abi == 'x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm
+
+      - name: Tools to build Skia from source
+        if: matrix.skia-from-source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build libclang-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ndk30-nasm-${{ matrix.abi }}
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build PyroWave for 64-bit Android
+        if: "!matrix.skia-from-source"
+        run: scripts/build-pyrowave.sh ${{ matrix.abi }} android-libs
+
+      - name: Build native library
+        run: cargo ndk -t ${{ matrix.abi }} --platform 26 build --release -p hestia-app --lib
+
+      # The .so must not depend on symbols nothing will provide at runtime
+      # (dlopen fails with "cannot locate symbol" on the device otherwise).
+      - name: Check native library dependencies
+        run: |
+          tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          so=target/${{ matrix.target }}/release/libhestia_app.so
+          echo "NEEDED:"; "$tools/llvm-readelf" -d "$so" | grep NEEDED
+          if "$tools/llvm-readelf" -d "$so" | grep -q 'libc++_shared'; then
+            echo "::error::libhestia_app.so needs libc++_shared.so (expected static libc++)"; exit 1
+          fi
+          cxx=$("$tools/llvm-nm" -D --undefined-only "$so" | awk '{print $NF}' \
+            | grep -E '__ndk1|__gxx_personality|^__cxa_(allocate_exception|throw|begin_catch|end_catch|rethrow|guard_)|^_ZT[ISV]|^_Zn[wa]|^_Zd[la]' || true)
+          if [ -n "$cxx" ]; then
+            echo "::error::unresolved C++ runtime symbols in libhestia_app.so"; echo "$cxx" | head -40
+            libdir="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.sysroot }}"
+            for lib in libc++_static.a libc++abi.a libc++_shared.so; do
+              echo "$lib: $("$tools/llvm-nm" -A "$libdir/$lib" 2>/dev/null | grep -c hash_memory) hash_memory symbols"
+            done
+            echo "native/C++ crates for Android:"
+            cargo tree -p hestia-app --target ${{ matrix.target }} --prefix none -e normal,build 2>/dev/null \
+              | grep -iE 'skia|sys|openh264|^cc |cxx|oboe' | sort -u
+            exit 1
+          fi
+          echo "no unresolved C++ runtime symbols"
+          mkdir -p android-libs
+          cp "$so" android-libs/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hestia-rs-android-lib-${{ matrix.abi }}
+          path: android-libs/
+          if-no-files-found: error
+
+
+  package:
+    name: Package and verify the universal APK
+    needs: android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hestia-rs-android-lib-*
+          path: libs
+      - name: Build the universal APK with the existing test app identity
+        run: |
+          abis=(arm64-v8a armeabi-v7a x86 x86_64)
+          mkdir -p jni dist
+          for abi in "${abis[@]}"; do
+            cp -R "libs/hestia-rs-android-lib-$abi" "jni/$abi"
+            test -s "jni/$abi/libhestia_app.so"
+          done
+
+          sed -i 's|"\.HestiaActivity"|"com.mroz59.hestia.rs.HestiaActivity"|g; s|package="com.mroz59.hestia.rs"|package="com.mroz59.hestia.rs.test"|; s|android:label="Hestia RS"|android:label="Hestia RS (test)"|' \
+            apps/hestia-app/android/AndroidManifest.xml
+          export ANDROID_KEYSTORE="$GITHUB_WORKSPACE/tools/test-apk/test.keystore"
+          export ANDROID_KEYSTORE_PASSWORD=android
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          # Keep the version code monotonic with the 32-bit test build.
+          code=$(( ($(date +%s) - 1767225600) / 60 ))
+          scripts/android-package.sh jni apks "$code" "$version-test+${GITHUB_SHA::7}"
+          apk=dist/hestia-rs-test-universal.apk
+          mv apks/hestia-rs-android-universal.apk "$apk"
+
+          build_tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$build_tools/apksigner" verify --print-certs "$apk"
+          badging=$("$build_tools/aapt2" dump badging "$apk")
+          grep -F "package: name='com.mroz59.hestia.rs.test' versionCode='$code'" <<< "$badging"
+          actual_abis=$(sed -n 's/^native-code: //p' <<< "$badging" | tr -d "'" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort)
+          test "$actual_abis" = "$(printf '%s\n' "${abis[@]}")"
+          for abi in "${abis[@]}"; do
+            unzip -tq "$apk" "lib/$abi/libhestia_app.so"
+          done
+          manifest=$("$build_tools/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
+          grep -F 'android.intent.category.LEANBACK_LAUNCHER' <<< "$manifest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hestia-rs-universal-hdr-test
+          path: dist/hestia-rs-test-universal.apk
+          if-no-files-found: error
