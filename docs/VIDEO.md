@@ -75,6 +75,11 @@ offers compatible ten-bit formats first. The decoder reads the stream's
 colour information. If the client cannot present HDR10, the launch requests
 SDR with the usual playback settings and records the reason in the report.
 
+Hestia RS asks MediaCodec decoders for real-time, low-latency decoding. On
+direct video, Realtek's Codec2 decoders (`c2.realtek.*`, used by TCL Google
+TVs) get `vdec-lowlatency` only. With `low-latency`, they switch to a
+tunnelled output that never returns buffers, and the picture freezes.
+
 ### VA-API (Linux)
 
 `hestia-media`'s `vaapi` module, built with the `vaapi` feature (on by
