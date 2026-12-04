@@ -62,6 +62,25 @@ pub(super) fn with_helper(
 
 type VideoDecoders = Vec<(VideoCodec, String)>;
 
+pub(crate) fn dolby_vision_diagnostics() -> Result<String, String> {
+    use jni::objects::{JString, JValue};
+
+    let mut text = String::new();
+    with_helper(|env, activity, helper| {
+        let report = env
+            .call_static_method(
+                helper,
+                "dolbyVisionDiagnostics",
+                "(Landroid/app/Activity;)Ljava/lang/String;",
+                &[JValue::Object(activity)],
+            )?
+            .l()?;
+        text = env.get_string(&JString::from(report))?.into();
+        Ok(())
+    })?;
+    Ok(text)
+}
+
 /// SDR candidates in Auto order, checked for the requested size and frame rate.
 pub fn video_decoders(width: u32, height: u32, fps: u32) -> Result<VideoDecoders, String> {
     stream_video_decoders(width, height, fps, false).map(|(decoders, _, _)| decoders)

@@ -14,6 +14,7 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
+import android.media.MediaFormat;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -25,6 +26,7 @@ import android.os.PersistableBundle;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.text.InputType;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.Surface;
@@ -100,6 +102,64 @@ public final class HestiaHelper {
             }
         }
         return false;
+    }
+
+    /** Report baseline Dolby Vision capabilities for the app's current display. */
+    public static String dolbyVisionDiagnostics(Activity activity) {
+        if (Build.VERSION.SDK_INT < 24) {
+            return "Capability query unavailable before Android 7.0.";
+        }
+
+        Display display = Build.VERSION.SDK_INT >= 30
+                ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
+        Display.HdrCapabilities displayCaps = display == null ? null : display.getHdrCapabilities();
+        StringBuilder report = new StringBuilder("Active display advertises Dolby Vision: ");
+        if (displayCaps == null) {
+            report.append("unknown");
+        } else {
+            boolean advertised = false;
+            for (int type : displayCaps.getSupportedHdrTypes()) {
+                advertised |= type == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION;
+            }
+            report.append(advertised ? "yes" : "no");
+        }
+
+        report.append("\nDolby Vision decoders:");
+        boolean found = false;
+        for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (codec.isEncoder()) {
+                continue;
+            }
+            for (String type : codec.getSupportedTypes()) {
+                if (!MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION.equalsIgnoreCase(type)) {
+                    continue;
+                }
+                found = true;
+                report.append("\n  ").append(codec.getName());
+                if (Build.VERSION.SDK_INT >= 29) {
+                    report.append(codec.isHardwareAccelerated()
+                            ? " (hardware accelerated)" : " (no hardware acceleration reported)");
+                }
+                try {
+                    MediaCodecInfo.CodecProfileLevel[] profiles = codec.getCapabilitiesForType(type).profileLevels;
+                    for (MediaCodecInfo.CodecProfileLevel profile : profiles) {
+                        report.append("\n    profile 0x").append(Integer.toHexString(profile.profile))
+                                .append(", level 0x").append(Integer.toHexString(profile.level));
+                    }
+                    if (profiles.length == 0) {
+                        report.append("\n    No profiles reported.");
+                    }
+                } catch (RuntimeException unavailable) {
+                    report.append("\n    Profiles unavailable.");
+                }
+                break;
+            }
+        }
+        if (!found) {
+            report.append(" none reported");
+        }
+        report.append("\nDolby Vision 2 gaming playback: unverified by Android capability queries.");
+        return report.toString();
     }
 
     /** Check the specific component already selected for this HEVC mode. */

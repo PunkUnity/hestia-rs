@@ -191,12 +191,19 @@ impl Controller {
         let now = std::time::SystemTime::now();
         let lines = logcapture::lines_since(0);
         let mut text = format!(
-            "Hestia RS app log — {}\n{}\nThis device: {}\nThis display: {:?}\n\nHosts:\n",
+            "Hestia RS app log — {}\n{}\nThis device: {}\nThis display: {:?}\n",
             report::utc(now),
             view::version_text(),
             platform::device_summary().unwrap_or_else(|| std::env::consts::OS.to_owned()),
             platform::native_display(),
         );
+        #[cfg(target_os = "android")]
+        {
+            let dolby = platform::dolby_vision_diagnostics()
+                .unwrap_or_else(|error| format!("Capability query unavailable: {error}"));
+            text += &format!("\nDolby Vision capabilities:\n{dolby}\n");
+        }
+        text += "\nHosts:\n";
         let snapshots = self.state().snapshots.clone();
         for host in core.hosts() {
             let state = match snapshots.get(&host.id) {
