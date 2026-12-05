@@ -78,6 +78,25 @@ pub(crate) fn hdr_display_peak_nits() -> Option<u16> {
     peak
 }
 
+pub(crate) fn compressed_audio_summary() -> Result<String, String> {
+    use jni::objects::{JString, JValue};
+
+    let mut summary = String::new();
+    with_helper(|env, activity, helper| {
+        let result = env
+            .call_static_method(
+                helper,
+                "compressedAudioSummary",
+                "(Landroid/app/Activity;)Ljava/lang/String;",
+                &[JValue::Object(activity)],
+            )?
+            .l()?;
+        summary = env.get_string(&JString::from(result))?.into();
+        Ok(())
+    })?;
+    Ok(summary)
+}
+
 type VideoDecoders = Vec<(VideoCodec, String)>;
 
 /// SDR candidates in Auto order, checked for the requested size and frame rate.
