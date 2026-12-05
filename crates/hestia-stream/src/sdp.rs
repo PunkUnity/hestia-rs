@@ -585,6 +585,11 @@ a=fmtp:97 surround-params=88001234567\n";
         assert!(build_announce(&game_hdr).contains(game_mapping_attribute));
         game_hdr.hevc_hdr10plus = true;
         assert!(!build_announce(&game_hdr).contains(game_mapping_attribute));
+        game_hdr.hevc_dolby_vision = true;
+        let dolby = build_announce(&game_hdr);
+        assert!(dolby.contains(HEVC_DOLBY_VISION_ATTRIBUTE));
+        assert!(!dolby.contains(game_mapping_attribute));
+        assert!(!dolby.contains(HEVC_HDR10PLUS_ATTRIBUTE));
 
         let mut high_bitrate = p;
         high_bitrate.bitrate_kbps = 3_000_000;

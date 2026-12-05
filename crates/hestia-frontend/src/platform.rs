@@ -14,7 +14,9 @@ mod radio;
 mod reports;
 
 #[cfg(target_os = "android")]
-pub(crate) use android::{compressed_audio_summary, hdr_display_luminance, hdr_display_peak_nits, stream_video_decoders};
+pub(crate) use android::{
+    compressed_audio_summary, hdr_display_luminance, hdr_display_peak_nits, stream_video_decoders,
+};
 #[cfg(target_os = "android")]
 pub use android::{set_android_app, video_decoders};
 pub use clipboard::{clipboard_stamp, clipboard_text, set_clipboard_text};
