@@ -231,6 +231,11 @@ fn load_helper(
             sig: "(Landroid/view/Surface;)V".into(),
             fn_ptr: native_video_surface as *mut std::ffi::c_void,
         },
+        jni::NativeMethod {
+            name: "nativeVideoLayout".into(),
+            sig: "(Ljava/lang/String;)V".into(),
+            fn_ptr: native_video_layout as *mut std::ffi::c_void,
+        },
     ];
     env.register_native_methods(&class, &methods)?;
     log::info!("Android helper loaded");
@@ -268,5 +273,15 @@ extern "system" fn native_video_surface(
     // reference to a Surface, or null.
     unsafe {
         hestia_media::direct_video::set_surface_from_java(env.get_raw().cast(), surface.as_raw().cast());
+    }
+}
+
+extern "system" fn native_video_layout(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    details: jni::objects::JString<'_>,
+) {
+    if let Ok(details) = env.get_string(&details) {
+        log::info!("Android Direct video layout: {}", details.to_string_lossy());
     }
 }

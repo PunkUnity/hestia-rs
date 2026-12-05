@@ -8,7 +8,10 @@ import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
+import android.graphics.Insets;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Region;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
@@ -66,6 +69,8 @@ public final class HestiaHelper {
 
     /** The direct video surface appeared, or went away (null). */
     static native void nativeVideoSurface(Surface surface);
+
+    static native void nativeVideoLayout(String details);
 
     /**
      * Whether a HEVC or AV1 decoder lists a Main 10 HDR10 or HDR10+ profile.
@@ -663,6 +668,7 @@ public final class HestiaHelper {
         private final int fps;
         private final int[] windowLocation = new int[2];
         private int scale;
+        private String lastLayout;
 
         VideoView(Context context, int width, int height, int fps, int scale) {
             super(context);
@@ -672,7 +678,14 @@ public final class HestiaHelper {
             this.scale = scale;
             setFocusable(false);
             setZOrderOnTop(false);
-            getHolder().addCallback(this);
+            SurfaceHolder holder = getHolder();
+            int uiMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK;
+            if (uiMode == Configuration.UI_MODE_TYPE_TELEVISION) {
+                // Keep the decoder's buffers at the stream size while immersive mode
+                // and picture scaling change the SurfaceView's onscreen bounds.
+                holder.setFixedSize(videoWidth, videoHeight);
+            }
+            holder.addCallback(this);
         }
 
         @Override
@@ -727,10 +740,48 @@ public final class HestiaHelper {
         }
 
         @Override
-        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+            super.onLayout(changed, left, top, right, bottom);
+            if (changed) {
+                reportVideoLayout();
+            }
+        }
+
+        @Override
+        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            reportVideoLayout();
+        }
+
+        private void reportVideoLayout() {
+            SurfaceHolder holder = getHolder();
+            if (getWidth() <= 0 || getHeight() <= 0 || !holder.getSurface().isValid()) {
+                return;
+            }
+            View root = getRootView();
+            Rect buffer = holder.getSurfaceFrame();
+            getLocationInWindow(windowLocation);
+            String details = "window " + root.getWidth() + "x" + root.getHeight()
+                    + ", view " + getWidth() + "x" + getHeight()
+                    + " at (" + windowLocation[0] + "," + windowLocation[1] + ")"
+                    + ", buffer " + buffer.width() + "x" + buffer.height();
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsets rootInsets = getRootWindowInsets();
+                if (rootInsets != null) {
+                    Insets insets = rootInsets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    details += ", insets " + insets.left + "/" + insets.top
+                            + "/" + insets.right + "/" + insets.bottom;
+                }
+            }
+            if (!details.equals(lastLayout)) {
+                lastLayout = details;
+                nativeVideoLayout(details);
+            }
+        }
 
         @Override
         public void surfaceDestroyed(SurfaceHolder holder) {
+            lastLayout = null;
             nativeVideoSurface(null);
         }
     }
