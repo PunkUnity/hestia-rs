@@ -73,6 +73,15 @@ fn near(a: [u8; 4], b: [u8; 3]) -> bool {
 }
 
 #[test]
+fn limits_stream_rate_to_the_level_5_2_macroblock_budget() {
+    let decoder = OpenH264Decoder::new(Colorimetry::default()).unwrap();
+    assert_eq!(decoder.max_stream_fps(3840, 2160), Ok(64));
+    assert_eq!(decoder.max_stream_fps(2560, 1440), Ok(144));
+    assert_eq!(decoder.max_stream_fps(1920, 1081), Ok(254));
+    assert!(decoder.max_stream_fps(7680, 4320).is_err());
+}
+
+#[test]
 fn splits_the_fixture() {
     let units = access_units(CLIP);
     assert_eq!(units.len(), 6);

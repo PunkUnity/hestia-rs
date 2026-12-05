@@ -121,6 +121,12 @@ pub trait FrameDecoder: Send {
     fn set_hevc_dolby_vision(&mut self, _enabled: bool) {}
     fn name(&self) -> &'static str;
     fn supports(&self, format: VideoFormat) -> bool;
+
+    /// Maximum stream rate for this decoder and coded picture size.
+    fn max_stream_fps(&self, _width: u32, _height: u32) -> Result<u32, String> {
+        Ok(u32::MAX)
+    }
+
     /// Called once the stream's format and size are known, before the
     /// first frame (hardware decoders are created here).
     fn configure(&mut self, _format: VideoFormat, _width: u32, _height: u32, _fps: u32) -> Result<(), String> {

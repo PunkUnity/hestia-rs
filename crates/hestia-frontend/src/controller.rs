@@ -959,6 +959,13 @@ impl Controller {
                         let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info.codec_mode_support)
                             .map_err(CoreError::Invalid)?;
                         launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info.codec_mode_support);
+                        if let Some(notice) = launch::apply_decoder_rate_limit(&mut effective, &*decoder.decoder.0)
+                            .map_err(CoreError::Invalid)?
+                        {
+                            info!("{notice}");
+                            report::lock(&session_report).field("Launch", "frame rate fallback", &notice);
+                            c.toast(notice);
+                        }
                         if launch.hdr_fallback {
                             report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
                         }
