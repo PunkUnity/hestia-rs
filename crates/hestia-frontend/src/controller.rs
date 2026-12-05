@@ -970,6 +970,30 @@ impl Controller {
                         let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info.codec_mode_support)
                             .map_err(CoreError::Invalid)?;
                         launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info.codec_mode_support);
+                        let max_fps = decoder
+                            .decoder
+                            .0
+                            .max_stream_fps(effective.width, effective.height)
+                            .map_err(CoreError::Invalid)?;
+                        if effective.fps > max_fps {
+                            let requested = effective.fps;
+                            effective.fps = crate::view::FRAME_RATES
+                                .into_iter()
+                                .rfind(|&fps| fps <= max_fps)
+                                .unwrap_or(max_fps);
+                            let notice = format!(
+                                "{} supports {}×{} at up to {} fps. Requested {} fps, streaming at {} fps.",
+                                decoder.decoder.0.name(),
+                                effective.width,
+                                effective.height,
+                                max_fps,
+                                requested,
+                                effective.fps
+                            );
+                            info!("{notice}");
+                            report::lock(&session_report).field("Launch", "frame rate fallback", &notice);
+                            c.toast(notice);
+                        }
                         if let Some(check) = hdr_check {
                             let mut report = report::lock(&session_report);
                             report.field(

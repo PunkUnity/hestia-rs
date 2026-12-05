@@ -102,6 +102,20 @@ impl FrameDecoder for OpenH264Decoder {
         format.codec == VideoCodec::H264 && !format.ten_bit && !format.yuv444
     }
 
+    fn max_stream_fps(&self, width: u32, height: u32) -> Result<u32, String> {
+        // OpenH264 accepts SPS levels through 5.2. A host encoding above
+        // either Annex A limit can signal level 6, which OpenH264 rejects.
+        const MAX_FRAME_MACROBLOCKS: u64 = 36_864;
+        const MAX_MACROBLOCKS_PER_SECOND: u64 = 2_073_600;
+        let macroblocks = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+        if !(1..=MAX_FRAME_MACROBLOCKS).contains(&macroblocks) {
+            return Err(format!(
+                "OpenH264 cannot decode {width}×{height}. Choose a lower resolution or use a hardware decoder."
+            ));
+        }
+        Ok((MAX_MACROBLOCKS_PER_SECOND / macroblocks) as u32)
+    }
+
     fn decode(&mut self, frame: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
         let now = Instant::now();
         self.decode_timed(frame, out, FrameTiming::new(frame, now, now))
