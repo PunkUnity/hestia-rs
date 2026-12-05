@@ -5,6 +5,7 @@
 # HESTIA_TEST_ABI can select armeabi-v7a for a 32-bit TV.
 # HESTIA_INSTALLED_APK optionally supplies the installed base APK for verification.
 # With it, the original app ID, signer, and version floor are taken from that APK.
+# HESTIA_TEST_INSTALLED_VERSION_CODE can supply an additional version floor.
 # Official packages additionally require the original ANDROID_KEYSTORE credentials.
 # Usage: tools/test-apk/build.sh [output-dir] (default: apks/ in the source checkout)
 set -euo pipefail
@@ -108,7 +109,12 @@ if [[ $local_signer != "$expected_signer" ]]; then
 fi
 
 out=$(mkdir -p "${1:-$root/apks}" && cd "${1:-$root/apks}" && pwd)
-state="${XDG_STATE_HOME:-$HOME/.local/state}/hestia-rs/builds"
+state_base=${XDG_STATE_HOME:-$HOME/.local/state}
+state="$state_base/hestia-rs/builds/$package_id"
+# Preserve the lock and version code used by the earlier verified Pixel builder.
+if [[ $variant == test ]]; then
+    state="$state_base/hestia-rs-test"
+fi
 mkdir -p "$state"
 cd "$root"
 commit=$(git rev-parse --short=7 HEAD)
@@ -137,16 +143,19 @@ sed -i "s|\"\.HestiaActivity\"|\"com.mroz59.hestia.rs.HestiaActivity\"|g; s|pack
 # The version floor is shared by every ABI and checkout for this app ID.
 version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 code=$(( ($(date +%s) - 1767225600) / 60 + 1 ))
-exec 9>"$state/$package_id.lock"
+exec 9>"$state/build.lock"
 flock 9
-version_state="$state/$package_id.version"
+version_state="$state/version-code"
 last_code=0
 if [[ -e "$version_state" ]]; then
     read -r last_code < "$version_state"
-    [[ $last_code =~ ^[1-9][0-9]*$ ]] || { echo "Invalid saved version code." >&2; exit 1; }
+    [[ $last_code =~ ^[1-9][0-9]{0,9}$ ]] || { echo "Invalid saved version code." >&2; exit 1; }
 fi
 if (( code <= last_code )); then code=$((last_code + 1)); fi
 if (( code <= installed_code )); then code=$((installed_code + 1)); fi
+floor=${HESTIA_TEST_INSTALLED_VERSION_CODE:-0}
+[[ $floor =~ ^(0|[1-9][0-9]{0,9})$ ]] || { echo "Invalid installed version code." >&2; exit 1; }
+if (( code <= floor )); then code=$((floor + 1)); fi
 if (( code <= 0 || code > 2100000000 )); then
     echo "No permitted Android version code remains for this package." >&2
     exit 1
