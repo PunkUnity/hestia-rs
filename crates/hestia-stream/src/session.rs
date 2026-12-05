@@ -62,6 +62,7 @@ impl StreamSession {
             formats: config.video_formats.clone(),
             hevc_hdr10plus: config.hevc_hdr10plus,
             hdr_game_peak_nits: config.hdr_game_peak_nits,
+            hevc_dolby_vision: config.hevc_dolby_vision,
             audio_channels: config.audio_channels,
             audio_channel_mask: config.audio_channel_mask,
             streaming_remotely: config.streaming_remotely,
@@ -114,6 +115,7 @@ impl StreamSession {
                 packet_size: announced_packet_size,
                 format: negotiated.video_format,
                 hevc_hdr10plus: negotiated.hevc_hdr10plus,
+                hevc_dolby_vision: negotiated.hevc_dolby_vision,
                 width: config.width,
                 height: config.height,
                 fps: config.fps,
@@ -209,6 +211,10 @@ impl StreamSession {
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::FirstFrame)) => {
                                 listener.on_event(StreamEvent::FirstFrame);
+                                (None, false)
+                            }
+                            Ok(SessionFeedback::Video(VideoFeedback::DolbyVisionMetadata)) => {
+                                listener.on_event(StreamEvent::DolbyVisionMetadata);
                                 (None, false)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::Hdr10PlusMetadata)) => {
@@ -402,6 +408,7 @@ mod tests {
             }],
             hevc_hdr10plus: false,
             hdr_game_peak_nits: None,
+            hevc_dolby_vision: false,
             audio_channels: 2,
             audio_channel_mask: 3,
             remote_input_key: key,

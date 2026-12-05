@@ -21,6 +21,7 @@
 
 pub mod audio;
 pub mod control;
+pub mod dolby_vision;
 pub mod enet;
 pub mod fec;
 pub mod input;
@@ -61,6 +62,7 @@ pub struct StreamConfig {
     /// The selected HEVC decoder and target display support in-band HDR10+.
     pub hevc_hdr10plus: bool,
     pub hdr_game_peak_nits: Option<u16>,
+    pub hevc_dolby_vision: bool,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
     /// `rikey` / `rikeyid` from `/launch`.
@@ -119,6 +121,7 @@ pub enum StreamEvent {
     HdrMode(bool),
     /// A received HEVC picture contains registered HDR10+ dynamic metadata.
     Hdr10PlusMetadata,
+    DolbyVisionMetadata,
     Terminated {
         reason: String,
         graceful: bool,

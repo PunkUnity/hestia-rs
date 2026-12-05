@@ -118,6 +118,7 @@ impl FrameTiming {
 /// Consumes compressed access units. Decoders with asynchronous output can
 /// return the timing of a previous input when that picture becomes available.
 pub trait FrameDecoder: Send {
+    fn set_hevc_dolby_vision(&mut self, _enabled: bool) {}
     fn name(&self) -> &'static str;
     fn supports(&self, format: VideoFormat) -> bool;
     /// Called once the stream's format and size are known, before the
@@ -415,6 +416,12 @@ impl DecodingSink {
 }
 
 impl VideoSink for DecodingSink {
+    fn set_hevc_dolby_vision(&mut self, enabled: bool) {
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.set_hevc_dolby_vision(enabled);
+        }
+    }
+
     fn setup(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
         let mut decoder = self.decoder.take().ok_or("decoder already set up")?;
         if !decoder.supports(format) {

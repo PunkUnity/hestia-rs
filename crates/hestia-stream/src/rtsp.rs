@@ -285,6 +285,7 @@ pub struct HandshakeConfig {
     pub formats: Vec<VideoFormat>,
     pub hevc_hdr10plus: bool,
     pub hdr_game_peak_nits: Option<u16>,
+    pub hevc_dolby_vision: bool,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
     pub streaming_remotely: bool,
@@ -303,6 +304,7 @@ pub struct Negotiated {
     pub video_format: VideoFormat,
     /// The client requested in-band HDR10+. Receipt is confirmed separately.
     pub hevc_hdr10plus: bool,
+    pub hevc_dolby_vision: bool,
     pub audio_format: AudioFormat,
     pub audio_packet_duration_ms: u32,
     pub encryption_enabled: u32,
@@ -473,11 +475,15 @@ pub fn handshake(cfg: &HandshakeConfig) -> Result<Negotiated, RtspError> {
         None,
     )?;
     let host_sdp = HostSdp::new(String::from_utf8_lossy(&describe.body).into_owned());
-    let hdr10plus_format = cfg
-        .hevc_hdr10plus
+    let dolby_vision_format = cfg
+        .hevc_dolby_vision
+        .then(|| host_sdp.negotiate_dolby_vision(&cfg.formats, cfg.server_codec_modes))
+        .flatten();
+    let hdr10plus_format = (dolby_vision_format.is_none() && cfg.hevc_hdr10plus)
         .then(|| host_sdp.negotiate_hdr10plus(&cfg.formats, cfg.server_codec_modes))
         .flatten();
-    let video_format = hdr10plus_format
+    let video_format = dolby_vision_format
+        .or(hdr10plus_format)
         .or_else(|| host_sdp.negotiate_video(&cfg.formats, cfg.server_codec_modes))
         .ok_or(RtspError::NoCommonVideoFormat)?;
     let (normal_audio, high_audio) = host_sdp.opus_configs(cfg.audio_channels);
@@ -541,6 +547,7 @@ pub fn handshake(cfg: &HandshakeConfig) -> Result<Negotiated, RtspError> {
             .unwrap_or(0),
         video_format,
         hevc_hdr10plus: hdr10plus_format.is_some(),
+        hevc_dolby_vision: dolby_vision_format.is_some(),
         audio_format,
         audio_packet_duration_ms: 5,
         encryption_enabled: encryption,
@@ -561,12 +568,18 @@ pub fn handshake(cfg: &HandshakeConfig) -> Result<Negotiated, RtspError> {
             info!("the negotiated video format does not carry HEVC HDR10+");
         }
     }
+    if negotiated.hevc_dolby_vision {
+        info!("requesting Dolby Vision Profile 8.1 on the negotiated HEVC Main10 stream");
+    } else if cfg.hevc_dolby_vision {
+        info!("this host session did not offer a compatible Dolby Vision Profile 8.1 stream");
+    }
     let hdr_game_peak_nits = cfg.hdr_game_peak_nits.filter(|peak| {
         host_sdp.supports_game_hdr_mapping()
             && video_format.codec == crate::sink::VideoCodec::Hevc
             && video_format.ten_bit
             && !video_format.yuv444
             && !negotiated.hevc_hdr10plus
+            && !negotiated.hevc_dolby_vision
             && (100..=10_000).contains(peak)
     });
     if let Some(peak) = hdr_game_peak_nits {
@@ -581,6 +594,7 @@ pub fn handshake(cfg: &HandshakeConfig) -> Result<Negotiated, RtspError> {
         format: video_format,
         hevc_hdr10plus: negotiated.hevc_hdr10plus,
         hdr_game_peak_nits,
+        hevc_dolby_vision: negotiated.hevc_dolby_vision,
         audio_channels: cfg.audio_channels,
         audio_channel_mask: cfg.audio_channel_mask,
         high_quality_audio,

@@ -73,6 +73,12 @@ impl HostSdp {
             .any(|line| line.trim_end() == "a=x-hermes-video[0].gameHdrMapping:1")
     }
 
+    pub(crate) fn supports_hevc_dolby_vision(&self) -> bool {
+        self.raw
+            .lines()
+            .any(|line| line.trim_end() == HEVC_DOLBY_VISION_ATTRIBUTE)
+    }
+
     pub fn supports_av1(&self) -> bool {
         self.raw.contains("AV1/90000")
     }
@@ -161,6 +167,24 @@ impl HostSdp {
         }
     }
 
+    /// Dolby Vision 8.1 carries HEVC Main 10 and never selects an 8-bit or 4:4:4 mode.
+    pub(crate) fn negotiate_dolby_vision(
+        &self,
+        wanted: &[VideoFormat],
+        server_codec_modes: u32,
+    ) -> Option<VideoFormat> {
+        let format = VideoFormat {
+            codec: VideoCodec::Hevc,
+            ten_bit: true,
+            yuv444: false,
+        };
+        if self.supports_hevc_dolby_vision() && wanted.contains(&format) {
+            self.negotiate_video(&[format], server_codec_modes)
+        } else {
+            None
+        }
+    }
+
     /// Picks the first offered format supported by the host.
     pub fn negotiate_video(&self, wanted: &[VideoFormat], server_codec_modes: u32) -> Option<VideoFormat> {
         wanted.iter().copied().find(|format| {
@@ -229,6 +253,7 @@ pub struct AnnounceParams {
     pub format: VideoFormat,
     pub hevc_hdr10plus: bool,
     pub hdr_game_peak_nits: Option<u16>,
+    pub hevc_dolby_vision: bool,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
     pub high_quality_audio: bool,
@@ -245,6 +270,7 @@ pub struct AnnounceParams {
     pub encoder_csc_mode: u32,
 }
 
+const HEVC_DOLBY_VISION_ATTRIBUTE: &str = "a=x-hermes-video[0].dolbyVision81:1";
 const HEVC_HDR10PLUS_ATTRIBUTE: &str = "a=x-hermes-video[0].hdr10plus:1";
 
 /// Builds the ANNOUNCE body. Attribute names and order follow common-c.
@@ -339,7 +365,9 @@ pub fn build_announce(p: &AnnounceParams) -> String {
     }
     a("x-nv-video[0].dynamicRangeMode", u8::from(p.format.ten_bit).to_string());
     if p.format.codec == VideoCodec::Hevc && p.format.ten_bit && !p.format.yuv444 {
-        if p.hevc_hdr10plus {
+        if p.hevc_dolby_vision {
+            a("x-hermes-video[0].dolbyVision81", "1".into());
+        } else if p.hevc_hdr10plus {
             a("x-hermes-video[0].hdr10plus", "1".into());
         } else if let Some(peak) = p.hdr_game_peak_nits {
             a("x-hermes-video[0].gameHdrPeakNits", peak.to_string());
@@ -517,6 +545,7 @@ a=fmtp:97 surround-params=88001234567\n";
             },
             hevc_hdr10plus: false,
             hdr_game_peak_nits: None,
+            hevc_dolby_vision: false,
             audio_channels: 2,
             audio_channel_mask: 3,
             high_quality_audio: false,

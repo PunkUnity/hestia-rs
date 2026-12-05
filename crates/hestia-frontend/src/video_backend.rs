@@ -22,6 +22,7 @@ pub(crate) struct StreamVideo {
     pub(crate) decoder: DecoderChoice,
     pub(crate) gpu: Option<Arc<GpuOutput>>,
     pub(crate) hevc_hdr10plus: bool,
+    pub(crate) hevc_dolby_vision: bool,
 }
 
 impl StreamVideo {
@@ -90,12 +91,17 @@ impl StreamVideo {
                 decoder,
                 gpu,
                 hevc_hdr10plus: false,
+                hevc_dolby_vision: false,
             });
         }
         #[cfg(target_os = "android")]
         let mut hevc_hdr10plus = false;
+        #[cfg(target_os = "android")]
+        let mut hevc_dolby_vision = false;
         #[cfg(not(target_os = "android"))]
         let hevc_hdr10plus = false;
+        #[cfg(not(target_os = "android"))]
+        let hevc_dolby_vision = false;
         #[cfg(target_os = "android")]
         let decoder = select_decoder_for_renderer(
             colorimetry,
@@ -112,12 +118,22 @@ impl StreamVideo {
                     Default::default()
                 });
                 hevc_hdr10plus = settings.direct_video && hevc_dynamic_hdr;
+                let dolby = if settings.direct_video
+                    && settings.video_range == hestia_core::VideoRange::DolbyVision
+                    && ten_bit.contains(&hestia_media::VideoCodec::Hevc)
+                {
+                    crate::platform::dolby_vision81_decoder(settings.width, settings.height, settings.fps)
+                } else {
+                    None
+                };
+                hevc_dolby_vision = dolby.is_some();
                 probe_android_decoder(
                     colorimetry,
                     candidates,
                     gpu.clone(),
                     settings.frame_pacing == hestia_core::FramePacing::Balanced,
                     ten_bit,
+                    dolby,
                 )
             },
             // Android's renderer draws hardware buffers only: OpenH264
@@ -147,6 +163,7 @@ impl StreamVideo {
             decoder,
             gpu,
             hevc_hdr10plus,
+            hevc_dolby_vision,
         })
     }
 }
@@ -231,6 +248,7 @@ mod tests {
                     ),
                     gpu: None,
                     hevc_hdr10plus: false,
+                    hevc_dolby_vision: false,
                 })
             })
             .unwrap();
@@ -275,6 +293,7 @@ mod tests {
                 ),
                 gpu: None,
                 hevc_hdr10plus: false,
+                hevc_dolby_vision: false,
             })
         })
         .unwrap();

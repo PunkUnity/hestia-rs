@@ -71,6 +71,16 @@ public final class HestiaHelper {
     /**
      * Whether a HEVC or AV1 decoder lists a Main 10 HDR10 or HDR10+ profile.
      */
+    private static boolean supportsDolbyVision81(MediaCodecInfo.CodecCapabilities caps, int level) {
+        for (MediaCodecInfo.CodecProfileLevel profile : caps.profileLevels) {
+            if (profile.profile == MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt
+                    && profile.level >= level) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean supportsHdr10(MediaCodecInfo.CodecCapabilities caps, String mime) {
         if (!"video/hevc".equalsIgnoreCase(mime) && !"video/av01".equalsIgnoreCase(mime)) {
             return false;
@@ -128,7 +138,8 @@ public final class HestiaHelper {
         if (Build.VERSION.SDK_INT < 24) {
             return false;
         }
-        android.view.Display display = activity.getWindowManager().getDefaultDisplay();
+        android.view.Display display = Build.VERSION.SDK_INT >= 30
+                ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
         android.view.Display.HdrCapabilities caps = display == null ? null : display.getHdrCapabilities();
         if (caps == null) {
             return false;
@@ -164,8 +175,22 @@ public final class HestiaHelper {
         return false;
     }
 
+    /** Profile 8 requires a decoder and the active Dolby Vision output. */
+    public static String findDolbyVision81Decoder(Activity activity, int width, int height, int fps, int level) {
+        if (Build.VERSION.SDK_INT < 27
+                || !displaySupportsHdrType(activity, android.view.Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION)) {
+            return null;
+        }
+        return findVideoDecoder("video/dolby-vision", width, height, fps, false, 1 << (level - 1));
+    }
+
     /** A regular hardware decoder for the requested stream mode. */
     public static String findVideoDecoder(String mime, int width, int height, int fps, boolean hdr10) {
+        return findVideoDecoder(mime, width, height, fps, hdr10, 0);
+    }
+
+    private static String findVideoDecoder(String mime, int width, int height, int fps,
+                                           boolean hdr10, int dolbyLevel) {
         for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (codec.isEncoder()) {
                 continue;
@@ -190,6 +215,7 @@ public final class HestiaHelper {
                             && !caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
                             && !caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_TunneledPlayback)
                             && (!hdr10 || supportsHdr10(caps, mime))
+                            && (dolbyLevel == 0 || supportsDolbyVision81(caps, dolbyLevel))
                             && video.areSizeAndRateSupported(width, height, fps)) {
                         return name;
                     }

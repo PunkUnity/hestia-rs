@@ -76,6 +76,8 @@ impl fmt::Debug for KeyframeRequester {
 /// `submit` runs on the network receive thread: implementations must not
 /// block on decoding there (queue the frame and decode elsewhere).
 pub trait VideoSink: Send {
+    /// Called before setup with the negotiated HEVC metadata mode.
+    fn set_hevc_dolby_vision(&mut self, _enabled: bool) {}
     fn setup(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String>;
     /// Called once before `setup` with a handle for asynchronous IDR requests.
     fn attach_keyframe_requester(&mut self, _requester: KeyframeRequester) {}

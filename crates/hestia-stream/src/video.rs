@@ -726,6 +726,7 @@ pub struct VideoConfig {
     pub packet_size: u32,
     pub format: VideoFormat,
     pub hevc_hdr10plus: bool,
+    pub hevc_dolby_vision: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -767,6 +768,7 @@ pub enum VideoFeedback {
     NeedIdr { loss_detected_at: Option<Instant> },
     FirstFrame,
     Hdr10PlusMetadata,
+    DolbyVisionMetadata,
     NoVideo,
     VideoStalled,
     SocketFailed(String),
@@ -968,6 +970,7 @@ impl VideoReceiver {
         sink.attach_failure_handler(Box::new(move |why| {
             failed(VideoFeedback::SinkFailed(why));
         }));
+        sink.set_hevc_dolby_vision(cfg.hevc_dolby_vision);
         sink.setup(cfg.format, cfg.width, cfg.height, cfg.fps)
             .map_err(|e| io::Error::other(format!("video decoder setup failed: {e}")))?;
         let socket = bind_udp(&cfg.remote)?;
@@ -1101,6 +1104,7 @@ fn receive_loop(
     let mut activity = VideoActivity::new(Instant::now());
     let mut first_frame = false;
     let mut check_hdr10plus = cfg.hevc_hdr10plus;
+    let mut check_dolby_vision = cfg.hevc_dolby_vision;
     let mut idr = IdrRequests::default();
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(cfg.fps.max(1)));
     idr.note_timing(&counters.recovery);
@@ -1197,6 +1201,10 @@ fn receive_loop(
                     }
                 }
                 AssemblerOutput::Frame(frame) => {
+                    if check_dolby_vision && crate::dolby_vision::has_rpu(&frame.data) {
+                        check_dolby_vision = false;
+                        emit(VideoFeedback::DolbyVisionMetadata);
+                    }
                     if check_hdr10plus && contains_hevc_hdr10plus(&frame.data) {
                         check_hdr10plus = false;
                         emit(VideoFeedback::Hdr10PlusMetadata);

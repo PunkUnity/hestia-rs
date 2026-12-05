@@ -36,3 +36,6 @@ pub use network::route_for;
 pub(crate) use network::{configure_stream_network, stream_network_metered};
 pub use radio::{audio_output_name, radio_summary, radio_value, shared_band_warning, wifi_band};
 pub use reports::{export_label, export_report, open_url, reports_dir};
+
+#[cfg(target_os = "android")]
+pub(crate) use android::dolby_vision81_decoder;

@@ -1437,7 +1437,7 @@ export component SettingsPage inherits Page {
     in-out property <float> metered-bitrate-mbps;
     in-out property <int> codec;
     in-out property <int> audio;
-    // 0 SDR, 1 HDR, 2 HDR10+
+    // 0 SDR, 1 HDR, 2 HDR10+, 3 Dolby Vision
     in-out property <int> video-range;
     in-out property <bool> virtual-display;
     in-out property <bool> host-audio;
@@ -1518,6 +1518,7 @@ export component SettingsPage inherits Page {
     property <int> preview-row: 38;
     property <int> statistics-row: 40;
     property <int> hdr10plus-row: 41;
+    property <int> dolby-vision-row: 42;
     property <string> custom-text;
     property <string> profile-text;
     private property <float> minimum-bitrate: 0.5;
@@ -1605,8 +1606,9 @@ export component SettingsPage inherits Page {
         if (from == 24) { return dir > 0 ? 5 : 4; }
         if (root.android && ((from == 4 && dir > 0) || (from == 5 && dir < 0))) { return 24; }
         if (from == 6 && dir > 0) { return root.android ? root.hdr10plus-row : 15; }
-        if (from == root.hdr10plus-row) { return dir > 0 ? 15 : 6; }
-        if (from == 15) { return dir > 0 ? 7 : root.android ? root.hdr10plus-row : 6; }
+        if (from == root.hdr10plus-row) { return dir > 0 ? root.dolby-vision-row : 6; }
+        if (from == root.dolby-vision-row) { return dir > 0 ? 15 : root.hdr10plus-row; }
+        if (from == 15) { return dir > 0 ? 7 : root.android ? root.dolby-vision-row : 6; }
         if (from == 7 && dir < 0) { return 15; }
         if (from == 19) { return dir > 0 ? 8 : 7; }
         // 28 closes the Decoding group, after 8 when that row is shown and
@@ -1953,8 +1955,8 @@ export component SettingsPage inherits Page {
                         title: "High Definition Media";
                         SwitchRow {
                             label: "HDR";
-                            hint: root.android ? "Standard HDR. Turn both video modes off for SDR." : "Standard HDR. Turn off for SDR.";
-                            checked: root.video-range == 1 || (!root.android && root.video-range == 2);
+                            hint: root.android ? "Standard HDR. Turn all video modes off for SDR." : "Standard HDR. Turn off for SDR.";
+                            checked: root.video-range == 1 || (!root.android && root.video-range > 1);
                             controlled: true;
                             want-focus: root.at(6);
                             nav(k) => { return root.move(6, k); }
@@ -1970,6 +1972,16 @@ export component SettingsPage inherits Page {
                             nav(k) => { return root.move(root.hdr10plus-row, k); }
                             entered => { root.nav = root.hdr10plus-row; }
                             toggled(on) => { root.video-range = on ? 2 : 0; }
+                        }
+                        if root.android: SwitchRow {
+                            label: "Dolby Vision";
+                            hint: "Profile 8.1 on compatible devices and hosts. Falls back to HDR or SDR.";
+                            checked: root.video-range == 3;
+                            controlled: true;
+                            want-focus: root.at(root.dolby-vision-row);
+                            nav(k) => { return root.move(root.dolby-vision-row, k); }
+                            entered => { root.nav = root.dolby-vision-row; }
+                            toggled(on) => { root.video-range = on ? 3 : 0; }
                         }
                         ChoiceRow {
                             label: "Speakers";

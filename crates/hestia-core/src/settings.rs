@@ -54,10 +54,11 @@ pub enum VideoRange {
     Sdr,
     Hdr,
     Hdr10Plus,
+    DolbyVision,
 }
 
 impl VideoRange {
-    pub const ALL: [Self; 3] = [Self::Sdr, Self::Hdr, Self::Hdr10Plus];
+    pub const ALL: [Self; 4] = [Self::Sdr, Self::Hdr, Self::Hdr10Plus, Self::DolbyVision];
 
     pub fn is_hdr(self) -> bool {
         self != Self::Sdr
@@ -68,6 +69,7 @@ impl VideoRange {
             Self::Sdr => "SDR",
             Self::Hdr => "HDR",
             Self::Hdr10Plus => "HDR10+",
+            Self::DolbyVision => "Dolby Vision",
         }
     }
 }
