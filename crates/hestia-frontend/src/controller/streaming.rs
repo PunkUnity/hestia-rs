@@ -646,10 +646,6 @@ impl Controller {
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
         let requested = launched.settings.video_range;
         config.hevc_hdr10plus = requested == VideoRange::Hdr10Plus && video.hevc_hdr10plus;
-        #[cfg(target_os = "android")]
-        if launched.request.hdr && requested == VideoRange::Hdr {
-            config.hdr_game_peak_nits = crate::platform::hdr_display_peak_nits();
-        }
         config.hevc_dolby_vision = requested == VideoRange::DolbyVision && video.hevc_dolby_vision;
         if requested == VideoRange::DolbyVision {
             report::lock(&session_report).field(
@@ -657,6 +653,10 @@ impl Controller {
                 "device Dolby Vision Profile 8.1 support",
                 video.hevc_dolby_vision,
             );
+        }
+        #[cfg(target_os = "android")]
+        if launched.request.hdr && requested == VideoRange::Hdr {
+            config.hdr_game_peak_nits = crate::platform::hdr_display_peak_nits();
         }
         let hdr = Arc::new(Mutex::new(HdrStatus {
             requested,

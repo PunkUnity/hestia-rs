@@ -94,17 +94,12 @@ public final class HestiaHelper {
         return false;
     }
 
-    /** Whether the activity's display shows HDR10 (API 24+). */
-    public static boolean displaySupportsHdr10(Activity activity) {
-        return displaySupportsHdrType(activity, android.view.Display.HdrCapabilities.HDR_TYPE_HDR10);
-    }
-
     /** Peak HDR luminance in nits for the active display, or zero when unavailable. */
     public static int hdrDisplayPeakNits(Activity activity) {
         if (Build.VERSION.SDK_INT < 24) {
             return 0;
         }
-        Display display = Build.VERSION.SDK_INT >= 30
+        android.view.Display display = Build.VERSION.SDK_INT >= 30
                 ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
         android.view.Display.HdrCapabilities caps = display == null ? null : display.getHdrCapabilities();
         if (caps == null) {
@@ -112,6 +107,11 @@ public final class HestiaHelper {
         }
         float peak = caps.getDesiredMaxLuminance();
         return Float.isFinite(peak) && peak >= 100 && peak <= 10000 ? Math.round(peak) : 0;
+    }
+
+    /** Whether the activity's display shows HDR10 (API 24+). */
+    public static boolean displaySupportsHdr10(Activity activity) {
+        return displaySupportsHdrType(activity, android.view.Display.HdrCapabilities.HDR_TYPE_HDR10);
     }
 
     /** Display-reported target luminance, for the optional HDR diagnostic. */

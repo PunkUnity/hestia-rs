@@ -67,16 +67,16 @@ impl HostSdp {
         self.raw.lines().any(|line| line.trim_end() == HEVC_HDR10PLUS_ATTRIBUTE)
     }
 
-    pub(crate) fn supports_game_hdr_mapping(&self) -> bool {
-        self.raw
-            .lines()
-            .any(|line| line.trim_end() == "a=x-hermes-video[0].gameHdrMapping:1")
-    }
-
     pub(crate) fn supports_hevc_dolby_vision(&self) -> bool {
         self.raw
             .lines()
             .any(|line| line.trim_end() == HEVC_DOLBY_VISION_ATTRIBUTE)
+    }
+
+    pub(crate) fn supports_game_hdr_mapping(&self) -> bool {
+        self.raw
+            .lines()
+            .any(|line| line.trim_end() == "a=x-hermes-video[0].gameHdrMapping:1")
     }
 
     pub fn supports_av1(&self) -> bool {
@@ -252,8 +252,8 @@ pub struct AnnounceParams {
     pub bitrate_kbps: u32,
     pub format: VideoFormat,
     pub hevc_hdr10plus: bool,
-    pub hdr_game_peak_nits: Option<u16>,
     pub hevc_dolby_vision: bool,
+    pub hdr_game_peak_nits: Option<u16>,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
     pub high_quality_audio: bool,
@@ -544,8 +544,8 @@ a=fmtp:97 surround-params=88001234567\n";
                 yuv444: false,
             },
             hevc_hdr10plus: false,
-            hdr_game_peak_nits: None,
             hevc_dolby_vision: false,
+            hdr_game_peak_nits: None,
             audio_channels: 2,
             audio_channel_mask: 3,
             high_quality_audio: false,
@@ -585,11 +585,16 @@ a=fmtp:97 surround-params=88001234567\n";
         assert!(build_announce(&game_hdr).contains(game_mapping_attribute));
         game_hdr.hevc_hdr10plus = true;
         assert!(!build_announce(&game_hdr).contains(game_mapping_attribute));
+        game_hdr.hevc_hdr10plus = false;
         game_hdr.hevc_dolby_vision = true;
         let dolby = build_announce(&game_hdr);
-        assert!(dolby.contains(HEVC_DOLBY_VISION_ATTRIBUTE));
         assert!(!dolby.contains(game_mapping_attribute));
-        assert!(!dolby.contains(HEVC_HDR10PLUS_ATTRIBUTE));
+        assert!(HostSdp::new(dolby).supports_hevc_dolby_vision());
+        game_hdr.hevc_hdr10plus = true;
+        let both_requested = build_announce(&game_hdr);
+        assert!(both_requested.contains(HEVC_DOLBY_VISION_ATTRIBUTE));
+        assert!(!both_requested.contains(HEVC_HDR10PLUS_ATTRIBUTE));
+        assert!(!both_requested.contains(game_mapping_attribute));
 
         let mut high_bitrate = p;
         high_bitrate.bitrate_kbps = 3_000_000;

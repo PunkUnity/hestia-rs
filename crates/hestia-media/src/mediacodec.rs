@@ -191,10 +191,10 @@ pub struct MediaCodecDecoder {
     /// 10-bit only with direct video, the one output that hands the decoded
     /// picture to the system compositor as it is.
     ten_bit: Vec<VideoCodec>,
-    hdr_metadata: Option<HdrMetadataSource>,
     dolby_decoder: Option<(String, u8)>,
     dolby_pending: bool,
     dolby_parameter_sets: Option<Vec<u8>>,
+    hdr_metadata: Option<HdrMetadataSource>,
     running: Option<Running>,
     /// What `configure` was asked for, to restart the codec differently.
     config: Option<(VideoFormat, u32, u32, u32)>,
@@ -249,10 +249,10 @@ impl MediaCodecDecoder {
             colorimetry,
             components,
             ten_bit: Vec::new(),
-            hdr_metadata: None,
             dolby_decoder: None,
             dolby_pending: false,
             dolby_parameter_sets: None,
+            hdr_metadata: None,
             running: None,
             config: None,
             last_output: None,
@@ -1198,6 +1198,7 @@ impl FrameDecoder for MediaCodecDecoder {
                 Err(e) => return self.observe_output(Err(e), true),
             }
             if running.output == Output::Direct
+                && self.dolby_parameter_sets.is_none()
                 && self.config.is_some_and(|(format, _, _, _)| format.ten_bit)
                 && let Some(source) = &self.hdr_metadata
             {
