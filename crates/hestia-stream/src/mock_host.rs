@@ -38,15 +38,25 @@ impl MockHost {
     /// Starts the host; it streams `frames` (Annex B) after the client's
     /// START B and a video ping, then terminates the session gracefully.
     pub fn start(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
-        Self::spawn(key, frames, packet_size, true)
+        Self::spawn(key, frames, packet_size, true, None)
     }
 
     /// Stops sending video after the given frames while audio and ENet continue.
     pub fn stall_video(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
-        Self::spawn(key, frames, packet_size, false)
+        Self::spawn(key, frames, packet_size, false, None)
     }
 
-    fn spawn(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize, terminate_after_video: bool) -> Self {
+    pub fn start_hdr(key: [u8; 16], hdr: [u8; 24]) -> Self {
+        Self::spawn(key, Vec::new(), 1392, false, Some(hdr))
+    }
+
+    fn spawn(
+        key: [u8; 16],
+        frames: Vec<Vec<u8>>,
+        packet_size: usize,
+        terminate_after_video: bool,
+        hdr: Option<[u8; 24]>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let announce = Arc::new(Mutex::new(None));
         let control_messages = Arc::new(Mutex::new(Vec::new()));
@@ -99,8 +109,11 @@ impl MockHost {
                     .header("CSeq", seq);
                     match method.as_str() {
                         "DESCRIBE" => {
-                            let body = "a=x-ss-general.featureFlags:3\na=x-ss-general.encryptionSupported:5\na=x-ss-general.encryptionRequested:1\na=fmtp:97 surround-params=21101\n";
-                            resp = resp.with_body("application/sdp", body.as_bytes().to_vec());
+                            let mut body = b"a=x-ss-general.featureFlags:3\na=x-ss-general.encryptionSupported:5\na=x-ss-general.encryptionRequested:1\na=fmtp:97 surround-params=21101\n".to_vec();
+                            if hdr.is_some() {
+                                body.extend_from_slice(b"a=fmtp:96 sprop-parameter-sets=AAAAAU\n");
+                            }
+                            resp = resp.with_body("application/sdp", body);
                         }
                         "SETUP" => {
                             let port = if target.contains("audio") {
@@ -155,21 +168,27 @@ impl MockHost {
                     }
                     h
                 };
+                let send = |sequence: &mut u16, kind, payload: &[u8], peer| {
+                    let packet = seal_host(&key, u32::from(*sequence), kind, payload);
+                    *sequence += 1;
+                    let mut datagram = header(true);
+                    datagram.extend_from_slice(&[6 | 0x80, 0]);
+                    datagram.extend_from_slice(&sequence.to_be_bytes());
+                    datagram.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+                    datagram.extend_from_slice(&packet);
+                    let _ = ctl.send_to(&datagram, peer);
+                };
                 while !stop.load(Ordering::Relaxed) {
                     if frames_done_rx.try_recv().is_ok()
                         && let Some(c) = client
                     {
                         // Graceful termination, encrypted with the host-origin IV.
-                        let mut plain_payload = Vec::new();
-                        plain_payload.extend_from_slice(&control::TERMINATION_GRACEFUL.to_be_bytes());
-                        let packet = seal_host(&key, 0, control::PT_TERMINATION, &plain_payload);
-                        out_seq += 1;
-                        let mut d = header(true);
-                        d.extend_from_slice(&[6 | 0x80, 0, 0, 0]);
-                        d[6..8].copy_from_slice(&out_seq.to_be_bytes());
-                        d.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-                        d.extend_from_slice(&packet);
-                        let _ = ctl.send_to(&d, c);
+                        send(
+                            &mut out_seq,
+                            control::PT_TERMINATION,
+                            &control::TERMINATION_GRACEFUL.to_be_bytes(),
+                            c,
+                        );
                     }
                     let Ok((len, from)) = ctl.recv_from(&mut buf) else {
                         continue;
@@ -211,6 +230,11 @@ impl MockHost {
                                 if let Some((ptype, payload)) = control::open(&key, &data, b'C') {
                                     if ptype == control::PT_START_B && !started {
                                         started = true;
+                                        if let Some(hdr) = hdr {
+                                            let mut payload = vec![1];
+                                            payload.extend_from_slice(&hdr);
+                                            send(&mut out_seq, control::PT_HDR_MODE, &payload, from);
+                                        }
                                         let _ = start_tx.send(());
                                     }
                                     msgs.lock().unwrap().push((ptype, payload));

@@ -15,6 +15,7 @@ use hestia_crypto::stream::{gcm_decrypt, gcm_encrypt};
 use log::{debug, info, warn};
 
 use crate::enet::{self, Delivery, EnetClient, Event};
+use crate::sink::HdrStaticMetadata;
 
 /// Channels (one per input class keeps them from blocking each other).
 pub const CHANNEL_GENERIC: u8 = 0x00;
@@ -64,6 +65,7 @@ pub enum ControlEvent {
     },
     HdrMode {
         enabled: bool,
+        metadata: Option<HdrStaticMetadata>,
     },
     /// The ENet connection dropped without a termination message.
     ConnectionLost,
@@ -372,9 +374,19 @@ pub fn parse_host_message(ptype: u16, payload: &[u8]) -> Option<ControlEvent> {
             left: le16(payload, 2),
             right: le16(payload, 4),
         }),
-        PT_HDR_MODE => Some(ControlEvent::HdrMode {
-            enabled: payload.first().copied().unwrap_or(0) != 0,
-        }),
+        PT_HDR_MODE => {
+            let (&mode, fields) = payload.split_first()?;
+            let enabled = mode != 0;
+            let metadata = if enabled {
+                fields
+                    .first_chunk::<24>()
+                    .filter(|fields| fields.iter().any(|&byte| byte != 0))
+                    .map(|fields| HdrStaticMetadata(*fields))
+            } else {
+                None
+            };
+            Some(ControlEvent::HdrMode { enabled, metadata })
+        }
         _ => None,
     }
 }
@@ -419,8 +431,47 @@ mod tests {
         );
         assert_eq!(
             parse_host_message(PT_HDR_MODE, &[1]),
-            Some(ControlEvent::HdrMode { enabled: true })
+            Some(ControlEvent::HdrMode {
+                enabled: true,
+                metadata: None
+            })
         );
         assert_eq!(parse_host_message(0x9999, &[]), None);
+    }
+
+    #[test]
+    fn reads_sunshine_hdr_fields_without_optional_full_frame_luminance() {
+        let metadata = HdrStaticMetadata([
+            0x98, 0x08, 0x34, 0x12, 0x88, 0x13, 0x01, 0x01, 0x33, 0x01, 0x14, 0x22, 0x10, 0x01, 0x00, 0x22, 0xe8, 0x03,
+            0x05, 0x00, 0x20, 0x03, 0x90, 0x01,
+        ]);
+        let mut payload = vec![1];
+        payload.extend(metadata.0);
+        payload.extend(100u16.to_le_bytes()); // Optional display full-frame luminance.
+        for len in [25, 27] {
+            assert_eq!(
+                parse_host_message(PT_HDR_MODE, &payload[..len]),
+                Some(ControlEvent::HdrMode {
+                    enabled: true,
+                    metadata: Some(metadata)
+                })
+            );
+        }
+        assert_eq!(
+            parse_host_message(PT_HDR_MODE, &payload[..24]),
+            Some(ControlEvent::HdrMode {
+                enabled: true,
+                metadata: None
+            })
+        );
+        payload[0] = 0;
+        assert_eq!(
+            parse_host_message(PT_HDR_MODE, &payload),
+            Some(ControlEvent::HdrMode {
+                enabled: false,
+                metadata: None
+            })
+        );
+        assert_eq!(parse_host_message(PT_HDR_MODE, &[]), None);
     }
 }

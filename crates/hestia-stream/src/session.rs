@@ -14,7 +14,7 @@ use crate::control::{ControlEvent, ControlStream, TERMINATION_GRACEFUL};
 use crate::input::{self, InputEvent};
 use crate::rtsp::{self, HandshakeConfig, Negotiated};
 use crate::sdp;
-use crate::sink::{AudioSink, VideoSink};
+use crate::sink::{AudioSink, HdrMetadataSource, VideoSink};
 use crate::video::{RoundTrip, VideoConfig, VideoCounters, VideoFeedback, VideoReceiver};
 use crate::{SessionListener, StreamConfig, StreamError, StreamEvent, StreamStage, StreamStats};
 
@@ -39,7 +39,7 @@ pub struct StreamSession {
 impl StreamSession {
     pub fn start(
         config: StreamConfig,
-        video_sink: Box<dyn VideoSink>,
+        mut video_sink: Box<dyn VideoSink>,
         audio_sink: Box<dyn AudioSink>,
         listener: Arc<dyn SessionListener>,
     ) -> Result<Self, StreamError> {
@@ -79,8 +79,15 @@ impl StreamSession {
         .map_err(|e| StreamError::Io(fail(StreamStage::Control, format!("control stream: {e}"))))?;
         let (feedback, events) = mpsc::channel();
         let control_feedback = feedback.clone();
+        let hdr_metadata = negotiated.video_format.ten_bit.then(HdrMetadataSource::default);
+        if let Some(source) = &hdr_metadata {
+            video_sink.attach_hdr_metadata(source.clone());
+        }
         control
             .run_with_events(move |event| {
+                if let (Some(source), ControlEvent::HdrMode { metadata, .. }) = (&hdr_metadata, &event) {
+                    *source.lock().unwrap_or_else(|p| p.into_inner()) = *metadata;
+                }
                 let _ = control_feedback.send(SessionFeedback::Control(event));
             })
             .map_err(|e| StreamError::Io(fail(StreamStage::Control, e.to_string())))?;
@@ -239,7 +246,7 @@ impl StreamSession {
                                 });
                                 (None, false)
                             }
-                            Ok(SessionFeedback::Control(ControlEvent::HdrMode { enabled })) => {
+                            Ok(SessionFeedback::Control(ControlEvent::HdrMode { enabled, .. })) => {
                                 listener.on_event(StreamEvent::HdrMode(enabled));
                                 (None, false)
                             }
@@ -401,6 +408,62 @@ mod tests {
             remote_input_key_id: 7,
             streaming_remotely: false,
             show_video_through_loss: false,
+        }
+    }
+
+    #[test]
+    fn host_hdr_metadata_reaches_only_a_ten_bit_sink() {
+        struct HdrSink(Arc<Mutex<Option<HdrMetadataSource>>>);
+
+        impl VideoSink for HdrSink {
+            fn attach_hdr_metadata(&mut self, source: HdrMetadataSource) {
+                *self.0.lock().unwrap() = Some(source);
+            }
+
+            fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+                SubmitResult::Ok
+            }
+        }
+
+        let key = [0x31; 16];
+        let metadata = crate::sink::HdrStaticMetadata([42; 24]);
+        for ten_bit in [true, false] {
+            let host = MockHost::start_hdr(key, metadata.0);
+            let mut config = test_config(&host, key);
+            if ten_bit {
+                config.server_codec_modes = 0x200; // HEVC Main 10.
+                config.video_formats[0].codec = VideoCodec::Hevc;
+                config.video_formats[0].ten_bit = true;
+            }
+            let sink_metadata = Arc::new(Mutex::new(None));
+            let events = Arc::new(Events(Mutex::new(Vec::new())));
+            let _session = StreamSession::start(
+                config,
+                Box::new(HdrSink(sink_metadata.clone())),
+                Box::new(NoAudio),
+                events.clone(),
+            )
+            .expect("session starts");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, StreamEvent::HdrMode(true)))
+            {
+                assert!(Instant::now() < deadline, "host HDR mode event missing");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let source = sink_metadata.lock().unwrap().clone();
+            assert_eq!(
+                source.and_then(|source| *source.lock().unwrap()),
+                ten_bit.then_some(metadata)
+            );
         }
     }
 

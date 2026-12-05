@@ -78,6 +78,10 @@ a compatible display and decoder, support on the host, and a shared
 HEVC Main 10 mode. Playback can fall back to HDR10 or SDR. The stream
 report records the selected mode and any HDR10+ metadata received.
 
+When the host also sends HDR10 mastering metadata on the control stream,
+Hestia passes it to the running Android decoder. A rejected update leaves
+playback running.
+
 ### VA-API (Linux)
 
 `hestia-media`'s `vaapi` module, built with the `vaapi` feature (on by

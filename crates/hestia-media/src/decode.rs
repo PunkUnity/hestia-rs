@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use hestia_stream::sink::HdrMetadataSource;
 use hestia_stream::{EncodedFrame, KeyframeRequester, SubmitResult, VideoFormat, VideoSink};
 use log::{info, warn};
 
@@ -154,6 +155,8 @@ pub trait FrameDecoder: Send {
     }
 
     fn attach_stats(&mut self, _stats: Arc<DecodeStats>) {}
+
+    fn attach_hdr_metadata(&mut self, _source: HdrMetadataSource) {}
 
     /// A failure that requesting a new keyframe cannot recover from.
     fn terminal_error(&self) -> Option<&str> {
@@ -444,6 +447,12 @@ impl VideoSink for DecodingSink {
 
     fn attach_keyframe_requester(&mut self, requester: KeyframeRequester) {
         self.requester = Some(requester);
+    }
+
+    fn attach_hdr_metadata(&mut self, source: HdrMetadataSource) {
+        if let Some(decoder) = &mut self.decoder {
+            decoder.attach_hdr_metadata(source);
+        }
     }
 
     fn attach_failure_handler(&mut self, handler: Box<dyn Fn(String) + Send>) {

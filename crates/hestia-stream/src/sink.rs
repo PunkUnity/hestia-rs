@@ -3,7 +3,7 @@
 //! the network stack independent of any codec or graphics API.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,14 @@ pub struct VideoFormat {
     pub ten_bit: bool,
     pub yuv444: bool,
 }
+
+/// The CTA-861.3 Type 1 static metadata fields in little-endian wire order.
+/// GameStream's optional full-frame luminance field follows these 24 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HdrStaticMetadata(pub [u8; 24]);
+
+/// The latest static metadata from the host. Each stream has its own source.
+pub type HdrMetadataSource = Arc<Mutex<Option<HdrStaticMetadata>>>;
 
 /// One complete access unit, reassembled and FEC-recovered.
 #[derive(Debug, Clone)]
@@ -71,6 +79,8 @@ pub trait VideoSink: Send {
     fn setup(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String>;
     /// Called once before `setup` with a handle for asynchronous IDR requests.
     fn attach_keyframe_requester(&mut self, _requester: KeyframeRequester) {}
+    /// Called before setup to share host HDR metadata from the control stream.
+    fn attach_hdr_metadata(&mut self, _source: HdrMetadataSource) {}
     /// Reports a permanent sink failure from the decoder thread.
     fn attach_failure_handler(&mut self, _handler: Box<dyn Fn(String) + Send>) {}
     fn submit(&mut self, frame: EncodedFrame) -> SubmitResult;
