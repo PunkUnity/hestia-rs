@@ -309,6 +309,46 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        with:
+          name: hestia-rs-android-universal
+          path: apks/hestia-rs-android-universal.apk
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        with:
+          name: hestia-rs-android-arm64-v8a
+          path: apks/hestia-rs-android-arm64-v8a.apk
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        with:
+          name: hestia-rs-android-armeabi-v7a
+          path: apks/hestia-rs-android-armeabi-v7a.apk
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        with:
+          name: hestia-rs-android-x86_64
+          path: apks/hestia-rs-android-x86_64.apk
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        with:
+          name: hestia-rs-android-x86
+          path: apks/hestia-rs-android-x86.apk
+          if-no-files-found: error
+          overwrite: true
+
   android-install:
     name: Android APK install and update
     needs: android-package
