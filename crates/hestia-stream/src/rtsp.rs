@@ -285,6 +285,7 @@ pub struct HandshakeConfig {
     pub formats: Vec<VideoFormat>,
     pub hevc_hdr10plus: bool,
     pub hevc_dolby_vision: bool,
+    pub hdr_game_peak_nits: Option<u16>,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
     pub streaming_remotely: bool,
@@ -572,6 +573,18 @@ pub fn handshake(cfg: &HandshakeConfig) -> Result<Negotiated, RtspError> {
     } else if cfg.hevc_dolby_vision {
         info!("this host session did not offer a compatible Dolby Vision Profile 8.1 stream");
     }
+    let hdr_game_peak_nits = cfg.hdr_game_peak_nits.filter(|peak| {
+        host_sdp.supports_game_hdr_mapping()
+            && video_format.codec == crate::sink::VideoCodec::Hevc
+            && video_format.ten_bit
+            && !video_format.yuv444
+            && !negotiated.hevc_hdr10plus
+            && !negotiated.hevc_dolby_vision
+            && (100..=10_000).contains(peak)
+    });
+    if let Some(peak) = hdr_game_peak_nits {
+        info!("requesting host game HDR tone mapping to {peak} nits");
+    }
     let announce = sdp::build_announce(&AnnounceParams {
         width: cfg.width,
         height: cfg.height & !1,
@@ -581,6 +594,7 @@ pub fn handshake(cfg: &HandshakeConfig) -> Result<Negotiated, RtspError> {
         format: video_format,
         hevc_hdr10plus: negotiated.hevc_hdr10plus,
         hevc_dolby_vision: negotiated.hevc_dolby_vision,
+        hdr_game_peak_nits,
         audio_channels: cfg.audio_channels,
         audio_channel_mask: cfg.audio_channel_mask,
         high_quality_audio,

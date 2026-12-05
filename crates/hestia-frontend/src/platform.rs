@@ -14,10 +14,13 @@ mod radio;
 mod reports;
 
 #[cfg(target_os = "android")]
-pub(crate) use android::{compressed_audio_summary, stream_video_decoders};
+pub(crate) use android::{compressed_audio_summary, hdr_display_luminance, stream_video_decoders};
 #[cfg(target_os = "android")]
 pub use android::{set_android_app, video_decoders};
 pub use clipboard::{clipboard_stamp, clipboard_text, set_clipboard_text};
+
+#[cfg(target_os = "android")]
+pub(crate) use android::hdr_display_peak_nits;
 pub(crate) use display::set_direct_video_scale;
 pub use display::{device_summary, native_display, set_direct_video, set_stream_mode};
 #[cfg(target_os = "android")]

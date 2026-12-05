@@ -59,7 +59,7 @@ struct State {
     debug_taps: debug::Taps,
     /// The app held back by the shared-band warning, and whether the user
     /// chose to stream anyway (not asked again until the app restarts).
-    pending_launch: Option<(u32, Option<hdr_check::HdrCheck>)>,
+    pending_launch: Option<u32>,
     shared_band_acknowledged: bool,
 }
 
@@ -812,7 +812,7 @@ impl Controller {
     /// Bluetooth on and the Wi-Fi on 2.4 GHz it asks first: the two share
     /// that band, and the stream stutters ([`platform::shared_band_warning`]).
     pub fn launch(self: &Shared, app_id: u32) {
-        self.launch_after_checks(app_id, false, None);
+        self.launch_after_checks(app_id, false);
     }
 
     /// "Stream anyway" in the shared-band warning: starts the app it held
@@ -823,9 +823,9 @@ impl Controller {
             st.shared_band_acknowledged = true;
             st.pending_launch.take()
         };
-        if let Some((app_id, check)) = pending {
+        if let Some(app_id) = pending {
             info!("streaming despite Bluetooth on 2.4 GHz Wi-Fi");
-            self.launch_after_checks(app_id, true, check);
+            self.launch_after_checks(app_id, true);
         }
     }
 
@@ -837,7 +837,7 @@ impl Controller {
     }
 
     /// `warned`: the user saw the shared-band warning for this launch.
-    fn launch_after_checks(self: &Shared, app_id: u32, warned: bool, hdr_check: Option<hdr_check::HdrCheck>) {
+    fn launch_after_checks(self: &Shared, app_id: u32, warned: bool) {
         let Some(id) = self.state().current_host.clone() else {
             return;
         };
@@ -862,7 +862,7 @@ impl Controller {
         let acknowledged = warned || self.state().shared_band_acknowledged;
         if !acknowledged && let Some(text) = platform::shared_band_warning() {
             info!("Bluetooth is on and the Wi-Fi is on 2.4 GHz: asking before streaming");
-            self.state().pending_launch = Some((app_id, hdr_check));
+            self.state().pending_launch = Some(app_id);
             self.ui(move |ui| ui.show_shared_band_warning(text));
             return;
         }
@@ -887,7 +887,6 @@ impl Controller {
                 seq,
                 shown_at: std::time::Instant::now(),
                 hdr_fallback: false,
-                hdr_check,
             };
 
             // This display, landscape (streams are), else the window.
@@ -914,10 +913,6 @@ impl Controller {
                 let failure: String;
                 // The host's stream profile, if it has one, over the settings.
                 let (mut settings, profile) = core.settings_for_host(&id);
-                if let Some(check) = hdr_check {
-                    check.apply(&mut settings);
-                    report::lock(&session_report).field("HDR compatibility", "requested", check.label());
-                }
                 // Apply this build's supported choices to imported profiles as well.
                 settings.codec = view::client_codec(settings.codec);
                 #[cfg(target_os = "android")]
@@ -946,13 +941,7 @@ impl Controller {
                     info!("launching with stream profile “{name}”");
                     report::lock(&session_report).field("Settings", "profile", name);
                 }
-                if hdr_check.is_none() {
-                    report::lock(&session_report).field(
-                        "Launch",
-                        "requested video range",
-                        settings.video_range.label(),
-                    );
-                }
+                report::lock(&session_report).field("Launch", "requested video range", settings.video_range.label());
                 if settings.video_range.is_hdr() {
                     let controller = c.clone();
                     c.ui(move |ui| {
@@ -970,42 +959,6 @@ impl Controller {
                         let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info.codec_mode_support)
                             .map_err(CoreError::Invalid)?;
                         launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info.codec_mode_support);
-                        if let Some(check) = hdr_check {
-                            let mut report = report::lock(&session_report);
-                            report.field(
-                                "HDR compatibility",
-                                "host codec capabilities",
-                                hestia_core::nvhttp::codecs::describe(info.codec_mode_support).join(", "),
-                            );
-                            report.field(
-                                "HDR compatibility",
-                                "device formats",
-                                format!("{:?}", decoder.decoder.1),
-                            );
-                            report.field(
-                                "HDR compatibility",
-                                "device HEVC HDR10+ support",
-                                decoder.hevc_hdr10plus,
-                            );
-                            if launch.hdr_fallback {
-                                return Err(CoreError::Invalid(
-                                    "The host and device have no compatible HDR codec for this mode.".into(),
-                                ));
-                            }
-                            if check == hdr_check::HdrCheck::Hdr10Plus {
-                                use hestia_core::nvhttp::codecs::SCM_HEVC_MAIN10;
-                                if info.codec_mode_support & SCM_HEVC_MAIN10 == 0 {
-                                    return Err(CoreError::Invalid(
-                                        "The host did not advertise HEVC Main10 for HDR10+.".into(),
-                                    ));
-                                }
-                                if !decoder.hevc_hdr10plus {
-                                    return Err(CoreError::Invalid(
-                                        "The active display and selected HEVC decoder must both support HDR10+.".into(),
-                                    ));
-                                }
-                            }
-                        }
                         if launch.hdr_fallback {
                             report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
                         }
@@ -1093,7 +1046,7 @@ impl Controller {
                         vec![format!("Could not start the app: {e}")]
                     }
                 };
-                let show_report = c.finish_report(session_report, &failure, Some(id.clone())) || hdr_check.is_some();
+                let show_report = c.finish_report(session_report, &failure, Some(id.clone()));
                 let controller = c.clone();
                 c.ui(move |ui| {
                     let current = controller.launch_current(seq);

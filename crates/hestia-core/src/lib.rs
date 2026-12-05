@@ -590,6 +590,7 @@ impl LaunchedSession {
             video_formats,
             hevc_hdr10plus: false,
             hevc_dolby_vision: false,
+            hdr_game_peak_nits: None,
             audio_channels: self.request.audio.channel_count() as u8,
             audio_channel_mask: self.request.audio.channel_mask(),
             remote_input_key: self.request.remote_input_key,
@@ -1389,6 +1390,21 @@ impl HestiaClient {
         let record = self.host(id)?;
         let client = self.nvhttp(&record);
         Ok(f(&HestiaApi::new(&client)))
+    }
+
+    /// Fetch capabilities from the paired host without preparing a session.
+    pub fn query_server_info(&self, id: &str) -> Result<ServerInfo> {
+        let record = self.host(id)?;
+        if !record.is_paired() {
+            return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
+        }
+        let info = self.nvhttp(&record).server_info()?;
+        if !info.paired {
+            return Err(CoreError::Invalid(info.secure_error.unwrap_or_else(|| {
+                "The host did not confirm the paired connection.".to_owned()
+            })));
+        }
+        Ok(info)
     }
 
     /// Starts (or resumes) an app with the current settings. On Hermes the

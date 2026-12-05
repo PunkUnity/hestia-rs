@@ -45,19 +45,6 @@ pub(super) struct ActiveStream {
     hdr: Arc<Mutex<HdrStatus>>,
 }
 
-impl ActiveStream {
-    fn pictures_delivered(&self) -> u64 {
-        #[cfg(target_os = "android")]
-        if let Some(releases) = self.decode.direct_video.counts().visible_releases {
-            return releases;
-        }
-        self.present
-            .delivered
-            .load(Ordering::Relaxed)
-            .max(self.present.gpu.drawn.load(Ordering::Relaxed))
-    }
-}
-
 #[derive(Default)]
 struct HdrStatus {
     requested: VideoRange,
@@ -667,6 +654,10 @@ impl Controller {
                 video.hevc_dolby_vision,
             );
         }
+        #[cfg(target_os = "android")]
+        if launched.request.hdr && requested == VideoRange::Hdr {
+            config.hdr_game_peak_nits = crate::platform::hdr_display_peak_nits();
+        }
         let hdr = Arc::new(Mutex::new(HdrStatus {
             requested,
             ..Default::default()
@@ -929,11 +920,6 @@ impl Controller {
                 } else if let Some(notice) = hdr.lock().unwrap_or_else(|p| p.into_inner()).notice() {
                     self.toast(notice);
                 }
-                if let Some(check) = launch.hdr_check {
-                    let c = self.clone();
-                    self.toast(format!("Checking {} on Desktop…", check.label()));
-                    self.ui_after(Duration::from_secs(3), move |_| c.sample_hdr_check(generation, check));
-                }
             }
             LaunchStatus::TimedOut => {
                 self.end_stream(
@@ -943,48 +929,6 @@ impl Controller {
                 );
             }
         }
-    }
-
-    fn sample_hdr_check(self: &Shared, generation: u64, check: super::hdr_check::HdrCheck) {
-        let start = {
-            let guard = self.active_stream();
-            let Some(active) = guard.as_ref().filter(|a| a.generation == generation) else {
-                return;
-            };
-            active.pictures_delivered()
-        };
-        let c = self.clone();
-        self.ui_after(Duration::from_secs(3), move |_| {
-            let result = {
-                let guard = c.active_stream();
-                let Some(active) = guard.as_ref().filter(|a| a.generation == generation) else {
-                    return;
-                };
-                let status = active.hdr.lock().unwrap_or_else(|p| p.into_inner());
-                let pictures = active.pictures_delivered().saturating_sub(start);
-                #[cfg(target_os = "android")]
-                let reports_pq = active.decode.direct_video.reports_pq();
-                #[cfg(not(target_os = "android"))]
-                let reports_pq = None;
-                let result = check.result(
-                    status.ten_bit,
-                    status.host_hdr,
-                    status.dynamic_metadata,
-                    pictures,
-                    reports_pq,
-                );
-                let mut report = report::lock(&active.report);
-                report.field("HDR compatibility", "pictures in the last three seconds", pictures);
-                report.field(
-                    "HDR compatibility",
-                    "decoder reports PQ",
-                    reports_pq.map_or("unknown", |pq| if pq { "yes" } else { "no" }),
-                );
-                report.field("HDR compatibility", "result", result);
-                result
-            };
-            c.end_stream(Some(generation), Some(result.into()), false);
-        });
     }
 
     /// Stops the stream (`generation`: only if it is still that stream).
@@ -1164,8 +1108,7 @@ impl Controller {
                 (None, true) => "quit by the user".to_owned(),
                 (None, false) => "disconnected by the user".to_owned(),
             };
-            let show_report =
-                c.finish_report(session_report, &outcome, Some(host_id.clone())) || launch.hdr_check.is_some();
+            let show_report = c.finish_report(session_report, &outcome, Some(host_id.clone()));
             platform::set_keyboard_visible(false);
             platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
             Self::stop_direct_video();
