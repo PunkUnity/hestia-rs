@@ -645,7 +645,9 @@ impl Controller {
         let (decoder, formats) = video.decoder;
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
         let requested = launched.settings.video_range;
-        config.hevc_hdr10plus = requested == VideoRange::Hdr10Plus && video.hevc_hdr10plus;
+        if requested == VideoRange::Hdr10Plus {
+            config.hdr10plus_codecs = video.hdr10plus_codecs.clone();
+        }
         config.hevc_dolby_vision = requested == VideoRange::DolbyVision && video.hevc_dolby_vision;
         if requested == VideoRange::DolbyVision {
             report::lock(&session_report).field(
@@ -673,8 +675,8 @@ impl Controller {
         if cfg!(target_os = "android") && launched.request.hdr {
             report::lock(&session_report).field(
                 "Launch",
-                "device HEVC HDR10+ support",
-                video.hevc_hdr10plus.to_string(),
+                "device HDR10+ codecs",
+                format!("{:?}", video.hdr10plus_codecs),
             );
         }
         #[cfg(target_os = "android")]
@@ -776,7 +778,7 @@ impl Controller {
         let details = session.details();
         listener.update_hdr(|status| {
             status.ten_bit = Some(details.video_format.ten_bit);
-            status.hdr10plus_negotiated = details.hevc_hdr10plus;
+            status.hdr10plus_negotiated = details.hdr10plus;
         });
         let codec = format!("{:?}", details.video_format.codec);
         info!("streaming {size} {codec} from {}", launched.host.name);

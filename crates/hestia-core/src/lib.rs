@@ -412,7 +412,7 @@ pub struct ManagedStream {
 /// The agreed media formats and encryption state, independent of the handshake.
 pub struct StreamDetails {
     pub video_format: stream::VideoFormat,
-    pub hevc_hdr10plus: bool,
+    pub hdr10plus: bool,
     pub hevc_dolby_vision: bool,
     pub audio_format: stream::AudioFormat,
     pub encryption_enabled: u32,
@@ -432,7 +432,7 @@ impl ManagedStream {
         let details = self.stream.negotiated();
         StreamDetails {
             video_format: details.video_format,
-            hevc_hdr10plus: details.hevc_hdr10plus,
+            hdr10plus: details.hdr10plus,
             hevc_dolby_vision: details.hevc_dolby_vision,
             audio_format: details.audio_format,
             encryption_enabled: details.encryption_enabled,
@@ -588,7 +588,7 @@ impl LaunchedSession {
                 StreamConfig::LAN_PACKET_SIZE
             },
             video_formats,
-            hevc_hdr10plus: false,
+            hdr10plus_codecs: Vec::new(),
             hevc_dolby_vision: false,
             hdr_game_peak_nits: None,
             audio_channels: self.request.audio.channel_count() as u8,
@@ -1645,8 +1645,12 @@ fn add_negotiated_to_report(n: &hestia_stream::rtsp::Negotiated, r: &mut report:
     if n.hevc_dolby_vision {
         r.field("Negotiated", "Dolby Vision Profile 8.1", "requested");
     }
-    if n.hevc_hdr10plus {
-        r.field("Negotiated", "HDR10+", "requested");
+    if n.hdr10plus {
+        r.field(
+            "Negotiated",
+            "HDR10+",
+            format!("requested over {:?}", n.video_format.codec),
+        );
     }
     r.field(
         "Negotiated",

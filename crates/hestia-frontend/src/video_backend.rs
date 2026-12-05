@@ -21,7 +21,7 @@ use crate::presentation::GpuWindow;
 pub(crate) struct StreamVideo {
     pub(crate) decoder: DecoderChoice,
     pub(crate) gpu: Option<Arc<GpuOutput>>,
-    pub(crate) hevc_hdr10plus: bool,
+    pub(crate) hdr10plus_codecs: Vec<hestia_media::VideoCodec>,
     pub(crate) hevc_dolby_vision: bool,
 }
 
@@ -90,16 +90,16 @@ impl StreamVideo {
             return Ok(Self {
                 decoder,
                 gpu,
-                hevc_hdr10plus: false,
+                hdr10plus_codecs: Vec::new(),
                 hevc_dolby_vision: false,
             });
         }
         #[cfg(target_os = "android")]
-        let mut hevc_hdr10plus = false;
+        let mut hdr10plus_codecs = Vec::new();
         #[cfg(target_os = "android")]
         let mut hevc_dolby_vision = false;
         #[cfg(not(target_os = "android"))]
-        let hevc_hdr10plus = false;
+        let hdr10plus_codecs = Vec::new();
         #[cfg(not(target_os = "android"))]
         let hevc_dolby_vision = false;
         #[cfg(target_os = "android")]
@@ -107,7 +107,7 @@ impl StreamVideo {
             colorimetry,
             settings.hardware_decoding,
             |colorimetry| {
-                let (candidates, ten_bit, hevc_dynamic_hdr) = crate::platform::stream_video_decoders(
+                let (candidates, ten_bit, dynamic_hdr) = crate::platform::stream_video_decoders(
                     settings.width,
                     settings.height,
                     settings.fps,
@@ -117,7 +117,9 @@ impl StreamVideo {
                     log::warn!("could not check Android video decoders: {e}");
                     Default::default()
                 });
-                hevc_hdr10plus = settings.direct_video && hevc_dynamic_hdr;
+                if settings.direct_video {
+                    hdr10plus_codecs = dynamic_hdr;
+                }
                 let dolby = if settings.direct_video
                     && settings.video_range == hestia_core::VideoRange::DolbyVision
                     && ten_bit.contains(&hestia_media::VideoCodec::Hevc)
@@ -162,7 +164,7 @@ impl StreamVideo {
         Ok(Self {
             decoder,
             gpu,
-            hevc_hdr10plus,
+            hdr10plus_codecs,
             hevc_dolby_vision,
         })
     }
@@ -247,7 +249,7 @@ mod tests {
                         }],
                     ),
                     gpu: None,
-                    hevc_hdr10plus: false,
+                    hdr10plus_codecs: Vec::new(),
                     hevc_dolby_vision: false,
                 })
             })
@@ -292,7 +294,7 @@ mod tests {
                     }],
                 ),
                 gpu: None,
-                hevc_hdr10plus: false,
+                hdr10plus_codecs: Vec::new(),
                 hevc_dolby_vision: false,
             })
         })

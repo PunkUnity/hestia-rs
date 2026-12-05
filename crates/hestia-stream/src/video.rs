@@ -666,9 +666,62 @@ pub fn is_keyframe_bitstream(data: &[u8], codec: VideoCodec) -> bool {
     false
 }
 
+const HDR10PLUS: [u8; 7] = [0xb5, 0, 0x3c, 0, 1, 4, 1];
+
+fn read_av1_leb128(bytes: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..56).step_by(7) {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn contains_av1_hdr10plus(mut data: &[u8]) -> bool {
+    while let Some((&header, rest)) = data.split_first() {
+        if header & 0x83 != 0x02 {
+            return false;
+        }
+        data = if header & 0x04 != 0 {
+            let Some((&extension, payload)) = rest.split_first() else {
+                return false;
+            };
+            if extension != 0 {
+                return false;
+            }
+            payload
+        } else {
+            rest
+        };
+        let Some(size) = read_av1_leb128(&mut data).and_then(|size| usize::try_from(size).ok()) else {
+            return false;
+        };
+        let Some((mut payload, rest)) = data.split_at_checked(size) else {
+            return false;
+        };
+        match (header >> 3) & 0x0f {
+            3 | 6 => return false,
+            5 if read_av1_leb128(&mut payload) == Some(4) => {
+                if payload.len() > HDR10PLUS.len() + 1
+                    && payload.starts_with(&HDR10PLUS)
+                    && payload.last() == Some(&0x80)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        data = rest;
+    }
+    false
+}
+
 fn contains_hevc_hdr10plus(mut data: &[u8]) -> bool {
     const START: [u8; 3] = [0, 0, 1];
-    const HDR10PLUS: [u8; 7] = [0xb5, 0, 0x3c, 0, 1, 4, 1];
     let start = |bytes: &[u8]| bytes.windows(3).position(|w| w == START);
     let Some(first) = start(data) else { return false };
     data = &data[first + START.len()..];
@@ -725,7 +778,7 @@ pub struct VideoConfig {
     pub ping_payload: Option<[u8; 16]>,
     pub packet_size: u32,
     pub format: VideoFormat,
-    pub hevc_hdr10plus: bool,
+    pub hdr10plus: bool,
     pub hevc_dolby_vision: bool,
     pub width: u32,
     pub height: u32,
@@ -1103,7 +1156,11 @@ fn receive_loop(
     let mut buf = vec![0u8; shard_len + ENC_PREFIX_LEN + 64];
     let mut activity = VideoActivity::new(Instant::now());
     let mut first_frame = false;
-    let mut check_hdr10plus = cfg.hevc_hdr10plus;
+    let mut check_hdr10plus = cfg.hdr10plus;
+    let has_hdr10plus = match cfg.format.codec {
+        VideoCodec::Av1 => contains_av1_hdr10plus,
+        _ => contains_hevc_hdr10plus,
+    };
     let mut check_dolby_vision = cfg.hevc_dolby_vision;
     let mut idr = IdrRequests::default();
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(cfg.fps.max(1)));
@@ -1205,7 +1262,7 @@ fn receive_loop(
                         check_dolby_vision = false;
                         emit(VideoFeedback::DolbyVisionMetadata);
                     }
-                    if check_hdr10plus && contains_hevc_hdr10plus(&frame.data) {
+                    if check_hdr10plus && has_hdr10plus(&frame.data) {
                         check_hdr10plus = false;
                         emit(VideoFeedback::Hdr10PlusMetadata);
                     }
@@ -1857,6 +1914,21 @@ mod tests {
             payload[4..6].copy_from_slice(&last.to_le_bytes());
             assert!(depacketize(1, &[payload], VideoCodec::PyroWave).is_none());
         }
+    }
+
+    #[test]
+    fn av1_hdr10plus_requires_a_complete_registered_metadata_obu() {
+        let prefix = [0x12, 0, 0x0a, 1, 0x80];
+        let metadata = [0x2a, 10, 4, 0xb5, 0, 0x3c, 0, 1, 4, 1, 0x42, 0x80];
+        let frame = [0x32, 1, 0x80];
+        let data = [&prefix[..], &metadata, &frame].concat();
+        assert!(contains_av1_hdr10plus(&data));
+        assert!(!contains_av1_hdr10plus(&data[..prefix.len() + metadata.len() - 1]));
+        assert!(!contains_av1_hdr10plus(&[&prefix[..], &frame, &metadata].concat()));
+        assert!(!contains_av1_hdr10plus(&[0x2a, 0x80]));
+        let mut wrong_provider = data;
+        wrong_provider[prefix.len() + 5] = 0x01;
+        assert!(!contains_av1_hdr10plus(&wrong_provider));
     }
 
     #[test]

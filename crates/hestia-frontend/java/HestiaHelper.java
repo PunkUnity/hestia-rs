@@ -152,17 +152,25 @@ public final class HestiaHelper {
         return false;
     }
 
-    /** Check the specific component already selected for this HEVC mode. */
-    public static boolean supportsHevcHdr10Plus(Activity activity, String decoder) {
+    /** Check the component selected for the requested HEVC or AV1 mode. */
+    public static boolean supportsHdr10Plus(Activity activity, String mime, String decoder) {
         try {
             if (Build.VERSION.SDK_INT < 29
                     || !displaySupportsHdrType(activity, android.view.Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS)) {
                 return false;
             }
+            int requiredProfile;
+            if ("video/hevc".equals(mime)) {
+                requiredProfile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus;
+            } else if ("video/av01".equals(mime)) {
+                requiredProfile = MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus;
+            } else {
+                return false;
+            }
             for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
                 if (!codec.isEncoder() && codec.getName().equals(decoder)) {
-                    for (MediaCodecInfo.CodecProfileLevel level : codec.getCapabilitiesForType("video/hevc").profileLevels) {
-                        if (level.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus) {
+                    for (MediaCodecInfo.CodecProfileLevel level : codec.getCapabilitiesForType(mime).profileLevels) {
+                        if (level.profile == requiredProfile) {
                             return true;
                         }
                     }

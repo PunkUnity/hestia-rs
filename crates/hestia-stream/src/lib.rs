@@ -59,8 +59,8 @@ pub struct StreamConfig {
     pub packet_size: u32,
     /// Formats the decoder handles, best first.
     pub video_formats: Vec<VideoFormat>,
-    /// The selected HEVC decoder and target display support in-band HDR10+.
-    pub hevc_hdr10plus: bool,
+    /// Codecs whose selected decoder and target display support in-band HDR10+.
+    pub hdr10plus_codecs: Vec<VideoCodec>,
     pub hevc_dolby_vision: bool,
     pub hdr_game_peak_nits: Option<u16>,
     pub audio_channels: u8,

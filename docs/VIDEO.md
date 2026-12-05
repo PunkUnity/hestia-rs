@@ -81,7 +81,7 @@ uses HDR10 output. The HDR10+ and Dolby Vision modes have separate controls.
 Hestia RS checks for a hardware HDR decoder at the requested resolution and
 frame rate and selects direct playback for the session. HDR10+ also needs
 a compatible display and decoder, support on the host, and a shared
-HEVC Main 10 mode. Playback can fall back to HDR10 or SDR. The stream
+10-bit HEVC or AV1 mode. Playback can fall back to HDR10 or SDR. The stream
 report records the selected mode and any HDR10+ metadata received.
 
 The decoder reads the stream's

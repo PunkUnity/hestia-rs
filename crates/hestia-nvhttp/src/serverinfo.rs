@@ -23,6 +23,7 @@ pub struct ServerInfo {
     pub codec_mode_support: u32,
     /// Hermes HEVC HDR10+ preflight status. Absent on older hosts.
     pub hevc_hdr10plus_status: Option<String>,
+    pub av1_hdr10plus_status: Option<String>,
     pub max_luma_pixels_hevc: u64,
     /// Only meaningful when fetched over HTTPS with our client certificate.
     pub paired: bool,
@@ -80,6 +81,7 @@ impl ServerInfo {
             local_ip: opt(root, "LocalIP"),
             codec_mode_support: num("ServerCodecModeSupport").map(|v| v as u32).unwrap_or(0),
             hevc_hdr10plus_status: opt(root, "HermesHevcHdr10Plus"),
+            av1_hdr10plus_status: opt(root, "HermesAv1Hdr10Plus"),
             max_luma_pixels_hevc: num("MaxLumaPixelsHEVC").map(|v| v.max(0) as u64).unwrap_or(0),
             paired: root.child_text("PairStatus") == Some("1"),
             current_game: if busy {

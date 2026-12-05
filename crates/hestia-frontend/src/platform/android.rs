@@ -124,18 +124,18 @@ pub fn video_decoders(width: u32, height: u32, fps: u32) -> Result<VideoDecoders
 }
 
 /// Prefer an HDR10 decoder for each codec when the stream and display support HDR10.
-/// Return the chosen components, their HDR10 codecs, and whether the chosen HEVC component supports HDR10+.
+/// Return the chosen components and the codecs that support HDR10 and HDR10+.
 pub(crate) fn stream_video_decoders(
     width: u32,
     height: u32,
     fps: u32,
     hdr: bool,
-) -> Result<(VideoDecoders, Vec<VideoCodec>, bool), String> {
+) -> Result<(VideoDecoders, Vec<VideoCodec>, Vec<VideoCodec>), String> {
     use jni::objects::{JString, JValue};
 
     let mut decoders = Vec::new();
     let mut ten_bit = Vec::new();
-    let mut hevc_hdr10plus = false;
+    let mut hdr10plus = Vec::new();
     with_helper(|env, activity, helper| {
         let hdr10 = hdr
             && env
@@ -173,15 +173,16 @@ pub(crate) fn stream_video_decoders(
                     decoders.push((codec, env.get_string(&name)?.into()));
                     if require_hdr10 {
                         ten_bit.push(codec);
-                        if codec == VideoCodec::Hevc {
-                            hevc_hdr10plus = env
-                                .call_static_method(
-                                    helper,
-                                    "supportsHevcHdr10Plus",
-                                    "(Landroid/app/Activity;Ljava/lang/String;)Z",
-                                    &[JValue::Object(activity), JValue::Object(&name)],
-                                )?
-                                .z()?;
+                        if env
+                            .call_static_method(
+                                helper,
+                                "supportsHdr10Plus",
+                                "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z",
+                                &[JValue::Object(activity), JValue::Object(&mime), JValue::Object(&name)],
+                            )?
+                            .z()?
+                        {
+                            hdr10plus.push(codec);
                         }
                     }
                     break;
@@ -190,7 +191,7 @@ pub(crate) fn stream_video_decoders(
         }
         Ok(())
     })?;
-    Ok((decoders, ten_bit, hevc_hdr10plus))
+    Ok((decoders, ten_bit, hdr10plus))
 }
 
 pub(crate) fn dolby_vision81_decoder(width: u32, height: u32, fps: u32) -> Option<(String, u8)> {

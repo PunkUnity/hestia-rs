@@ -63,8 +63,13 @@ impl HostSdp {
         self.raw.contains("sprop-parameter-sets=AAAAAU")
     }
 
-    pub(crate) fn supports_hevc_hdr10plus(&self) -> bool {
-        self.raw.lines().any(|line| line.trim_end() == HEVC_HDR10PLUS_ATTRIBUTE)
+    fn supports_hdr10plus(&self, codec: VideoCodec) -> bool {
+        let attribute = match codec {
+            VideoCodec::Hevc => HEVC_HDR10PLUS_ATTRIBUTE,
+            VideoCodec::Av1 => AV1_HDR10PLUS_ATTRIBUTE,
+            _ => return false,
+        };
+        self.raw.lines().any(|line| line.trim_end() == attribute)
     }
 
     pub(crate) fn supports_hevc_dolby_vision(&self) -> bool {
@@ -153,18 +158,22 @@ impl HostSdp {
         (normal, high)
     }
 
-    /// Pick HEVC Main 10 for an HDR10+ request before trying the ordinary codec preference.
-    pub(crate) fn negotiate_hdr10plus(&self, wanted: &[VideoFormat], server_codec_modes: u32) -> Option<VideoFormat> {
-        let format = VideoFormat {
-            codec: VideoCodec::Hevc,
-            ten_bit: true,
-            yuv444: false,
-        };
-        if self.supports_hevc_hdr10plus() && wanted.contains(&format) {
-            self.negotiate_video(&[format], server_codec_modes)
-        } else {
-            None
-        }
+    /// Prefer a compatible HDR10+ mode in the client's video format order.
+    pub(crate) fn negotiate_hdr10plus(
+        &self,
+        wanted: &[VideoFormat],
+        server_codec_modes: u32,
+        supported: &[VideoCodec],
+    ) -> Option<VideoFormat> {
+        wanted.iter().copied().find(|format| {
+            format.ten_bit
+                && !format.yuv444
+                && supported.contains(&format.codec)
+                && self.supports_hdr10plus(format.codec)
+                && self
+                    .negotiate_video(std::slice::from_ref(format), server_codec_modes)
+                    .is_some()
+        })
     }
 
     /// Dolby Vision 8.1 carries HEVC Main 10 and never selects an 8-bit or 4:4:4 mode.
@@ -251,7 +260,7 @@ pub struct AnnounceParams {
     pub packet_size: u32,
     pub bitrate_kbps: u32,
     pub format: VideoFormat,
-    pub hevc_hdr10plus: bool,
+    pub hdr10plus: bool,
     pub hevc_dolby_vision: bool,
     pub hdr_game_peak_nits: Option<u16>,
     pub audio_channels: u8,
@@ -272,6 +281,7 @@ pub struct AnnounceParams {
 
 const HEVC_DOLBY_VISION_ATTRIBUTE: &str = "a=x-hermes-video[0].dolbyVision81:1";
 const HEVC_HDR10PLUS_ATTRIBUTE: &str = "a=x-hermes-video[0].hdr10plus:1";
+const AV1_HDR10PLUS_ATTRIBUTE: &str = "a=x-hermes-video[0].av1Hdr10Plus:1";
 
 /// Builds the ANNOUNCE body. Attribute names and order follow common-c.
 pub fn build_announce(p: &AnnounceParams) -> String {
@@ -364,13 +374,19 @@ pub fn build_announce(p: &AnnounceParams) -> String {
         }
     }
     a("x-nv-video[0].dynamicRangeMode", u8::from(p.format.ten_bit).to_string());
-    if p.format.codec == VideoCodec::Hevc && p.format.ten_bit && !p.format.yuv444 {
-        if p.hevc_dolby_vision {
-            a("x-hermes-video[0].dolbyVision81", "1".into());
-        } else if p.hevc_hdr10plus {
-            a("x-hermes-video[0].hdr10plus", "1".into());
-        } else if let Some(peak) = p.hdr_game_peak_nits {
-            a("x-hermes-video[0].gameHdrPeakNits", peak.to_string());
+    if p.format.ten_bit && !p.format.yuv444 {
+        match p.format.codec {
+            VideoCodec::Hevc if p.hevc_dolby_vision => a("x-hermes-video[0].dolbyVision81", "1".into()),
+            VideoCodec::Hevc if p.hdr10plus => a("x-hermes-video[0].hdr10plus", "1".into()),
+            VideoCodec::Hevc => {
+                if let Some(peak) = p.hdr_game_peak_nits {
+                    a("x-hermes-video[0].gameHdrPeakNits", peak.to_string());
+                }
+            }
+            VideoCodec::Av1 if p.hdr10plus && p.encoder_csc_mode & 1 == 0 => {
+                a("x-hermes-video[0].av1Hdr10Plus", "1".into());
+            }
+            _ => {}
         }
     }
     // Without reference frame invalidation, keep a single reference frame so
@@ -482,7 +498,7 @@ a=fmtp:97 surround-params=88001234567\n";
     }
 
     #[test]
-    fn hdr10plus_prefers_common_hevc_main10_when_the_host_offers_it() {
+    fn hdr10plus_requires_the_host_and_decoder_to_offer_the_same_codec() {
         use hestia_codec_flags::{SCM_AV1_MAIN10, SCM_HEVC_MAIN10};
 
         let base = format!("{HERMES_DESCRIBE}\na=rtpmap:98 AV1/90000\n");
@@ -500,10 +516,23 @@ a=fmtp:97 surround-params=88001234567\n";
         let formats = [av1, hevc];
         let modes = SCM_HEVC_MAIN10 | SCM_AV1_MAIN10;
         assert_eq!(hdr10plus.negotiate_video(&formats, modes), Some(av1));
-        assert_eq!(hdr10plus.negotiate_hdr10plus(&formats, modes), Some(hevc));
-        assert_eq!(hdr10plus.negotiate_hdr10plus(&formats, SCM_AV1_MAIN10), None);
-        assert_eq!(hdr10plus.negotiate_hdr10plus(&[av1], modes), None);
-        assert_eq!(standard_hdr.negotiate_hdr10plus(&formats, modes), None);
+        let codecs = [VideoCodec::Av1, VideoCodec::Hevc];
+        assert_eq!(hdr10plus.negotiate_hdr10plus(&formats, modes, &codecs), Some(hevc));
+        assert_eq!(hdr10plus.negotiate_hdr10plus(&formats, SCM_AV1_MAIN10, &codecs), None);
+        assert_eq!(hdr10plus.negotiate_hdr10plus(&[av1], modes, &codecs), None);
+        assert_eq!(standard_hdr.negotiate_hdr10plus(&formats, modes, &codecs), None);
+        let both = HostSdp::new(format!(
+            "{base}{HEVC_HDR10PLUS_ATTRIBUTE}\r\n{AV1_HDR10PLUS_ATTRIBUTE}\r\n"
+        ));
+        assert_eq!(both.negotiate_hdr10plus(&formats, modes, &codecs), Some(av1));
+        assert_eq!(
+            both.negotiate_hdr10plus(&formats, modes, &[VideoCodec::Hevc]),
+            Some(hevc)
+        );
+        assert_eq!(
+            both.negotiate_hdr10plus(&formats, SCM_HEVC_MAIN10, &[VideoCodec::Av1]),
+            None
+        );
     }
 
     #[test]
@@ -543,7 +572,7 @@ a=fmtp:97 surround-params=88001234567\n";
                 ten_bit: false,
                 yuv444: false,
             },
-            hevc_hdr10plus: false,
+            hdr10plus: false,
             hevc_dolby_vision: false,
             hdr_game_peak_nits: None,
             audio_channels: 2,
@@ -562,18 +591,23 @@ a=fmtp:97 surround-params=88001234567\n";
         let sdp = build_announce(&p);
         assert!(!sdp.contains(HEVC_HDR10PLUS_ATTRIBUTE));
         let mut hdr10plus = p.clone();
-        hdr10plus.hevc_hdr10plus = true;
+        hdr10plus.hdr10plus = true;
         assert!(!build_announce(&hdr10plus).contains(HEVC_HDR10PLUS_ATTRIBUTE));
         hdr10plus.format.codec = VideoCodec::Hevc;
         assert!(!build_announce(&hdr10plus).contains(HEVC_HDR10PLUS_ATTRIBUTE));
         hdr10plus.format.ten_bit = true;
         let sdp_hdr10plus = build_announce(&hdr10plus);
-        assert!(HostSdp::new(sdp_hdr10plus).supports_hevc_hdr10plus());
+        assert!(HostSdp::new(sdp_hdr10plus).supports_hdr10plus(VideoCodec::Hevc));
         hdr10plus.format.yuv444 = true;
         assert!(!build_announce(&hdr10plus).contains(HEVC_HDR10PLUS_ATTRIBUTE));
         hdr10plus.format.codec = VideoCodec::Av1;
+        assert!(!build_announce(&hdr10plus).contains(AV1_HDR10PLUS_ATTRIBUTE));
         hdr10plus.format.yuv444 = false;
-        assert!(!build_announce(&hdr10plus).contains(HEVC_HDR10PLUS_ATTRIBUTE));
+        let av1_sdp = build_announce(&hdr10plus);
+        assert!(!av1_sdp.contains(HEVC_HDR10PLUS_ATTRIBUTE));
+        assert!(HostSdp::new(av1_sdp).supports_hdr10plus(VideoCodec::Av1));
+        hdr10plus.encoder_csc_mode = 1;
+        assert!(!build_announce(&hdr10plus).contains(AV1_HDR10PLUS_ATTRIBUTE));
         let mut game_hdr = p.clone();
         let game_mapping_attribute = "a=x-hermes-video[0].gameHdrPeakNits:400";
         assert!(!HostSdp::default().supports_game_hdr_mapping());
@@ -583,14 +617,14 @@ a=fmtp:97 surround-params=88001234567\n";
         game_hdr.format.codec = VideoCodec::Hevc;
         game_hdr.format.ten_bit = true;
         assert!(build_announce(&game_hdr).contains(game_mapping_attribute));
-        game_hdr.hevc_hdr10plus = true;
+        game_hdr.hdr10plus = true;
         assert!(!build_announce(&game_hdr).contains(game_mapping_attribute));
-        game_hdr.hevc_hdr10plus = false;
+        game_hdr.hdr10plus = false;
         game_hdr.hevc_dolby_vision = true;
         let dolby = build_announce(&game_hdr);
         assert!(!dolby.contains(game_mapping_attribute));
         assert!(HostSdp::new(dolby).supports_hevc_dolby_vision());
-        game_hdr.hevc_hdr10plus = true;
+        game_hdr.hdr10plus = true;
         let both_requested = build_announce(&game_hdr);
         assert!(both_requested.contains(HEVC_DOLBY_VISION_ATTRIBUTE));
         assert!(!both_requested.contains(HEVC_HDR10PLUS_ATTRIBUTE));
