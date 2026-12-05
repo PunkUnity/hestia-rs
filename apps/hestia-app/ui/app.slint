@@ -291,6 +291,7 @@ export component AppWindow inherits Window {
     in-out property <int> cfg-codec: 0;
     in-out property <int> cfg-audio: 0;
     in-out property <int> cfg-video-range;
+    in-out property <bool> cfg-hdr-game-mapping: true;
     in-out property <bool> cfg-virtual-display: true;
     in-out property <bool> cfg-host-audio;
     in-out property <bool> cfg-gamescope;
@@ -828,6 +829,7 @@ export component AppWindow inherits Window {
             codec <=> root.cfg-codec;
             audio <=> root.cfg-audio;
             video-range <=> root.cfg-video-range;
+            hdr-game-mapping <=> root.cfg-hdr-game-mapping;
             virtual-display <=> root.cfg-virtual-display;
             host-audio <=> root.cfg-host-audio;
             gamescope <=> root.cfg-gamescope;

@@ -171,6 +171,7 @@ pub struct SettingsForm {
     pub codec: i32,
     pub audio: i32,
     pub video_range: i32,
+    pub hdr_game_mapping: bool,
     pub virtual_display: bool,
     pub host_audio: bool,
     pub gamescope: bool,

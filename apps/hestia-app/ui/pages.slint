@@ -1439,6 +1439,7 @@ export component SettingsPage inherits Page {
     in-out property <int> audio;
     // 0 SDR, 1 HDR, 2 HDR10+, 3 Dolby Vision
     in-out property <int> video-range;
+    in-out property <bool> hdr-game-mapping;
     in-out property <bool> virtual-display;
     in-out property <bool> host-audio;
     in-out property <bool> gamescope;
@@ -1519,6 +1520,7 @@ export component SettingsPage inherits Page {
     property <int> statistics-row: 40;
     property <int> hdr10plus-row: 41;
     property <int> dolby-vision-row: 42;
+    property <int> hdr-game-mapping-row: 43;
     property <string> custom-text;
     property <string> profile-text;
     private property <float> minimum-bitrate: 0.5;
@@ -1527,7 +1529,8 @@ export component SettingsPage inherits Page {
 
     // Focus: the header's Back (-2) and Save (-3), then the rows in page
     // order: Theme (36), loading screen (37, 38), 0…3, Frame pacing (35), 4,
-    // Metered bitrate (24), Codec (5), HDR (6), HDR10+ (41), Speakers (15),
+    // Metered bitrate (24), Codec (5), HDR (6), HDR10+ (41), Dolby Vision (42),
+    // HDR10 game tone mapping (43), Speakers (15),
     // 7, Direct video (19), 8, Allow tearing (34), Video through losses (28), 9…14, 16…18,
     // saved profiles (100…), keyboard shortcuts (25…27), Report (20),
     // Statistics overlay (40), 21…23, then Debug (31…33) once unlocked.
@@ -1607,8 +1610,9 @@ export component SettingsPage inherits Page {
         if (root.android && ((from == 4 && dir > 0) || (from == 5 && dir < 0))) { return 24; }
         if (from == 6 && dir > 0) { return root.android ? root.hdr10plus-row : 15; }
         if (from == root.hdr10plus-row) { return dir > 0 ? root.dolby-vision-row : 6; }
-        if (from == root.dolby-vision-row) { return dir > 0 ? 15 : root.hdr10plus-row; }
-        if (from == 15) { return dir > 0 ? 7 : root.android ? root.dolby-vision-row : 6; }
+        if (from == root.dolby-vision-row) { return dir > 0 ? root.hdr-game-mapping-row : root.hdr10plus-row; }
+        if (from == root.hdr-game-mapping-row) { return dir > 0 ? 15 : root.dolby-vision-row; }
+        if (from == 15) { return dir > 0 ? 7 : root.android ? root.hdr-game-mapping-row : 6; }
         if (from == 7 && dir < 0) { return 15; }
         if (from == 19) { return dir > 0 ? 8 : 7; }
         // 28 closes the Decoding group, after 8 when that row is shown and
@@ -1982,6 +1986,14 @@ export component SettingsPage inherits Page {
                             nav(k) => { return root.move(root.dolby-vision-row, k); }
                             entered => { root.nav = root.dolby-vision-row; }
                             toggled(on) => { root.video-range = on ? 3 : 0; }
+                        }
+                        if root.android: SwitchRow {
+                            label: "HDR10 game tone mapping";
+                            hint: "Match game brightness to this screen in HDR over HEVC. Enable it for the app in Hermes too.";
+                            checked <=> root.hdr-game-mapping;
+                            want-focus: root.at(root.hdr-game-mapping-row);
+                            nav(k) => { return root.move(root.hdr-game-mapping-row, k); }
+                            entered => { root.nav = root.hdr-game-mapping-row; }
                         }
                         ChoiceRow {
                             label: "Speakers";

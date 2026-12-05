@@ -222,6 +222,7 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         codec: index(client_codecs().position(|c| c == s.codec)),
         audio: index(AUDIO_LAYOUTS.iter().position(|&a| a == s.audio)),
         video_range: index(VideoRange::ALL.iter().position(|&mode| mode == s.video_range)),
+        hdr_game_mapping: s.hdr_game_mapping,
         virtual_display: s.virtual_display,
         host_audio: s.play_audio_on_host,
         gamescope: s.launch_mode == LaunchMode::Gamescope,
@@ -279,6 +280,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
             .get(form.video_range as usize)
             .copied()
             .unwrap_or(base.video_range),
+        hdr_game_mapping: form.hdr_game_mapping,
         virtual_display: form.virtual_display,
         play_audio_on_host: form.host_audio,
         launch_mode: if form.gamescope {
@@ -373,6 +375,7 @@ mod mode_tests {
         (s.width, s.height, s.fps, s.bitrate_kbps) = (2400, 1080, 120, 3_000_000);
         s.metered_bitrate_kbps = 1_024_123;
         s.video_range = VideoRange::Hdr10Plus;
+        s.hdr_game_mapping = false;
         s.gpu_video = false;
         s.direct_video = false;
         s.allow_tearing = true;

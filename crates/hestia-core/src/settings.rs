@@ -232,6 +232,8 @@ pub struct StreamSettings {
     pub codec: CodecPreference,
     #[serde(alias = "hdr", deserialize_with = "deserialize_video_range")]
     pub video_range: VideoRange,
+    /// Allow an opted-in Hermes app to map HDR10 to the Android display.
+    pub hdr_game_mapping: bool,
     pub audio: AudioLayout,
     pub play_audio_on_host: bool,
     /// Apollo/Hermes: stream from a virtual display matching this client.
@@ -299,6 +301,7 @@ impl Default for StreamSettings {
             metered_bitrate_kbps: 0,
             codec: CodecPreference::Auto,
             video_range: VideoRange::Sdr,
+            hdr_game_mapping: true,
             audio: AudioLayout::Stereo,
             play_audio_on_host: false,
             virtual_display: true,

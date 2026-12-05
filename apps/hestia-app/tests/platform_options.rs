@@ -290,6 +290,11 @@ fn hdr_switches_share_one_selection_and_leave_audio_independent() {
         assert_eq!(ui.get_cfg_audio(), 1);
     };
     check(0);
+    let mapping = control("HDR10 game tone mapping");
+    assert_eq!(mapping.accessible_checked(), Some(true));
+    mapping.mock_single_click(PointerEventButton::Left);
+    assert!(!ui.get_cfg_hdr_game_mapping());
+    check(0);
     for (switch, range) in [
         ("HDR", 1),
         ("HDR10+", 2),
@@ -300,6 +305,7 @@ fn hdr_switches_share_one_selection_and_leave_audio_independent() {
     ] {
         control(switch).mock_single_click(PointerEventButton::Left);
         check(range);
+        assert_eq!(mapping.accessible_checked(), Some(false));
     }
 }
 
