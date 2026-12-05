@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
 use hestia_core::{StreamSettings, VideoRange};
-use hestia_media::{AudioFormat, AudioSink, VideoFormat};
+use hestia_media::{AudioFormat, AudioSink, FrameDecoder, VideoFormat};
 
 const MINIMUM_DISPLAY: Duration = Duration::from_secs(2);
 pub(super) const HDR_FALLBACK_NOTICE: &str = "The host and decoder have no compatible HDR codec. Streaming in SDR.";
@@ -54,6 +54,31 @@ impl Launch {
     }
 }
 
+pub(super) fn apply_decoder_rate_limit(
+    settings: &mut StreamSettings,
+    decoder: &dyn FrameDecoder,
+) -> Result<Option<String>, String> {
+    let max_fps = decoder.max_stream_fps(settings.width, settings.height)?;
+    let requested = settings.fps;
+    if requested <= max_fps {
+        return Ok(None);
+    }
+
+    settings.fps = crate::view::FRAME_RATES
+        .into_iter()
+        .rfind(|&fps| fps <= max_fps)
+        .unwrap_or(max_fps);
+    Ok(Some(format!(
+        "{} supports {}×{} at up to {} fps. Requested {} fps, asking the host for {} fps.",
+        decoder.name(),
+        settings.width,
+        settings.height,
+        max_fps,
+        requested,
+        settings.fps
+    )))
+}
+
 /// Set up the audio device during negotiation; start it at live audio when
 /// the picture is revealed. Startup packets are never queued for replay.
 pub(super) struct LaunchAudio {
@@ -80,6 +105,38 @@ impl AudioSink for LaunchAudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "openh264")]
+    #[test]
+    fn software_decoder_requests_4k60_and_preserves_the_saved_selection() {
+        use hestia_core::nvhttp::LaunchRequest;
+        use hestia_media::{Colorimetry, software_h264::OpenH264Decoder};
+
+        let decoder = OpenH264Decoder::new(Colorimetry::default()).unwrap();
+        let saved = StreamSettings {
+            width: 3840,
+            height: 2160,
+            fps: 120,
+            ..Default::default()
+        };
+        let mut effective = saved.clone();
+        let notice = apply_decoder_rate_limit(&mut effective, &decoder).unwrap();
+        assert!(notice.unwrap().contains("asking the host for 60 fps"));
+        let request = LaunchRequest::new(1, effective.width, effective.height, effective.fps);
+        assert!(
+            request
+                .query_pairs()
+                .iter()
+                .any(|(key, value)| *key == "mode" && value == "3840x2160x60")
+        );
+        assert_eq!(saved.fps, 120);
+
+        effective.width = 2560;
+        effective.height = 1440;
+        effective.fps = 120;
+        assert_eq!(apply_decoder_rate_limit(&mut effective, &decoder), Ok(None));
+        assert_eq!(effective.fps, 120);
+    }
 
     #[test]
     fn fast_and_slow_hosts_share_the_visible_minimum() {
