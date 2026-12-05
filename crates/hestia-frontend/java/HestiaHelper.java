@@ -28,6 +28,7 @@ import android.os.PersistableBundle;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.text.InputType;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.Surface;
@@ -93,13 +94,34 @@ public final class HestiaHelper {
         if (Build.VERSION.SDK_INT < 24) {
             return 0;
         }
-        android.view.Display display = activity.getWindowManager().getDefaultDisplay();
+        Display display = Build.VERSION.SDK_INT >= 30
+                ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
         android.view.Display.HdrCapabilities caps = display == null ? null : display.getHdrCapabilities();
         if (caps == null) {
             return 0;
         }
         float peak = caps.getDesiredMaxLuminance();
         return Float.isFinite(peak) && peak >= 100 && peak <= 10000 ? Math.round(peak) : 0;
+    }
+
+    /** Display-reported target luminance, for the optional HDR diagnostic. */
+    public static String describeHdrLuminance(Activity activity) {
+        Display display = Build.VERSION.SDK_INT >= 30
+                ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
+        Display.HdrCapabilities capabilities = display == null ? null : display.getHdrCapabilities();
+        if (capabilities == null || capabilities.getSupportedHdrTypes().length == 0) {
+            return "unavailable";
+        }
+        return "peak " + luminance(capabilities.getDesiredMaxLuminance(), false)
+                + ", frame-average max " + luminance(capabilities.getDesiredMaxAverageLuminance(), false)
+                + ", minimum " + luminance(capabilities.getDesiredMinLuminance(), true);
+    }
+
+    private static String luminance(float nits, boolean allowZero) {
+        if (!Float.isFinite(nits) || nits < 0 || (nits == 0 && !allowZero)) {
+            return "unknown";
+        }
+        return nits + " nits";
     }
 
     private static boolean displaySupportsHdrType(Activity activity, int hdrType) {

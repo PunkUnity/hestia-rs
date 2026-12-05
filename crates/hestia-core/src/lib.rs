@@ -1389,6 +1389,21 @@ impl HestiaClient {
         Ok(f(&HestiaApi::new(&client)))
     }
 
+    /// Fetch capabilities from the paired host without preparing a session.
+    pub fn query_server_info(&self, id: &str) -> Result<ServerInfo> {
+        let record = self.host(id)?;
+        if !record.is_paired() {
+            return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
+        }
+        let info = self.nvhttp(&record).server_info()?;
+        if !info.paired {
+            return Err(CoreError::Invalid(info.secure_error.unwrap_or_else(|| {
+                "The host did not confirm the paired connection.".to_owned()
+            })));
+        }
+        Ok(info)
+    }
+
     /// Starts (or resumes) an app with the current settings. On Hermes the
     /// session is prepared first through the Hestia API.
     pub fn launch(&self, id: &str, app_id: u32, device: &DeviceInfo) -> Result<LaunchedSession> {

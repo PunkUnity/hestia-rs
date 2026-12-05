@@ -16,7 +16,6 @@ pub(super) struct Launch {
     pub seq: u64,
     pub shown_at: Instant,
     pub hdr_fallback: bool,
-    pub(super) hdr_check: Option<super::hdr_check::HdrCheck>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -88,7 +87,6 @@ mod tests {
             seq: 1,
             shown_at: start,
             hdr_fallback: false,
-            hdr_check: None,
         };
         let early = start + Duration::from_millis(450);
         assert_eq!(
@@ -125,7 +123,6 @@ mod tests {
             seq: 1,
             shown_at: Instant::now(),
             hdr_fallback: false,
-            hdr_check: None,
         };
 
         launch.apply_hdr_limit(&mut settings, &[SDR, hdr], SCM_HEVC_MAIN10);

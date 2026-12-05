@@ -57,22 +57,37 @@ impl Controller {
         self.tools_refresh();
     }
 
-    /// Runs the selected mode against the host's normal Desktop app.
+    /// Queries the selected host and this device without starting an app.
     pub fn tools_check_hdr(self: &Shared, selection: i32) {
         let Some(check) = super::hdr_check::HdrCheck::from_index(selection) else {
             return;
         };
-        let desktop = self
-            .state()
-            .apps
-            .iter()
-            .find(|app| app.title.eq_ignore_ascii_case("Desktop"))
-            .map(|app| app.id);
-        if let Some(app_id) = desktop {
-            self.launch_after_checks(app_id, false, Some(check));
-        } else {
-            self.toast("This check needs the host's Desktop app.");
-        }
+        let Some(id) = self.state().current_host.clone() else {
+            return;
+        };
+        let Some(core) = self.core() else { return };
+        self.ui(|ui| ui.set_tools_busy(true));
+        let c = self.clone();
+        spawn("hestia-hdr-compatibility", move || {
+            let (settings, _) = core.settings_for_host(&id);
+            let info = core.query_server_info(&id);
+            let summary = check.check(&settings, info.as_ref().map_err(ToString::to_string));
+            let text = summary.join("\n");
+            let path = hestia_core::report::save_named(
+                &platform::reports_dir(core.data_dir()),
+                "hdr-compatibility",
+                std::time::SystemTime::now(),
+                &text,
+            )
+            .ok();
+            let controller = c.clone();
+            c.ui(move |ui| {
+                ui.set_tools_busy(false);
+                if ui.screen() == Screen::Tools && controller.state().current_host.as_ref() == Some(&id) {
+                    controller.show_text_report("HDR compatibility".to_owned(), text, path, summary);
+                }
+            });
+        });
     }
 
     pub fn tools_refresh(self: &Shared) {

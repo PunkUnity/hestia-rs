@@ -126,11 +126,6 @@ impl DirectVideoStats {
         }
     }
 
-    pub fn reports_pq(&self) -> Option<bool> {
-        // Android MediaFormat.COLOR_TRANSFER_ST2084.
-        self.lock().output_transfer.map(|transfer| transfer == 6)
-    }
-
     pub(crate) fn enable_callbacks(&self, id: usize) {
         let mut s = self.lock();
         if s.codec == Some(id) {

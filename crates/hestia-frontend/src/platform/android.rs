@@ -99,6 +99,25 @@ pub(crate) fn compressed_audio_summary() -> Result<String, String> {
 
 type VideoDecoders = Vec<(VideoCodec, String)>;
 
+pub(crate) fn hdr_display_luminance() -> String {
+    use jni::objects::{JString, JValue};
+
+    let mut luminance = "unavailable".to_owned();
+    let _ = with_helper(|env, activity, helper| {
+        let value = env
+            .call_static_method(
+                helper,
+                "describeHdrLuminance",
+                "(Landroid/app/Activity;)Ljava/lang/String;",
+                &[JValue::Object(activity)],
+            )?
+            .l()?;
+        luminance = env.get_string(&JString::from(value))?.into();
+        Ok(())
+    });
+    luminance
+}
+
 /// SDR candidates in Auto order, checked for the requested size and frame rate.
 pub fn video_decoders(width: u32, height: u32, fps: u32) -> Result<VideoDecoders, String> {
     stream_video_decoders(width, height, fps, false).map(|(decoders, _, _)| decoders)

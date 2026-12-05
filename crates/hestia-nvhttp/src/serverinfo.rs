@@ -21,6 +21,8 @@ pub struct ServerInfo {
     pub mac: Option<String>,
     pub local_ip: Option<String>,
     pub codec_mode_support: u32,
+    /// Hermes HEVC HDR10+ preflight status. Absent on older hosts.
+    pub hevc_hdr10plus_status: Option<String>,
     pub max_luma_pixels_hevc: u64,
     /// Only meaningful when fetched over HTTPS with our client certificate.
     pub paired: bool,
@@ -77,6 +79,7 @@ impl ServerInfo {
             mac: opt(root, "mac").filter(|m| m != "00:00:00:00:00:00"),
             local_ip: opt(root, "LocalIP"),
             codec_mode_support: num("ServerCodecModeSupport").map(|v| v as u32).unwrap_or(0),
+            hevc_hdr10plus_status: opt(root, "HermesHevcHdr10Plus"),
             max_luma_pixels_hevc: num("MaxLumaPixelsHEVC").map(|v| v.max(0) as u64).unwrap_or(0),
             paired: root.child_text("PairStatus") == Some("1"),
             current_game: if busy {
@@ -119,6 +122,17 @@ impl ServerInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_optional_hdr10plus_status() {
+        let available = crate::xml::parse("<root><HermesHevcHdr10Plus>available</HermesHevcHdr10Plus></root>").unwrap();
+        assert_eq!(
+            ServerInfo::from_xml(&available).hevc_hdr10plus_status.as_deref(),
+            Some("available")
+        );
+        let older = crate::xml::parse("<root/>").unwrap();
+        assert_eq!(ServerInfo::from_xml(&older).hevc_hdr10plus_status, None);
+    }
 
     #[test]
     fn parses_hermes_serverinfo() {

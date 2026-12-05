@@ -1,6 +1,8 @@
-//! An optional playback check using the normal stream and its report.
+//! Read-only HDR compatibility checks for the selected host and client.
 
-use hestia_core::{CodecPreference, StreamSettings, VideoRange};
+use hestia_core::StreamSettings;
+use hestia_core::nvhttp::{codecs, serverinfo::ServerInfo};
+use hestia_media::VideoFormat;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HdrCheck {
@@ -14,7 +16,7 @@ impl HdrCheck {
         [Self::Auto, Self::Hdr10, Self::Hdr10Plus].get(index as usize).copied()
     }
 
-    pub(super) fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Auto => "HDR (automatic)",
             Self::Hdr10 => "HDR10",
@@ -22,69 +24,134 @@ impl HdrCheck {
         }
     }
 
-    pub(super) fn apply(self, settings: &mut StreamSettings) {
-        (settings.video_range, settings.codec) = match self {
-            Self::Auto => (VideoRange::Hdr10Plus, CodecPreference::Auto),
-            Self::Hdr10 => (VideoRange::Hdr, CodecPreference::Auto),
-            Self::Hdr10Plus => (VideoRange::Hdr10Plus, CodecPreference::Hevc),
+    pub(super) fn check(self, settings: &StreamSettings, info: Result<&ServerInfo, String>) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Requested: {} at {}x{} @ {} Hz",
+            self.label(),
+            settings.width,
+            settings.height,
+            settings.fps
+        )];
+
+        #[cfg(target_os = "android")]
+        let device = match crate::platform::stream_video_decoders(settings.width, settings.height, settings.fps, true) {
+            Ok((_, hdr_codecs, plus)) => {
+                let formats: Vec<_> = hdr_codecs
+                    .into_iter()
+                    .map(|codec| VideoFormat {
+                        codec,
+                        ten_bit: true,
+                        yuv444: false,
+                    })
+                    .collect();
+                let displayed_codecs = formats
+                    .iter()
+                    .map(|format| format!("{:?}", format.codec))
+                    .collect::<Vec<_>>();
+                lines.push(if formats.is_empty() {
+                    "This device: no matching HDR10 display and decoder at this mode.".into()
+                } else {
+                    format!("This device: HDR10 via {}.", displayed_codecs.join(", "))
+                });
+                lines.push(format!(
+                    "This device supports HEVC HDR10+: {}.",
+                    if plus { "yes" } else { "no" }
+                ));
+                Some((formats, plus))
+            }
+            Err(error) => {
+                lines.push(format!("This device's HDR support: unknown ({error})."));
+                None
+            }
         };
+        #[cfg(target_os = "android")]
+        lines.push(format!(
+            "Display-reported target luminance: {}",
+            crate::platform::hdr_display_luminance()
+        ));
+        #[cfg(not(target_os = "android"))]
+        let device: Option<(Vec<VideoFormat>, bool)> = {
+            lines.push("This device's HDR display and decoder support: unknown.".into());
+            None
+        };
+
+        match info {
+            Ok(info) => {
+                let modes = codecs::describe(info.codec_mode_support);
+                if modes.is_empty() {
+                    lines.push("Host codec support: unknown.".into());
+                } else {
+                    lines.push(format!("Host codecs: {}.", modes.join(", ")));
+                }
+                let (host_plus, detail) = match info.hevc_hdr10plus_status.as_deref() {
+                    Some("available") => (Some(true), "available with compatible Hermes-KMS capture"),
+                    Some("disabled") => (Some(false), "disabled in host settings"),
+                    Some("capture_backend") => (Some(false), "host capture is not configured for Hermes-KMS"),
+                    Some("encoder") => (Some(false), "the selected encoder is not VAAPI HEVC Main10"),
+                    Some("unsupported_build") => (Some(false), "unavailable in this Hermes build"),
+                    Some("encoder_unverified") => (None, "unknown until the host probes its encoder"),
+                    _ => (None, "unknown, this host did not report support"),
+                };
+                lines.push(format!("Host HEVC HDR10+: {detail}."));
+                let common = device.as_ref().map(|(formats, device_plus)| {
+                    self.common_format(formats, *device_plus, info.codec_mode_support, host_plus)
+                });
+                lines.push(format!("Best shared format: {}.", common.unwrap_or("unknown")));
+            }
+            Err(error) => {
+                lines.push(format!("Host HDR support: unknown ({error})."));
+            }
+        }
+        lines
     }
 
-    pub(super) fn result(
+    fn common_format(
         self,
-        ten_bit: Option<bool>,
-        host_hdr: Option<bool>,
-        dynamic_metadata: bool,
-        new_pictures: u64,
-        reports_pq: Option<bool>,
+        formats: &[VideoFormat],
+        device_plus: bool,
+        host_modes: u32,
+        host_plus: Option<bool>,
     ) -> &'static str {
-        match (ten_bit, host_hdr) {
-            (Some(false), _) => "No matching 10-bit format was negotiated.",
-            (_, Some(false)) => "The host sent SDR for this session.",
-            (_, None) => "The host did not confirm HDR for this session.",
-            (None, Some(true)) => "The stream did not confirm its video format.",
-            (Some(true), Some(true)) if self == Self::Hdr10Plus && !dynamic_metadata => {
-                "HDR10 arrived. The stream contained no confirmed HDR10+ metadata."
-            }
-            (Some(true), Some(true)) if new_pictures < 2 => "HDR arrived, but video stopped progressing after startup.",
-            (Some(true), Some(true)) if reports_pq == Some(false) => {
-                "The decoder reported a transfer other than HDR PQ."
-            }
-            (Some(true), Some(true)) if reports_pq.is_none() => {
-                "HDR reached the renderer. The decoder did not confirm PQ output."
-            }
-            (Some(true), Some(true)) if dynamic_metadata => "HDR10+ arrived and video reached the renderer.",
-            (Some(true), Some(true)) => "HDR10 arrived and video reached the renderer.",
+        if formats.is_empty() {
+            return "no shared HDR format at this device mode";
         }
+        if host_modes == 0 {
+            return "unknown";
+        }
+        if !hestia_core::stream::sdp::can_negotiate_hdr(formats, host_modes) {
+            return "no shared HDR codec";
+        }
+        if self != Self::Hdr10 && device_plus && host_modes & codecs::SCM_HEVC_MAIN10 != 0 {
+            return match host_plus {
+                Some(true) => "HDR10+ candidate",
+                None => "HDR10 candidate, HDR10+ unknown",
+                Some(false) => "HDR10 candidate",
+            };
+        }
+        "HDR10 candidate"
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hestia_media::VideoCodec;
 
     #[test]
-    fn hdr10plus_needs_metadata_and_more_than_the_startup_picture() {
-        let check = HdrCheck::Hdr10Plus;
+    fn hdr10plus_requires_explicit_host_and_device_support() {
+        let hevc = [VideoFormat {
+            codec: VideoCodec::Hevc,
+            ten_bit: true,
+            yuv444: false,
+        }];
+        let result = |plus, modes, host| HdrCheck::Hdr10Plus.common_format(&hevc, plus, modes, host);
+        assert_eq!(result(true, codecs::SCM_HEVC_MAIN10, Some(true)), "HDR10+ candidate");
         assert_eq!(
-            check.result(Some(true), Some(false), false, 60, Some(true)),
-            "The host sent SDR for this session."
+            result(true, codecs::SCM_HEVC_MAIN10, None),
+            "HDR10 candidate, HDR10+ unknown"
         );
-        assert_eq!(
-            check.result(Some(true), Some(true), false, 60, Some(true)),
-            "HDR10 arrived. The stream contained no confirmed HDR10+ metadata."
-        );
-        assert_eq!(
-            check.result(Some(true), Some(true), true, 0, Some(true)),
-            "HDR arrived, but video stopped progressing after startup."
-        );
-        assert_eq!(
-            check.result(Some(true), Some(true), true, 60, Some(true)),
-            "HDR10+ arrived and video reached the renderer."
-        );
-        assert_eq!(
-            check.result(Some(true), Some(true), true, 60, None),
-            "HDR reached the renderer. The decoder did not confirm PQ output."
-        );
+        assert_eq!(result(true, codecs::SCM_HEVC_MAIN10, Some(false)), "HDR10 candidate");
+        assert_eq!(result(false, codecs::SCM_HEVC_MAIN10, Some(true)), "HDR10 candidate");
+        assert_eq!(result(true, codecs::SCM_AV1_MAIN10, Some(true)), "no shared HDR codec");
     }
 }
