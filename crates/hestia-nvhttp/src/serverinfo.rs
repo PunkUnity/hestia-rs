@@ -23,6 +23,7 @@ pub struct ServerInfo {
     pub codec_mode_support: u32,
     /// Hermes HEVC HDR10+ preflight status. Absent on older hosts.
     pub hevc_hdr10plus_status: Option<String>,
+    /// Hermes AV1 HDR10+ preflight status. Absent on older hosts.
     pub av1_hdr10plus_status: Option<String>,
     pub max_luma_pixels_hevc: u64,
     /// Only meaningful when fetched over HTTPS with our client certificate.
@@ -132,8 +133,14 @@ mod tests {
             ServerInfo::from_xml(&available).hevc_hdr10plus_status.as_deref(),
             Some("available")
         );
+        let av1 = crate::xml::parse("<root><HermesAv1Hdr10Plus>encoder</HermesAv1Hdr10Plus></root>").unwrap();
+        assert_eq!(
+            ServerInfo::from_xml(&av1).av1_hdr10plus_status.as_deref(),
+            Some("encoder")
+        );
         let older = crate::xml::parse("<root/>").unwrap();
         assert_eq!(ServerInfo::from_xml(&older).hevc_hdr10plus_status, None);
+        assert_eq!(ServerInfo::from_xml(&older).av1_hdr10plus_status, None);
     }
 
     #[test]
