@@ -161,8 +161,19 @@ struct Running {
     /// its generation, to follow it when the helper replaces it.
     direct: Option<(u64, Option<NativeWindow>)>,
     direct_measurement: Option<crate::direct_video::Measurement>,
+    direct_output_format: Option<DirectOutputFormat>,
     pacing: Option<(VsyncClock, ReleaseSchedule)>,
     hdr_metadata: Option<HdrStaticMetadata>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DirectOutputFormat {
+    width: i32,
+    height: i32,
+    color_format: Option<i32>,
+    color_standard: Option<i32>,
+    color_transfer: Option<i32>,
+    has_host_hdr_metadata: bool,
 }
 
 // SAFETY: see the type's documentation.
@@ -460,6 +471,7 @@ impl MediaCodecDecoder {
             rendered: VecDeque::with_capacity(MAX_PENDING_FRAMES),
             direct: direct.map(|(generation, window)| (generation, Some(window))),
             direct_measurement,
+            direct_output_format: None,
             pacing,
             hdr_metadata: None,
         })
@@ -881,24 +893,37 @@ impl Running {
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
                     let format = self.codec.output_format();
-                    let transfer = format.i32("color-transfer");
+                    let output = DirectOutputFormat {
+                        width: format.i32("width").unwrap_or(0),
+                        height: format.i32("height").unwrap_or(0),
+                        color_format: format.i32("color-format"),
+                        color_standard: format.i32("color-standard"),
+                        color_transfer: format.i32("color-transfer"),
+                        has_host_hdr_metadata: self.hdr_metadata.is_some_and(|metadata| {
+                            let info = android_hdr_static_info(metadata);
+                            format.buffer(HDR_STATIC_INFO_KEY) == Some(info.as_slice())
+                        }),
+                    };
+                    if self.direct_output_format.as_ref() == Some(&output) {
+                        continue;
+                    }
                     if let Some(measurement) = &self.direct_measurement {
-                        measurement.report_output_transfer(transfer);
+                        measurement.report_output_transfer(output.color_transfer);
                     }
                     info!(
-                        "MediaCodec output: {}x{} colour format {:?}, standard {:?}, transfer {:?} (direct)",
-                        format.i32("width").unwrap_or(0),
-                        format.i32("height").unwrap_or(0),
-                        format.i32("color-format"),
-                        format.i32("color-standard"),
-                        transfer,
+                        "MediaCodec output: {}x{} colour format {:?}, standard {:?}, transfer {:?}, host HDR static metadata {} (direct)",
+                        output.width,
+                        output.height,
+                        output.color_format,
+                        output.color_standard,
+                        output.color_transfer,
+                        if output.has_host_hdr_metadata {
+                            "present"
+                        } else {
+                            "absent"
+                        },
                     );
-                    if let Some(metadata) = self.hdr_metadata {
-                        let info = android_hdr_static_info(metadata);
-                        if format.buffer(HDR_STATIC_INFO_KEY) == Some(info.as_slice()) {
-                            info!("MediaCodec output carries the host HDR static metadata");
-                        }
-                    }
+                    self.direct_output_format = Some(output);
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,

@@ -123,6 +123,7 @@ mod clock {
         pending: bool,
         last: Option<i64>,
         periods: VecDeque<i64>,
+        reported_period: Option<i64>,
     }
 
     const SAMPLE_COUNT: usize = 12;
@@ -155,6 +156,19 @@ mod clock {
         let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
         if state.users > 0 {
             state.sample = sample;
+            drop(state);
+            if let Some((_, period)) = sample
+                && samples.periods.len() == SAMPLE_COUNT
+                && samples
+                    .reported_period
+                    .is_none_or(|last| (period - last).abs() > last / 10)
+            {
+                samples.reported_period = Some(period);
+                log::info!(
+                    "Balanced Direct video pacing: {:.2} Hz from Android Choreographer",
+                    1e9 / period as f64
+                );
+            }
         }
     }
 
@@ -172,6 +186,7 @@ mod clock {
             if state.users == 0 {
                 samples.last = None;
                 samples.periods.clear();
+                samples.reported_period = None;
                 drop(
                     WAKE.wait_while(state, |s| s.users == 0)
                         .unwrap_or_else(|p| p.into_inner()),

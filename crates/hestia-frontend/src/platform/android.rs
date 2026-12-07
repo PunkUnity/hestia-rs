@@ -269,6 +269,11 @@ fn load_helper(
             sig: "(Landroid/view/Surface;)V".into(),
             fn_ptr: native_video_surface as *mut std::ffi::c_void,
         },
+        jni::NativeMethod {
+            name: "nativeVideoDisplayMode".into(),
+            sig: "(IFF)V".into(),
+            fn_ptr: native_video_display_mode as *mut std::ffi::c_void,
+        },
     ];
     env.register_native_methods(&class, &methods)?;
     log::info!("Android helper loaded");
@@ -307,4 +312,16 @@ extern "system" fn native_video_surface(
     unsafe {
         hestia_media::direct_video::set_surface_from_java(env.get_raw().cast(), surface.as_raw().cast());
     }
+}
+
+extern "system" fn native_video_display_mode(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    mode: jni::sys::jint,
+    mode_refresh_hz: jni::sys::jfloat,
+    reported_refresh_hz: jni::sys::jfloat,
+) {
+    log::info!(
+        "Android Direct video display mode {mode}: {mode_refresh_hz:.2} Hz, app reported {reported_refresh_hz:.2} Hz"
+    );
 }

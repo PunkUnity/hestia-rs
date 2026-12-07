@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.graphics.PixelFormat;
 import android.graphics.Region;
+import android.hardware.display.DisplayManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
@@ -67,6 +68,8 @@ public final class HestiaHelper {
 
     /** The direct video surface appeared, or went away (null). */
     static native void nativeVideoSurface(Surface surface);
+
+    static native void nativeVideoDisplayMode(int mode, float modeRefreshRate, float reportedRefreshRate);
 
     /**
      * Whether a HEVC or AV1 decoder lists a Main 10 HDR10 or HDR10+ profile.
@@ -698,7 +701,7 @@ public final class HestiaHelper {
     }
 
     /** The stream's surface, measured using the client's selected picture scale. */
-    static final class VideoView extends SurfaceView implements SurfaceHolder.Callback {
+    static final class VideoView extends SurfaceView implements SurfaceHolder.Callback, DisplayManager.DisplayListener {
         // VideoScale indices from hestia-core. Fit is the default.
         private static final int FILL = 1;
         private static final int STRETCH = 2;
@@ -706,6 +709,10 @@ public final class HestiaHelper {
         private final int videoHeight;
         private final int fps;
         private final int[] windowLocation = new int[2];
+        private final DisplayManager displayManager;
+        private int lastMode;
+        private float lastModeRefreshRate;
+        private float lastReportedRefreshRate;
         private int scale;
 
         VideoView(Context context, int width, int height, int fps, int scale) {
@@ -714,9 +721,57 @@ public final class HestiaHelper {
             this.videoHeight = Math.max(height, 1);
             this.fps = fps;
             this.scale = scale;
+            this.displayManager = context.getSystemService(DisplayManager.class);
             setFocusable(false);
             setZOrderOnTop(false);
             getHolder().addCallback(this);
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (displayManager != null) {
+                displayManager.registerDisplayListener(this, null);
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (displayManager != null) {
+                displayManager.unregisterDisplayListener(this);
+            }
+            lastMode = 0;
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        public void onDisplayAdded(int displayId) {}
+
+        @Override
+        public void onDisplayRemoved(int displayId) {}
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            Display display = getDisplay();
+            if (display != null && display.getDisplayId() == displayId) {
+                reportDisplayMode(display);
+            }
+        }
+
+        private void reportDisplayMode(Display display) {
+            if (display == null) {
+                return;
+            }
+            Display.Mode mode = display.getMode();
+            float modeRefreshRate = mode.getRefreshRate();
+            float reportedRefreshRate = display.getRefreshRate();
+            if (lastMode != mode.getModeId() || lastModeRefreshRate != modeRefreshRate
+                    || lastReportedRefreshRate != reportedRefreshRate) {
+                lastMode = mode.getModeId();
+                lastModeRefreshRate = modeRefreshRate;
+                lastReportedRefreshRate = reportedRefreshRate;
+                nativeVideoDisplayMode(lastMode, modeRefreshRate, reportedRefreshRate);
+            }
         }
 
         @Override
@@ -768,6 +823,7 @@ public final class HestiaHelper {
                 }
             }
             nativeVideoSurface(surface);
+            reportDisplayMode(getDisplay());
         }
 
         @Override
