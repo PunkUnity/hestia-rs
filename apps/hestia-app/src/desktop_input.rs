@@ -28,10 +28,15 @@ static CONTROLLER: OnceLock<Arc<Controller>> = OnceLock::new();
 /// window is created; without it (another backend) keys go by the text
 /// they type and the mouse can't be captured.
 pub(crate) fn install() {
-    if let Err(e) = slint::BackendSelector::new()
-        .with_winit_custom_application_handler(Handler)
-        .select()
-    {
+    let backend = slint::BackendSelector::new().with_winit_custom_application_handler(Handler);
+    #[cfg(target_os = "linux")]
+    let backend = backend.with_winit_window_attributes_hook(|attributes| {
+        use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+
+        // winit uses the same application name for Wayland and X11.
+        attributes.with_name("hestia-rs", "hestia-rs")
+    });
+    if let Err(e) = backend.select() {
         warn!("winit input handler unavailable ({e}): keys go by character, no mouse capture");
     }
 }

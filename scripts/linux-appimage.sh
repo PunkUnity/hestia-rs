@@ -21,7 +21,9 @@ install -Dm644 "$build/lib/libpyrowave-shared.so.0" AppDir/usr/bin/lib/libpyrowa
 cp -R "$build/lib/licenses" AppDir/usr/share/doc/hestia-rs/
 cp "$repo/LICENSE" AppDir/usr/share/doc/hestia-rs/
 cp "$repo/packaging/linux/hestia-rs.desktop" AppDir/
-cp "$repo/apps/hestia-app/android/res/mipmap-xxxhdpi/ic_launcher.png" AppDir/hestia-rs.png
+icon=usr/share/icons/hicolor/scalable/apps/hestia-rs.svg
+install -Dm644 "$repo/apps/hestia-app/ui/assets/hestia-rs.svg" "AppDir/$icon"
+ln -s "$icon" AppDir/hestia-rs.svg
 ln -s usr/bin/hestia-app AppDir/AppRun
 mkdir -p "$(dirname "$output")"
 ARCH=x86_64 ./appimagetool --appimage-extract-and-run --runtime-file runtime AppDir "$output"
@@ -34,6 +36,8 @@ from pathlib import Path
 
 gui = Path("squashfs-root/AppRun").resolve(strict=True)
 assert gui == Path("squashfs-root/usr/bin/hestia-app").resolve()
+icon = Path("squashfs-root/hestia-rs.svg").resolve(strict=True)
+assert icon == Path("squashfs-root/usr/share/icons/hicolor/scalable/apps/hestia-rs.svg").resolve()
 runtime = CDLL(str(gui.parent / "lib/libpyrowave-shared.so.0"))
 runtime.pyrowave_get_api_version.argtypes = [POINTER(c_uint32)] * 3
 runtime.pyrowave_get_api_version.restype = None

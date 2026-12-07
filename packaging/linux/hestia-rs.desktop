@@ -4,5 +4,6 @@ Name=Hestia RS
 Comment=Stream games from a Hermes host
 Exec=hestia-app
 Icon=hestia-rs
+StartupWMClass=hestia-rs
 Categories=Game;
 Terminal=false
