@@ -75,15 +75,12 @@ pub struct SessionUrl {
 }
 
 impl SessionUrl {
-    /// Reuse the paired HTTPS peer when the response refers to the paired
-    /// hostname (including an empty or wildcard authority). An explicit
-    /// alternate media endpoint in the authenticated response takes priority.
-    pub fn use_authenticated_peer(&mut self, paired_host: &str, peer: SocketAddr) {
-        let paired_host = paired_host.trim_matches(['[', ']']).trim_end_matches('.');
-        let session_host = self.host.trim_matches(['[', ']']).trim_end_matches('.');
-        if !session_host.eq_ignore_ascii_case(paired_host) {
-            return;
-        }
+    /// Connect to the peer that answered the authenticated launch request.
+    /// Hosts put the address the request arrived on in `sessionUrl0`. Behind a
+    /// port forward that is the host's private LAN address, which a client on
+    /// another network can't reach. Only the port and scheme of the URL are
+    /// kept, as Moonlight does.
+    pub fn use_authenticated_peer(&mut self, peer: SocketAddr) {
         self.host = match peer {
             SocketAddr::V6(addr) if addr.scope_id() != 0 => format!("{}%{}", addr.ip(), addr.scope_id()),
             _ => peer.ip().to_string(),
@@ -904,19 +901,23 @@ mod tests {
     }
 
     #[test]
-    fn keep_the_authenticated_route_for_the_paired_authority() {
+    fn connect_to_the_authenticated_peer_whatever_the_url_names() {
         let peer = "[fe80::1%7]:47984".parse().unwrap();
         for url in ["", "rtspenc://[::]:48010", "rtspenc://home.example:48010"] {
             let mut session = SessionUrl::parse(url, "Home.Example.").unwrap();
-            session.use_authenticated_peer("Home.Example.", peer);
+            session.use_authenticated_peer(peer);
             assert_eq!(session.host, "fe80::1%7");
             assert_eq!(session.port, 48010);
             assert_eq!(session.raw, url);
         }
-        let mut session = SessionUrl::parse("rtspenc://other.example:48011", "home.example").unwrap();
-        session.use_authenticated_peer("home.example", peer);
-        assert_eq!(session.host, "other.example");
+        // Through a port forward, the host reports its private address.
+        let peer = "203.0.113.7:47984".parse().unwrap();
+        let mut session = SessionUrl::parse("rtspenc://192.168.1.102:48011", "203.0.113.7").unwrap();
+        session.use_authenticated_peer(peer);
+        assert_eq!(session.host, "203.0.113.7");
         assert_eq!(session.port, 48011);
+        assert!(session.encrypted);
+        assert_eq!(session.raw, "rtspenc://192.168.1.102:48011");
     }
 
     #[test]
