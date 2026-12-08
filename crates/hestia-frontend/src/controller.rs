@@ -1015,7 +1015,7 @@ impl Controller {
                         report::launched(&session_report, &session);
                         if let Some(why) = &session.prepare_error {
                             c.toast(format!(
-                                "Hermes declined to prepare this session ({why}); streaming in standard mode"
+                                "Couldn't prepare this session with Hermes ({why}); streaming in standard mode"
                             ));
                         }
                         c.ui(|ui| ui.set_session_lines(lines(&["Connecting to the stream…"])));
