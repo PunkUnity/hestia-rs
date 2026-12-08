@@ -1673,7 +1673,23 @@ impl HestiaClient {
 
 /// Adds the stream parameters a session asked for to a report.
 pub fn add_stream_config_to_report(c: &hestia_stream::StreamConfig, decoder: &str, r: &mut report::StreamReport) {
-    r.field("Stream", "RTSP", &c.session_url.raw);
+    // The address actually dialed, then the host's URL, which can name its
+    // private address behind a port forward.
+    let url = &c.session_url;
+    let target = if url.host.contains(':') {
+        format!("[{}]:{}", url.host, url.port)
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    r.field(
+        "Stream",
+        "RTSP",
+        if url.raw.is_empty() {
+            target
+        } else {
+            format!("{target} (host sent {})", url.raw)
+        },
+    );
     r.field("Stream", "decoder", decoder);
     r.field("Stream", "offered formats", format!("{:?}", c.video_formats));
     r.field("Stream", "packet size", c.packet_size);
@@ -1936,6 +1952,14 @@ mod tests {
         );
         assert!(c.session_url.encrypted);
         assert!(c.streaming_remotely);
+        let mut r = report::StreamReport::new("Desktop", 0);
+        add_stream_config_to_report(&c, "test", &mut r);
+        assert!(
+            r.render()
+                .contains("203.0.113.9:48010 (host sent rtspenc://192.168.1.20:48010)"),
+            "{}",
+            r.render()
+        );
     }
 }
 
