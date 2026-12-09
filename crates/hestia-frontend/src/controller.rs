@@ -270,6 +270,10 @@ impl Controller {
                 ui.set_starting(false);
             });
             c.apply_debug_options(debug);
+            let notices = core.startup_notices().join("\n");
+            if !notices.is_empty() {
+                c.toast(notices);
+            }
             c.refresh_all(false);
             c.start_discovery();
         });

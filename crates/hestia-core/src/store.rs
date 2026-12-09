@@ -3,8 +3,9 @@
 //! on Android).
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -95,15 +96,44 @@ impl Store {
         }
     }
 
-    /// Writes atomically (temp file + rename) so a crash never leaves a
-    /// half-written host list behind.
+    /// Writes atomically and durably: temp file, flushed to disk, renamed
+    /// over the old one, then the directory flushed so the rename sticks. A
+    /// crash or power cut leaves the old file or the new one, never an empty
+    /// or half-written one.
     fn write<T: Serialize>(&self, name: &str, value: &T) -> io::Result<()> {
         let path = self.dir.join(name);
         let tmp = self.dir.join(format!(".{name}.tmp"));
         let json = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-        fs::write(&tmp, json)?;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
         restrict_permissions(&tmp);
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, &path)?;
+        // The new file is in place either way; a failed flush here only
+        // means the rename might not survive a power cut.
+        if let Err(e) = sync_dir(&self.dir) {
+            log::warn!("could not flush {}: {e}", self.dir.display());
+        }
+        Ok(())
+    }
+
+    /// Moves a file that can't be read back aside as
+    /// `<name>.corrupt-<unix seconds>`, kept for a bug report, so the next
+    /// start doesn't trip over it again. Returns where it went.
+    pub fn quarantine(&self, name: &str) -> io::Result<PathBuf> {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut aside = self.dir.join(format!("{name}.corrupt-{secs}"));
+        let mut n = 1;
+        while aside.exists() {
+            aside = self.dir.join(format!("{name}.corrupt-{secs}-{n}"));
+            n += 1;
+        }
+        fs::rename(self.dir.join(name), &aside)?;
+        Ok(aside)
     }
 
     pub fn load_identity(&self) -> io::Result<Option<StoredIdentity>> {
@@ -181,6 +211,18 @@ fn restrict_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &Path) {}
 
+/// Flushes a directory entry change (the rename) to disk.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// Windows can't open a directory as a file; NTFS journals the rename.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +263,52 @@ mod tests {
                 verbose_log: false
             }
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_replaces_the_file_and_leaves_no_temp_behind() {
+        let dir = std::env::temp_dir().join(format!("hestia-store-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        store.save_hosts(&[]).unwrap();
+        let on = DebugOptions {
+            unlocked: true,
+            verbose_log: false,
+        };
+        store.save_debug_options(&on).unwrap();
+        store.save_debug_options(&DebugOptions::default()).unwrap();
+        assert_eq!(store.load_debug_options().unwrap(), DebugOptions::default());
+        assert!(store.load_hosts().unwrap().is_empty());
+        assert!(!dir.join(".debug.json.tmp").exists());
+        assert!(!dir.join(".hosts.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_reads_as_invalid_data_and_can_be_moved_aside() {
+        let dir = std::env::temp_dir().join(format!("hestia-store-quarantine-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        fs::write(dir.join("hosts.json"), b"").unwrap();
+        assert_eq!(store.load_hosts().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let first = store.quarantine("hosts.json").unwrap();
+        assert!(
+            first
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("hosts.json.corrupt-")
+        );
+        assert!(!dir.join("hosts.json").exists());
+        assert!(store.load_hosts().unwrap().is_empty());
+        // A second one in the same second doesn't overwrite the first.
+        fs::write(dir.join("hosts.json"), b"{\"hosts\": [").unwrap();
+        let second = store.quarantine("hosts.json").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), b"");
+        assert_eq!(fs::read(&second).unwrap(), b"{\"hosts\": [");
         let _ = fs::remove_dir_all(&dir);
     }
 }
