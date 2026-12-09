@@ -1145,6 +1145,52 @@ impl VideoActivity {
     }
 }
 
+/// What happened to a completed frame offered to the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Offered {
+    Submitted,
+    /// The decoder asked for a keyframe; the frames still to come are
+    /// skipped until one is submitted.
+    NeedKeyframe,
+    /// A delta frame skipped while waiting for a keyframe.
+    Skipped,
+}
+
+/// Feeds one batch of completed frames to the decoder. When it asks for a
+/// keyframe the rest of the batch is still offered: delta frames are skipped,
+/// but a keyframe that completed in the same batch (often the IDR the client
+/// asked for earlier) is submitted and ends the wait.
+#[derive(Debug, Default)]
+struct KeyframeGate {
+    waiting: bool,
+}
+
+impl KeyframeGate {
+    /// Submits `frame` unless it's a delta frame and the decoder is waiting
+    /// for a keyframe. `honour_need_keyframe` is false for codecs whose frames
+    /// stand alone (PyroWave), where the decoder's answer is ignored.
+    fn offer(&mut self, sink: &mut dyn VideoSink, frame: EncodedFrame, honour_need_keyframe: bool) -> Offered {
+        if self.waiting && !frame.keyframe {
+            return Offered::Skipped;
+        }
+        let keyframe = frame.keyframe;
+        if sink.submit(frame) == SubmitResult::NeedKeyframe && honour_need_keyframe {
+            self.waiting = true;
+            Offered::NeedKeyframe
+        } else {
+            if keyframe {
+                self.waiting = false;
+            }
+            Offered::Submitted
+        }
+    }
+
+    /// The decoder still needs a keyframe at the end of the batch.
+    fn waiting(&self) -> bool {
+        self.waiting
+    }
+}
+
 fn receive_loop(
     socket: UdpSocket,
     cfg: VideoConfig,
@@ -1257,6 +1303,7 @@ fn receive_loop(
             }
             None => {}
         }
+        let mut gate = KeyframeGate::default();
         for output in outputs {
             match output {
                 AssemblerOutput::FecStatus(status) => emit(VideoFeedback::FecStatus(status)),
@@ -1266,6 +1313,12 @@ fn receive_loop(
                     }
                 }
                 AssemblerOutput::Frame(frame) => {
+                    if gate.waiting() && !frame.keyframe {
+                        // Out of the assembler already: count it as the
+                        // assembler would have, had it been told sooner.
+                        assembler.stats.dropped_waiting_idr += 1;
+                        continue;
+                    }
                     if check_dolby_vision && crate::dolby_vision::has_rpu(&frame.data) {
                         check_dolby_vision = false;
                         emit(VideoFeedback::DolbyVisionMetadata);
@@ -1302,15 +1355,19 @@ fn receive_loop(
                         loss_detected_at: recovered_loss,
                         host_latency: Some(Duration::from_micros(frame.host_latency_100us as u64 * 100)),
                     };
-                    if sink.submit(encoded) == SubmitResult::NeedKeyframe && cfg.format.codec != VideoCodec::PyroWave {
+                    let honour = cfg.format.codec != VideoCodec::PyroWave;
+                    if gate.offer(sink.as_mut(), encoded, honour) == Offered::NeedKeyframe {
                         debug!("decoder asked for a keyframe");
-                        assembler.wait_for_keyframe();
-                        if let Some(reason) = idr.want(Instant::now(), IdrReason::Decoder) {
-                            counters.recovery.request(reason, idr.loss_detected_at, emit);
-                        }
-                        break;
                     }
                 }
+            }
+        }
+        // Only when no keyframe followed in this batch: one that did has
+        // already given the decoder a fresh reference.
+        if gate.waiting() {
+            assembler.wait_for_keyframe();
+            if let Some(reason) = idr.want(Instant::now(), IdrReason::Decoder) {
+                counters.recovery.request(reason, idr.loss_detected_at, emit);
             }
         }
         if let Some(reason) = idr.retry_due(Instant::now()) {
@@ -1564,6 +1621,92 @@ mod tests {
         let mut v = vec![0, 0, 0, 1, if idr { 0x65 } else { 0x41 }];
         v.extend((0..len).map(|i| (i * 7 + 3) as u8 | 1));
         v
+    }
+
+    /// A decoder that falls behind on the delta frames listed in `overloaded`.
+    struct BacklogSink {
+        overloaded: Vec<u32>,
+        submitted: Vec<u32>,
+    }
+
+    impl VideoSink for BacklogSink {
+        fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, frame: EncodedFrame) -> SubmitResult {
+            self.submitted.push(frame.frame_number);
+            if !frame.keyframe && self.overloaded.contains(&frame.frame_number) {
+                SubmitResult::NeedKeyframe
+            } else {
+                SubmitResult::Ok
+            }
+        }
+    }
+
+    fn encoded(frame_number: u32, keyframe: bool) -> EncodedFrame {
+        EncodedFrame {
+            frame_number,
+            keyframe,
+            data: Vec::new(),
+            received_at: Instant::now(),
+            idr_requested_at: None,
+            loss_detected_at: None,
+            host_latency: None,
+        }
+    }
+
+    fn offer_batch(sink: &mut BacklogSink, batch: &[(u32, bool)], honour: bool) -> (Vec<Offered>, bool) {
+        let mut gate = KeyframeGate::default();
+        let offered = batch
+            .iter()
+            .map(|&(n, key)| gate.offer(sink, encoded(n, key), honour))
+            .collect();
+        (offered, gate.waiting())
+    }
+
+    #[test]
+    fn keyframe_later_in_the_batch_still_reaches_the_decoder() {
+        let mut sink = BacklogSink {
+            overloaded: vec![10],
+            submitted: Vec::new(),
+        };
+        let (offered, waiting) = offer_batch(&mut sink, &[(10, false), (11, false), (12, true), (13, false)], true);
+        assert_eq!(
+            offered,
+            [
+                Offered::NeedKeyframe,
+                Offered::Skipped,
+                Offered::Submitted,
+                Offered::Submitted
+            ]
+        );
+        assert_eq!(sink.submitted, [10, 12, 13]);
+        // The keyframe arrived: no second request needed.
+        assert!(!waiting);
+    }
+
+    #[test]
+    fn batch_without_a_keyframe_keeps_waiting() {
+        let mut sink = BacklogSink {
+            overloaded: vec![20],
+            submitted: Vec::new(),
+        };
+        let (offered, waiting) = offer_batch(&mut sink, &[(19, false), (20, false), (21, false)], true);
+        assert_eq!(offered, [Offered::Submitted, Offered::NeedKeyframe, Offered::Skipped]);
+        assert_eq!(sink.submitted, [19, 20]);
+        assert!(waiting);
+    }
+
+    #[test]
+    fn standalone_frames_ignore_need_keyframe() {
+        let mut sink = BacklogSink {
+            overloaded: vec![1],
+            submitted: Vec::new(),
+        };
+        let (offered, waiting) = offer_batch(&mut sink, &[(1, false), (2, false)], false);
+        assert_eq!(offered, [Offered::Submitted, Offered::Submitted]);
+        assert_eq!(sink.submitted, [1, 2]);
+        assert!(!waiting);
     }
 
     #[test]
