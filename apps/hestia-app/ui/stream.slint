@@ -1,4 +1,4 @@
-import { Theme, Icon, Focusable, IconButton, Loader, Toggle } from "theme.slint";
+import { Theme, Icon, Focusable, ActionButton, IconButton, Loader, Toggle } from "theme.slint";
 
 // Small key for the keyboard bar's shortcuts.
 component KeyChip inherits Rectangle {
@@ -212,6 +212,11 @@ export component StreamView inherits Rectangle {
     in property <bool> soft-keyboard: false;
     // Short-lived note at the bottom (e.g. how Hermes serves the stream).
     in property <string> banner;
+    // The host now offers HDR after this stream fell back to SDR: restart
+    // in HDR, or keep streaming as is.
+    in property <bool> hdr-offer: false;
+    callback switch-to-hdr();
+    callback dismiss-hdr-offer();
     // Mouse capture (desktop): the host gets relative motion, for games.
     in property <bool> mouse-capture-available: false;
     in property <bool> mouse-capture: false;
@@ -572,7 +577,7 @@ export component StreamView inherits Rectangle {
     // Rises from below the edge. Over the video everything redraws with
     // each picture, so overlays here only move: an `opacity` fade would be
     // an offscreen layer on every frame, a shadow one more texture to draw.
-    if !root.picture-in-picture && root.banner != "" && !root.keyboard-open: banner-box := Rectangle {
+    if !root.picture-in-picture && root.banner != "" && !root.keyboard-open && !root.hdr-offer: banner-box := Rectangle {
         property <bool> shown;
         Timer {
             interval: 16ms;
@@ -611,6 +616,64 @@ export component StreamView inherits Rectangle {
                 color: #f0e9e3;
                 font-size: Theme.caption-size + 1px;
                 wrap: word-wrap;
+            }
+        }
+    }
+
+    // Same place as the banner; its buttons take taps and clicks only, so
+    // the keyboard and controller keep going to the host.
+    if !root.picture-in-picture && root.hdr-offer && !root.keyboard-open: hdr-offer-box := Rectangle {
+        property <bool> shown;
+        Timer {
+            interval: 16ms;
+            running: !hdr-offer-box.shown;
+            triggered => {
+                hdr-offer-box.shown = true;
+            }
+        }
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 24px + (self.shown ? 0px : self.height + 48px);
+        animate y { duration: 420ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        width: Math.min(hdr-offer-row.preferred-width, root.width - 32px);
+        height: hdr-offer-row.preferred-height;
+        border-radius: 14px;
+        background: #0a0807d0;
+        border-width: 1px;
+        border-color: Theme.accent.transparentize(0.6);
+        hdr-offer-row := HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 8px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    width: 18px;
+                    height: 18px;
+                    name: "flame";
+                    tint: Theme.accent;
+                }
+            }
+            Text {
+                text: "HDR is available now";
+                color: #f0e9e3;
+                font-size: Theme.caption-size + 1px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            ActionButton {
+                text: "Not now";
+                clicked => {
+                    root.dismiss-hdr-offer();
+                }
+            }
+            ActionButton {
+                text: "Switch to HDR";
+                kind: 1;
+                clicked => {
+                    root.switch-to-hdr();
+                }
             }
         }
     }
