@@ -23,6 +23,9 @@ pub(crate) struct StreamVideo {
     pub(crate) gpu: Option<Arc<GpuOutput>>,
     pub(crate) hdr10plus_codecs: Vec<hestia_media::VideoCodec>,
     pub(crate) hevc_dolby_vision: bool,
+    /// The 10-bit formats this device can show in HDR at this mode, also
+    /// after a fallback to SDR (empty when HDR was not asked for).
+    pub(crate) hdr_formats: Vec<hestia_media::VideoFormat>,
 }
 
 impl StreamVideo {
@@ -92,6 +95,7 @@ impl StreamVideo {
                 gpu,
                 hdr10plus_codecs: Vec::new(),
                 hevc_dolby_vision: false,
+                hdr_formats: Vec::new(),
             });
         }
         #[cfg(target_os = "android")]
@@ -161,11 +165,17 @@ impl StreamVideo {
             },
             gpu.clone(),
         )?;
+        let hdr_formats = if settings.video_range.is_hdr() {
+            decoder.1.iter().copied().filter(|f| f.ten_bit).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             decoder,
             gpu,
             hdr10plus_codecs,
             hevc_dolby_vision,
+            hdr_formats,
         })
     }
 }
@@ -186,18 +196,25 @@ fn select_android_hdr_video(
     if matches!(hdr.codec, CodecPreference::H264 | CodecPreference::PyroWave) {
         hdr.codec = CodecPreference::Auto;
     }
-    if let Ok(video) = select(&hdr)
-        && hestia_core::stream::sdp::can_negotiate_hdr(&video.decoder.1, host_modes)
-    {
-        *settings = hdr;
-        return Ok(video);
-    }
+    // Keep what the device can show in HDR: after a fallback, a later look
+    // at the host's codecs is compared with it. The HDR decoder itself is
+    // released before the SDR one is probed.
+    let hdr_formats = match select(&hdr) {
+        Ok(video) if hestia_core::stream::sdp::can_negotiate_hdr(&video.decoder.1, host_modes) => {
+            *settings = hdr;
+            return Ok(video);
+        }
+        Ok(video) => video.hdr_formats,
+        Err(_) => Vec::new(),
+    };
 
     // Keep the requested HDR bit until Launch records the fallback. Probe
     // SDR with the user's normal playback settings.
     let mut sdr = settings.clone();
     sdr.video_range = hestia_core::VideoRange::Sdr;
-    select(&sdr)
+    let mut video = select(&sdr)?;
+    video.hdr_formats = hdr_formats;
+    Ok(video)
 }
 
 #[cfg(test)]
@@ -251,6 +268,7 @@ mod tests {
                     gpu: None,
                     hdr10plus_codecs: Vec::new(),
                     hevc_dolby_vision: false,
+                    hdr_formats: Vec::new(),
                 })
             })
             .unwrap();
@@ -273,6 +291,11 @@ mod tests {
             ..Default::default()
         };
         let mut attempts = Vec::new();
+        let hevc10 = VideoFormat {
+            codec: VideoCodec::Hevc,
+            ten_bit: true,
+            yuv444: false,
+        };
         let video = select_android_hdr_video(&mut settings, SCM_AV1_MAIN10, |attempt| {
             attempts.push((
                 attempt.video_range.is_hdr(),
@@ -280,22 +303,22 @@ mod tests {
                 attempt.direct_video,
                 attempt.hardware_decoding,
             ));
+            let hdr = attempt.video_range.is_hdr();
+            let format = if hdr {
+                hevc10
+            } else {
+                VideoFormat {
+                    codec: VideoCodec::H264,
+                    ten_bit: false,
+                    yuv444: false,
+                }
+            };
             Ok(StreamVideo {
-                decoder: (
-                    Box::new(ProbeDecoder),
-                    vec![VideoFormat {
-                        codec: if attempt.video_range.is_hdr() {
-                            VideoCodec::Hevc
-                        } else {
-                            VideoCodec::H264
-                        },
-                        ten_bit: attempt.video_range.is_hdr(),
-                        yuv444: false,
-                    }],
-                ),
+                decoder: (Box::new(ProbeDecoder), vec![format]),
                 gpu: None,
                 hdr10plus_codecs: Vec::new(),
                 hevc_dolby_vision: false,
+                hdr_formats: if hdr { vec![hevc10] } else { Vec::new() },
             })
         })
         .unwrap();
@@ -308,5 +331,8 @@ mod tests {
         );
         assert!(!video.decoder.1[0].ten_bit);
         assert!(settings.video_range.is_hdr() && !settings.direct_video && !settings.hardware_decoding);
+        // What the device could show in HDR survives the fallback, for the
+        // later re-checks of the host's codecs.
+        assert_eq!(video.hdr_formats, [hevc10]);
     }
 }

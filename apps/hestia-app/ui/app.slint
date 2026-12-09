@@ -259,6 +259,9 @@ export component AppWindow inherits Window {
     callback stream-view-size(float, float);
     in-out property <bool> stream-keyboard-open: false;
     in property <string> stream-banner;
+    in property <bool> stream-hdr-offer;
+    callback stream-switch-to-hdr();
+    callback stream-dismiss-hdr-offer();
     callback stream-key(string, bool, bool, bool, bool, bool, bool);
     callback stream-pointer(int, int, float, float, float, float, int, float, float);
     callback stream-scroll(float, float);
@@ -679,6 +682,13 @@ export component AppWindow inherits Window {
             show-menu-button: root.stream-show-menu-button;
             soft-keyboard: root.stream-soft-keyboard;
             banner: root.stream-banner;
+            hdr-offer: root.stream-hdr-offer;
+            switch-to-hdr => {
+                root.stream-switch-to-hdr();
+            }
+            dismiss-hdr-offer => {
+                root.stream-dismiss-hdr-offer();
+            }
             key-event(text, pressed, repeat, ctrl, alt, shift, meta) => {
                 root.stream-key(text, pressed, repeat, ctrl, alt, shift, meta);
             }

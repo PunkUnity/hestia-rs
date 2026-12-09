@@ -331,6 +331,13 @@ pub trait View {
     fn stream_keyboard_open(&self) -> bool;
     fn set_stream_banner(&self, text: String);
     fn stream_banner(&self) -> String;
+    /// "HDR is available now" on the stream, with "Switch to HDR"
+    /// ([`Controller::stream_switch_to_hdr`]) and "Not now"
+    /// ([`Controller::stream_dismiss_hdr_offer`]).
+    ///
+    /// [`Controller::stream_switch_to_hdr`]: crate::Controller::stream_switch_to_hdr
+    /// [`Controller::stream_dismiss_hdr_offer`]: crate::Controller::stream_dismiss_hdr_offer
+    fn set_stream_hdr_offer(&self, on: bool);
     fn set_stream_show_menu_button(&self, on: bool);
     fn set_stream_soft_keyboard(&self, on: bool);
     /// `VideoScale` index.

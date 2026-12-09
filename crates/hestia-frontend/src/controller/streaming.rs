@@ -16,6 +16,7 @@ use hestia_core::{StatsLayout, TouchMode, VideoRange};
 use hestia_media::{DecodeStats, DecodingSink};
 use log::{info, warn};
 
+use super::hdr_upgrade::{HdrUpgrade, UpgradeStream};
 use super::launch::{Launch, LaunchAudio, LaunchStatus};
 use super::report::{self, SharedReport};
 use super::{Controller, Shared, spawn};
@@ -29,6 +30,8 @@ use crate::{hostinfo, keymap, platform, typing};
 
 pub(super) struct ActiveStream {
     launch: Launch,
+    /// The app streaming, to start it again in HDR.
+    app_id: u32,
     revealed: Arc<AtomicBool>,
     generation: u64,
     out: Output,
@@ -43,6 +46,8 @@ pub(super) struct ActiveStream {
     /// Bluetooth, Wi-Fi and the audio route while the stream runs.
     radio: Arc<Mutex<RadioWatch>>,
     hdr: Arc<Mutex<HdrStatus>>,
+    /// Re-checks of the host's codecs after an HDR fallback.
+    hdr_upgrade: Option<HdrUpgrade>,
 }
 
 #[derive(Default)]
@@ -653,6 +658,7 @@ impl Controller {
         launch: Launch,
     ) -> Result<(), String> {
         let (decoder, formats) = video.decoder;
+        let hdr_upgrade = launch.hdr_recheck.then(|| HdrUpgrade::new(video.hdr_formats));
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
         let requested = launched.settings.video_range;
         if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
@@ -837,6 +843,7 @@ impl Controller {
         platform::set_stream_mode(true, launched.settings.orientation);
         let previous = self.active_stream().replace(ActiveStream {
             launch,
+            app_id: launched.request.app_id,
             revealed,
             generation,
             out: Output {
@@ -854,6 +861,7 @@ impl Controller {
             audio,
             radio,
             hdr,
+            hdr_upgrade,
         });
         if let Some(previous) = previous {
             previous.present.close();
@@ -941,6 +949,9 @@ impl Controller {
                 ui.set_screen(Screen::Stream);
                 revealed.store(true, Ordering::Relaxed);
                 platform::set_gamepads_streaming(true);
+                if launch.hdr_recheck {
+                    self.start_hdr_rechecks(generation);
+                }
                 if launch.hdr_fallback {
                     self.toast(super::launch::HDR_FALLBACK_NOTICE);
                 } else if let Some(notice) = hdr.lock().unwrap_or_else(|p| p.into_inner()).notice() {
@@ -960,6 +971,18 @@ impl Controller {
     /// Stops the stream (`generation`: only if it is still that stream).
     /// The app keeps running on the host unless `quit` is set.
     pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) {
+        self.end_stream_with(generation, reason, quit, None);
+    }
+
+    /// [`end_stream`](Self::end_stream); with `relaunch`, starts that app
+    /// again on the same host once the stream has stopped (to get HDR).
+    pub(super) fn end_stream_with(
+        self: &Shared,
+        generation: Option<u64>,
+        reason: Option<String>,
+        quit: bool,
+        relaunch: Option<u32>,
+    ) {
         let active = {
             let mut guard = self.active_stream();
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
@@ -978,6 +1001,7 @@ impl Controller {
                 launch,
                 audio,
                 radio,
+                hdr_upgrade,
                 ..
             } = active;
             let totals = session.stop_with_stats();
@@ -1128,11 +1152,15 @@ impl Controller {
                     "mean decode",
                     format!("{:.2} ms", decode.mean_decode_ms()),
                 );
+                for (label, value) in hdr_upgrade.iter().flat_map(HdrUpgrade::summary) {
+                    r.field("HDR re-check", label, value);
+                }
             }
-            let outcome = match (&reason, quit) {
-                (Some(reason), _) => reason.clone(),
-                (None, true) => "quit by the user".to_owned(),
-                (None, false) => "disconnected by the user".to_owned(),
+            let outcome = match (&reason, quit, relaunch) {
+                (Some(reason), _, _) => reason.clone(),
+                (None, true, _) => "quit by the user".to_owned(),
+                (None, false, Some(_)) => "restarted by the user to stream in HDR".to_owned(),
+                (None, false, None) => "disconnected by the user".to_owned(),
             };
             let show_report = c.finish_report(session_report, &outcome, Some(host_id.clone()));
             platform::set_keyboard_visible(false);
@@ -1141,6 +1169,7 @@ impl Controller {
             platform::set_gamepads_streaming(false);
             let controller = c.clone();
             let startup_error = reason.clone();
+            let relaunch_host = host_id.clone();
             c.ui(move |ui| {
                 let starting = controller.launch_current(launch.seq);
                 controller.finish_launch(launch.seq);
@@ -1154,14 +1183,21 @@ impl Controller {
                     ui.set_session_lines(startup_error.into_iter().collect());
                     ui.set_screen(if show_report { Screen::Report } else { Screen::Session });
                 } else if ui.screen() == Screen::Stream {
-                    ui.set_screen(if show_report { Screen::Report } else { Screen::Apps });
+                    // A restart goes straight to the launch page; its report
+                    // stays on the report screen for later.
+                    let report = show_report && relaunch.is_none();
+                    ui.set_screen(if report { Screen::Report } else { Screen::Apps });
                 }
                 ui.clear_video();
                 ui.set_stream_stats(String::new());
                 ui.set_stream_keyboard_open(false);
                 ui.set_stream_banner(String::new());
+                ui.set_stream_hdr_offer(false);
                 ui.set_pointer_capture(false);
                 ui.set_stream_mouse_capture(false);
+                if let Some(app_id) = relaunch {
+                    controller.relaunch_in_hdr(app_id, &relaunch_host);
+                }
             });
             if let Some(reason) = reason {
                 c.toast(reason);
@@ -1713,6 +1749,26 @@ impl Controller {
             ui.set_window_fullscreen(on);
             ui.set_stream_fullscreen(on);
         });
+    }
+
+    /// Runs `f` with the HDR re-checks of stream `generation` (the running
+    /// stream when `None`), if it has them.
+    pub(super) fn with_hdr_upgrade<R>(
+        &self,
+        generation: Option<u64>,
+        f: impl FnOnce(&mut HdrUpgrade, UpgradeStream) -> R,
+    ) -> Option<R> {
+        let mut guard = self.active_stream();
+        let active = guard
+            .as_mut()
+            .filter(|a| generation.is_none_or(|g| g == a.generation))?;
+        let stream = UpgradeStream {
+            generation: active.generation,
+            host_id: active.host_id.clone(),
+            app_id: active.app_id,
+            report: active.report.clone(),
+        };
+        active.hdr_upgrade.as_mut().map(|upgrade| f(upgrade, stream))
     }
 
     /// Shows `text` at the bottom of the stream for a few seconds.

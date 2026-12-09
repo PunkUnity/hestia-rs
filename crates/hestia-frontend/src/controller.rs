@@ -29,6 +29,7 @@ use crate::{platform, view};
 mod clipboard;
 mod debug;
 mod hdr_check;
+mod hdr_upgrade;
 mod launch;
 mod profiles;
 mod report;
@@ -61,6 +62,8 @@ struct State {
     /// chose to stream anyway (not asked again until the app restarts).
     pending_launch: Option<u32>,
     shared_band_acknowledged: bool,
+    /// The next launch restarts a stream to get HDR (for its report).
+    hdr_relaunch: bool,
 }
 
 pub struct Controller {
@@ -856,6 +859,7 @@ impl Controller {
 
     /// `warned`: the user saw the shared-band warning for this launch.
     fn launch_after_checks(self: &Shared, app_id: u32, warned: bool) {
+        let hdr_relaunch = std::mem::take(&mut self.state().hdr_relaunch);
         let Some(id) = self.state().current_host.clone() else {
             return;
         };
@@ -905,6 +909,7 @@ impl Controller {
                 seq,
                 shown_at: std::time::Instant::now(),
                 hdr_fallback: false,
+                hdr_recheck: false,
             };
 
             // This display, landscape (streams are), else the window.
@@ -926,6 +931,13 @@ impl Controller {
                         "Radio",
                         "warned before the stream",
                         "Bluetooth on with 2.4 GHz Wi-Fi; streamed anyway",
+                    );
+                }
+                if hdr_relaunch {
+                    report::lock(&session_report).field(
+                        "Launch",
+                        "restarted for HDR",
+                        "the user switched after the host began offering a shared 10-bit codec",
                     );
                 }
                 let failure: String;
@@ -977,8 +989,22 @@ impl Controller {
                         let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info.codec_mode_support)
                             .map_err(CoreError::Invalid)?;
                         launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info.codec_mode_support);
+                        launch.hdr_recheck =
+                            hdr_upgrade::eligible(settings.video_range, launch.hdr_fallback, &decoder.hdr_formats);
                         if launch.hdr_fallback {
-                            report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
+                            let mut r = report::lock(&session_report);
+                            r.field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
+                            r.field(
+                                "Launch",
+                                "HDR re-checks",
+                                if launch.hdr_recheck {
+                                    "the host will be asked again during the stream"
+                                } else if decoder.hdr_formats.is_empty() {
+                                    "none (no HDR decoder and display on this device at this mode)"
+                                } else {
+                                    "none for this video range"
+                                },
+                            );
                         }
                         if !c.launch_current(seq) {
                             return Err(CoreError::Invalid("cancelled".into()));

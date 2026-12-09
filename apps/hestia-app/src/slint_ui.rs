@@ -450,6 +450,9 @@ impl View for SlintView<'_> {
     fn stream_banner(&self) -> String {
         self.0.get_stream_banner().into()
     }
+    fn set_stream_hdr_offer(&self, on: bool) {
+        self.0.set_stream_hdr_offer(on);
+    }
     fn set_stream_show_menu_button(&self, on: bool) {
         self.0.set_stream_show_menu_button(on);
     }
@@ -678,6 +681,10 @@ pub(crate) fn wire(ui: &AppWindow, controller: &Arc<Controller>) {
     ui.on_stream_disconnect(move || c.stream_disconnect());
     let c = controller.clone();
     ui.on_stream_quit(move || c.stream_quit());
+    let c = controller.clone();
+    ui.on_stream_switch_to_hdr(move || c.stream_switch_to_hdr());
+    let c = controller.clone();
+    ui.on_stream_dismiss_hdr_offer(move || c.stream_dismiss_hdr_offer());
 
     let c = controller.clone();
     ui.on_open_tools(move || c.open_tools());

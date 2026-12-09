@@ -16,6 +16,9 @@ pub(super) struct Launch {
     pub seq: u64,
     pub shown_at: Instant,
     pub hdr_fallback: bool,
+    /// The fallback came from the host's codec list, not this device: ask
+    /// the host again while the stream runs (see `hdr_upgrade`).
+    pub hdr_recheck: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -87,6 +90,7 @@ mod tests {
             seq: 1,
             shown_at: start,
             hdr_fallback: false,
+            hdr_recheck: false,
         };
         let early = start + Duration::from_millis(450);
         assert_eq!(
@@ -123,6 +127,7 @@ mod tests {
             seq: 1,
             shown_at: Instant::now(),
             hdr_fallback: false,
+            hdr_recheck: false,
         };
 
         launch.apply_hdr_limit(&mut settings, &[SDR, hdr], SCM_HEVC_MAIN10);
