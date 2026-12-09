@@ -38,6 +38,9 @@ pub const PT_TERMINATION: u16 = 0x0109;
 pub const PT_HDR_MODE: u16 = 0x010e;
 pub const PT_RUMBLE_TRIGGERS: u16 = 0x5500;
 const PT_FRAME_FEC_STATUS: u16 = 0x5502;
+/// Hermes: sent right before the termination when a pre-login host stops
+/// because a user session is taking over (see [`HostHandoff`]).
+pub const PT_SESSION_HANDOFF: u16 = 0x4800;
 const PT_ENCRYPTED: u16 = 0x0001;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,12 +50,28 @@ const TAG_LEN: usize = 16;
 /// Termination code the host sends for a normal "app closed" shutdown.
 pub const TERMINATION_GRACEFUL: u32 = 0x8003_0023;
 
+/// A Hermes that streamed the login screen is stopping because somebody
+/// logged in; the Hermes of that session is starting and the client should
+/// reconnect to it. Payload: version (1), reason (1: login), then the seconds
+/// to keep trying as little-endian u16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostHandoff {
+    /// How long the host suggests trying to reach it again; `None` when it
+    /// gave no window.
+    pub reconnect_window: Option<Duration>,
+}
+
+const HANDOFF_REASON_LOGIN: u8 = 1;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlEvent {
     /// The host ended the stream; `code` is its HRESULT-style reason.
     Terminated {
         code: u32,
     },
+    /// The host announced that a logged-in session is taking over; the
+    /// termination follows.
+    Handoff(HostHandoff),
     Rumble {
         controller: u16,
         low: u16,
@@ -375,6 +394,18 @@ pub fn parse_host_message(ptype: u16, payload: &[u8]) -> Option<ControlEvent> {
             };
             Some(ControlEvent::Terminated { code })
         }
+        PT_SESSION_HANDOFF => {
+            // Version 1 or later, a reason we know; anything else is a
+            // message from a newer host that this client can't act on.
+            let (&version, rest) = payload.split_first()?;
+            if version == 0 || rest.first() != Some(&HANDOFF_REASON_LOGIN) {
+                return None;
+            }
+            let seconds = rest.get(1..3).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            Some(ControlEvent::Handoff(HostHandoff {
+                reconnect_window: seconds.filter(|&s| s > 0).map(|s| Duration::from_secs(s.into())),
+            }))
+        }
         PT_RUMBLE => Some(ControlEvent::Rumble {
             controller: le16(payload, 4),
             low: le16(payload, 6),
@@ -448,6 +479,40 @@ mod tests {
             })
         );
         assert_eq!(parse_host_message(0x9999, &[]), None);
+    }
+
+    #[test]
+    fn reads_the_hermes_handoff_notice() {
+        assert_eq!(
+            parse_host_message(PT_SESSION_HANDOFF, &[1, 1, 45, 0]),
+            Some(ControlEvent::Handoff(HostHandoff {
+                reconnect_window: Some(Duration::from_secs(45))
+            }))
+        );
+        assert_eq!(
+            parse_host_message(PT_SESSION_HANDOFF, &[1, 1, 0x34, 0x12]),
+            Some(ControlEvent::Handoff(HostHandoff {
+                reconnect_window: Some(Duration::from_secs(0x1234))
+            }))
+        );
+        // No window, or a zero one: the client picks its own.
+        for payload in [&[1, 1][..], &[1, 1, 0, 0][..], &[1, 1, 7][..]] {
+            assert_eq!(
+                parse_host_message(PT_SESSION_HANDOFF, payload),
+                Some(ControlEvent::Handoff(HostHandoff { reconnect_window: None })),
+                "{payload:?}"
+            );
+        }
+        // A later version with more fields is still read.
+        assert!(matches!(
+            parse_host_message(PT_SESSION_HANDOFF, &[2, 1, 30, 0, 9, 9]),
+            Some(ControlEvent::Handoff(_))
+        ));
+        // Unknown reasons, version 0 and empty payloads are ignored.
+        assert_eq!(parse_host_message(PT_SESSION_HANDOFF, &[1, 2, 45, 0]), None);
+        assert_eq!(parse_host_message(PT_SESSION_HANDOFF, &[0, 1, 45, 0]), None);
+        assert_eq!(parse_host_message(PT_SESSION_HANDOFF, &[1]), None);
+        assert_eq!(parse_host_message(PT_SESSION_HANDOFF, &[]), None);
     }
 
     #[test]

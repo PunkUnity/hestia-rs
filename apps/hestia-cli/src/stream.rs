@@ -316,7 +316,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                 }
                 last = Some((Instant::now(), stats, decoded));
             }
-            Ok(Msg::Event(StreamEvent::Terminated { reason, graceful })) => break Some((reason, graceful)),
+            Ok(Msg::Event(StreamEvent::Terminated { reason, graceful, .. })) => break Some((reason, graceful)),
             Ok(Msg::Event(StreamEvent::StageFailed(stage, e))) => {
                 eprintln!("{stage:?} failed: {e}");
                 report.event(format!("{stage:?} failed: {e}"));
