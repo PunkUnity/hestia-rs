@@ -46,8 +46,8 @@ use cros_codecs::decoder::stateless::h265::H265;
 use cros_codecs::decoder::stateless::{DecodeError, StatelessDecoder, StatelessVideoDecoder};
 use cros_codecs::decoder::{DecodedHandle, DecoderEvent};
 use cros_codecs::libva::{
-    self, Display, ExternalBufferDescriptor, MemoryType, Surface, UsageHint, VADRMPRIMESurfaceDescriptor,
-    VADRMPRIMESurfaceDescriptorLayer, VADRMPRIMESurfaceDescriptorObject,
+    self, Display, DrmPrimeSurfaceDescriptorLayer, ExternalBufferDescriptor, MemoryType, Surface, UsageHint,
+    VADRMPRIMESurfaceDescriptor, VADRMPRIMESurfaceDescriptorLayer, VADRMPRIMESurfaceDescriptorObject,
 };
 use cros_codecs::video_frame::{ReadMapping, VideoFrame, WriteMapping};
 use cros_codecs::{BlockingMode, Fourcc, Resolution};
@@ -61,6 +61,10 @@ use crate::video_decoder::DecoderChoice;
 
 /// `DRM_FORMAT_NV12` (the same code as `VA_FOURCC_NV12`).
 const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+/// The single-plane layers of a one-layer-per-plane NV12 export.
+const DRM_FORMAT_R8: u32 = u32::from_le_bytes(*b"R8  ");
+const DRM_FORMAT_GR88: u32 = u32::from_le_bytes(*b"GR88");
+const DRM_FORMAT_RG88: u32 = u32::from_le_bytes(*b"RG88");
 
 /// Frames beyond the codec's minimum: one being decoded into, one waiting
 /// for the renderer, one being drawn, one the renderer keeps until the next
@@ -130,29 +134,17 @@ struct FrameMemory {
 
 impl FrameMemory {
     fn export(surface: &Surface<()>, index: usize, generation: u64) -> Result<Self, String> {
-        let desc = surface
-            .export_prime()
-            .map_err(|e| format!("exporting a surface as DMA-BUF: {e}"))?;
-        let [layer] = &desc.layers[..] else {
-            return Err(format!(
-                "exported surface has {} layers, expected one",
-                desc.layers.len()
-            ));
+        // One NV12 layer first; the NVIDIA VA-API driver refuses that and
+        // only exports one layer per plane.
+        let desc = match surface.export_prime() {
+            Ok(desc) => desc,
+            Err(composed) => surface.export_prime_separate_layers().map_err(|separate| {
+                format!(
+                    "exporting a surface as DMA-BUF: {composed} (as one layer), {separate} (as one layer per plane)"
+                )
+            })?,
         };
-        let num_planes = layer.num_planes as usize;
-        if layer.drm_format != DRM_FORMAT_NV12 || !matches!(num_planes, 2 | 4) {
-            return Err(format!(
-                "exported surface is {:?} with {num_planes} planes, expected NV12",
-                Fourcc::from(layer.drm_format)
-            ));
-        }
-        let planes: Vec<PlaneLayout> = (0..num_planes)
-            .map(|i| PlaneLayout {
-                object: usize::from(layer.object_index[i]),
-                offset: layer.offset[i],
-                pitch: layer.pitch[i],
-            })
-            .collect();
+        let planes = nv12_planes(&desc.layers)?;
         if planes.iter().any(|p| p.object >= desc.objects.len()) || desc.objects.len() > 4 {
             return Err("exported surface names a missing memory object".into());
         }
@@ -198,6 +190,43 @@ impl FrameMemory {
         surfaces
             .pop()
             .ok_or_else(|| "importing a DMA-BUF made no surface".into())
+    }
+}
+
+/// Where Y and UV lie in an exported NV12 surface, then their compression
+/// planes if the driver compresses. Takes one NV12 layer, or the
+/// one-layer-per-plane form: an R8 layer for Y and a GR88 (or RG88) layer
+/// for UV, each with the same number of planes.
+fn nv12_planes(layers: &[DrmPrimeSurfaceDescriptorLayer]) -> Result<Vec<PlaneLayout>, String> {
+    let plane = |layer: &DrmPrimeSurfaceDescriptorLayer, i: usize| PlaneLayout {
+        object: usize::from(layer.object_index[i]),
+        offset: layer.offset[i],
+        pitch: layer.pitch[i],
+    };
+    match layers {
+        [layer] if layer.drm_format == DRM_FORMAT_NV12 && matches!(layer.num_planes, 2 | 4) => {
+            Ok((0..layer.num_planes as usize).map(|i| plane(layer, i)).collect())
+        }
+        [y, uv]
+            if y.drm_format == DRM_FORMAT_R8
+                && matches!(uv.drm_format, DRM_FORMAT_GR88 | DRM_FORMAT_RG88)
+                && matches!(y.num_planes, 1 | 2)
+                && uv.num_planes == y.num_planes =>
+        {
+            let mut planes = vec![plane(y, 0), plane(uv, 0)];
+            if y.num_planes == 2 {
+                planes.extend([plane(y, 1), plane(uv, 1)]);
+            }
+            Ok(planes)
+        }
+        _ => Err(format!(
+            "exported surface is {}, expected NV12",
+            layers
+                .iter()
+                .map(|l| format!("{:?} with {} planes", Fourcc::from(l.drm_format), l.num_planes))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        )),
     }
 }
 
@@ -916,6 +945,80 @@ impl FrameDecoder for VaapiDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn layer(drm_format: u32, planes: &[(u8, u32, u32)]) -> DrmPrimeSurfaceDescriptorLayer {
+        let mut layer = DrmPrimeSurfaceDescriptorLayer {
+            drm_format,
+            num_planes: planes.len() as u32,
+            object_index: [0; 4],
+            offset: [0; 4],
+            pitch: [0; 4],
+        };
+        for (i, &(object, offset, pitch)) in planes.iter().enumerate() {
+            layer.object_index[i] = object;
+            layer.offset[i] = offset;
+            layer.pitch[i] = pitch;
+        }
+        layer
+    }
+
+    fn layout(planes: &[PlaneLayout]) -> Vec<(usize, u32, u32)> {
+        planes.iter().map(|p| (p.object, p.offset, p.pitch)).collect()
+    }
+
+    #[test]
+    fn one_nv12_layer_gives_its_planes_in_order() {
+        let planes = nv12_planes(&[layer(DRM_FORMAT_NV12, &[(0, 0, 2048), (0, 2_211_840, 2048)])]).unwrap();
+        assert_eq!(layout(&planes), [(0, 0, 2048), (0, 2_211_840, 2048)]);
+    }
+
+    #[test]
+    fn one_layer_per_plane_is_merged_into_y_then_uv() {
+        // What the NVIDIA VA-API driver exports: Y and UV as separate objects.
+        let planes = nv12_planes(&[
+            layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
+            layer(DRM_FORMAT_GR88, &[(1, 0, 4096)]),
+        ])
+        .unwrap();
+        assert_eq!(layout(&planes), [(0, 0, 4096), (1, 0, 4096)]);
+
+        let compressed = nv12_planes(&[
+            layer(DRM_FORMAT_R8, &[(0, 0, 4096), (0, 8_847_360, 512)]),
+            layer(DRM_FORMAT_RG88, &[(0, 9_000_000, 4096), (0, 13_000_000, 512)]),
+        ])
+        .unwrap();
+        assert_eq!(
+            layout(&compressed),
+            [
+                (0, 0, 4096),
+                (0, 9_000_000, 4096),
+                (0, 8_847_360, 512),
+                (0, 13_000_000, 512)
+            ]
+        );
+    }
+
+    #[test]
+    fn other_layouts_are_refused() {
+        let p010 = u32::from_le_bytes(*b"P010");
+        assert!(nv12_planes(&[layer(p010, &[(0, 0, 4096), (0, 1, 4096)])]).is_err());
+        assert!(nv12_planes(&[layer(DRM_FORMAT_NV12, &[(0, 0, 4096)])]).is_err());
+        assert!(
+            nv12_planes(&[
+                layer(DRM_FORMAT_GR88, &[(0, 0, 4096)]),
+                layer(DRM_FORMAT_R8, &[(1, 0, 4096)])
+            ])
+            .is_err()
+        );
+        assert!(
+            nv12_planes(&[
+                layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
+                layer(DRM_FORMAT_GR88, &[(1, 0, 4096), (1, 9, 512)])
+            ])
+            .is_err()
+        );
+        assert!(nv12_planes(&[]).is_err());
+    }
 
     // Run explicitly on a Linux machine with a VA-API-capable render node.
     #[test]
