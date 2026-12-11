@@ -30,6 +30,7 @@
 //! and never leaves it (see the `Send` impl).
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::ThreadId;
 use std::time::Instant;
 
-use cros_codecs::backend::vaapi::decoder::VaapiBackend;
+use cros_codecs::backend::vaapi::decoder::{VaapiBackend, VaapiDecodedHandle};
 use cros_codecs::decoder::stateless::av1::Av1;
 use cros_codecs::decoder::stateless::h264::H264;
 use cros_codecs::decoder::stateless::h265::H265;
@@ -119,8 +120,6 @@ struct PlaneLayout {
 /// A driver-allocated NV12 surface, exported as DMA-BUFs.
 #[derive(Debug)]
 struct FrameMemory {
-    /// The surface it was exported from, in `Session::surfaces`.
-    index: usize,
     /// The session allocation it belongs to.
     generation: u64,
     buffer_id: u64,
@@ -133,7 +132,7 @@ struct FrameMemory {
 }
 
 impl FrameMemory {
-    fn export(surface: &Surface<()>, index: usize, generation: u64) -> Result<Self, String> {
+    fn export(surface: &Surface<()>, generation: u64) -> Result<Self, String> {
         // One NV12 layer first; the NVIDIA VA-API driver refuses that and
         // only exports one layer per plane.
         let desc = match surface.export_prime() {
@@ -149,7 +148,6 @@ impl FrameMemory {
             return Err("exported surface names a missing memory object".into());
         }
         Ok(Self {
-            index,
             generation,
             buffer_id: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
             objects: desc
@@ -426,7 +424,7 @@ impl Capabilities {
                 vec![()],
             )
             .map_err(|e| format!("{vendor}: creating a surface: {e}"))?;
-        let memory = Arc::new(FrameMemory::export(&surfaces[0], 0, 0).map_err(|e| format!("{vendor}: {e}"))?);
+        let memory = Arc::new(FrameMemory::export(&surfaces[0], 0).map_err(|e| format!("{vendor}: {e}"))?);
         memory.import(&display).map_err(|e| format!("{vendor}: {e}"))?;
         Ok(Self { vendor, codecs })
     }
@@ -481,6 +479,8 @@ macro_rules! with_decoder {
 /// A decoded picture, ready.
 struct Output {
     frame: Arc<VaFrame>,
+    /// The decoder's handle on it, holding the surface it was decoded into.
+    handle: Rc<RefCell<VaapiDecodedHandle<VaFrame>>>,
 }
 
 enum Event {
@@ -494,8 +494,8 @@ struct Session {
     display: Rc<Display>,
     codec: Codec,
     pool: Arc<FramePool>,
-    /// The allocation the pool's memory was exported from; kept for reading
-    /// pictures back.
+    /// The allocation the pool's memory was exported from; kept while the
+    /// memory is in use.
     surfaces: Vec<Surface<()>>,
     generation: u64,
     /// Coded size and frame count of the current allocation.
@@ -588,6 +588,7 @@ impl Session {
             let event = with_decoder!(&mut self.codec, d => d.next_event().map(|e| match e {
                 DecoderEvent::FrameReady(handle) => Event::Frame(Output {
                     frame: handle.video_frame(),
+                    handle,
                 }),
                 DecoderEvent::FormatChanged => Event::FormatChanged,
             }));
@@ -624,8 +625,8 @@ impl Session {
             .map_err(|e| format!("allocating {count} {}x{} surfaces: {e}", coded.width, coded.height))?;
         self.generation += 1;
         let pool = Arc::new(FramePool::default());
-        for (index, surface) in surfaces.iter().enumerate() {
-            pool.put(Arc::new(FrameMemory::export(surface, index, self.generation)?));
+        for surface in &surfaces {
+            pool.put(Arc::new(FrameMemory::export(surface, self.generation)?));
         }
         info!(
             "VA-API: {count} frames of {}x{} ({}x{} shown)",
@@ -650,7 +651,8 @@ impl Session {
 
     /// Reads a picture back as NV12 and hands its planes to `f`:
     /// `(y, y_stride, uv, uv_stride)`.
-    fn read_back<R>(&mut self, frame: &VaFrame, f: impl FnOnce(&[u8], usize, &[u8], usize) -> R) -> Result<R, String> {
+    fn read_back<R>(&mut self, output: &Output, f: impl FnOnce(&[u8], usize, &[u8], usize) -> R) -> Result<R, String> {
+        let frame = &output.frame;
         if frame.memory.generation != self.generation {
             return Err("picture from an earlier allocation".into());
         }
@@ -667,10 +669,11 @@ impl Session {
                 *self.nv12.insert(format)
             }
         };
-        let surface = self
-            .surfaces
-            .get(frame.memory.index)
-            .ok_or("picture without its surface")?;
+        // The surface the picture was decoded into, not the one its memory was
+        // exported from: that one never had a decoding context, and NVIDIA's
+        // driver refuses to read it ("invalid VAContextID").
+        let handle = output.handle.borrow();
+        let surface = handle.surface();
         let visible = (frame.visible.width, frame.visible.height);
         let image = libva::Image::create_from(surface, format, surface.size(), visible)
             .map_err(|e| format!("reading the picture back: {e}"))?;
@@ -797,7 +800,7 @@ impl VaapiDecoder {
 
     /// Hands `output` on the way the renderer can take it.
     fn present(&mut self, output: Output, out: &mut DecodedFrame) -> Result<(), String> {
-        let frame = output.frame;
+        let frame = output.frame.clone();
         let (width, height) = (frame.visible.width, frame.visible.height);
         let colorimetry = self.colorimetry;
         let gpu = self.output.as_ref();
@@ -811,7 +814,7 @@ impl VaapiDecoder {
         let session = self.session.as_mut().ok_or("no VA-API session")?;
         if gpu.is_some_and(|gpu| gpu.available()) {
             let pool = &self.planes;
-            let picture = session.read_back(&frame, |y, y_stride, uv, uv_stride| {
+            let picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
                 PlanarPicture::copy_from_nv12(
                     pool,
                     (y, uv),
@@ -828,7 +831,7 @@ impl VaapiDecoder {
             return Ok(());
         }
         let pixels = out.reshape(width, height);
-        session.read_back(&frame, |y, y_stride, uv, uv_stride| {
+        session.read_back(&output, |y, y_stride, uv, uv_stride| {
             let source = Yuv420 {
                 y,
                 u: uv,

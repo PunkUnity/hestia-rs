@@ -180,7 +180,9 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
         }
     }
 
-    pub(crate) fn surface(&self) -> &Surface<<V as VideoFrame>::MemDescriptor> {
+    // Hestia RS: public, so a picture can be read back from the surface it
+    // was decoded into.
+    pub fn surface(&self) -> &Surface<<V as VideoFrame>::MemDescriptor> {
         self.state.surface()
     }
 
