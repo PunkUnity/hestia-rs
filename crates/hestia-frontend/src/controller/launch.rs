@@ -4,9 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use hestia_core::handoff::{self, ReconnectSchedule};
+use hestia_core::stream::control::HostHandoff;
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
-use hestia_core::{StreamSettings, VideoRange};
+use hestia_core::{HestiaClient, StreamSettings, VideoRange};
 use hestia_media::{AudioFormat, AudioSink, VideoFormat};
+use log::info;
+
+use super::Controller;
 
 const MINIMUM_DISPLAY: Duration = Duration::from_secs(2);
 pub(super) const HDR_FALLBACK_NOTICE: &str = "The host and decoder have no compatible HDR codec. Streaming in SDR.";
@@ -49,6 +54,82 @@ impl Launch {
             // Only while waiting for the first presentation. Normal playback
             // already records its handoffs for CPU, native GPU and direct video.
             LaunchStatus::Wait(time_left.min(Duration::from_millis(16)))
+        }
+    }
+}
+
+pub(super) const HANDOFF_STATUS: &str = "Switching to your desktop…";
+
+/// A launch that picks up after a pre-login host handed over to a logged-in
+/// session: the same app on the same host, once the host answers again.
+pub(super) struct HandoffResume {
+    pub host_id: String,
+    /// When the stream from the pre-login host ended.
+    pub ended_at: Instant,
+    pub schedule: ReconnectSchedule,
+}
+
+impl HandoffResume {
+    pub fn new(host_id: String, notice: HostHandoff, ended_at: Instant) -> Self {
+        let window = handoff::reconnect_window(notice.reconnect_window);
+        Self {
+            host_id,
+            ended_at,
+            schedule: ReconnectSchedule::new(window),
+        }
+    }
+
+    pub fn window_over(&self) -> bool {
+        self.ended_at.elapsed() >= self.schedule.window()
+    }
+}
+
+/// Why waiting for the host after a handoff stopped short.
+pub(super) enum HandoffWait {
+    Cancelled,
+    /// The host never answered in the window; the last failure.
+    TimedOut(String),
+    /// The host answered with something waiting won't change.
+    Failed(String),
+}
+
+impl Controller {
+    /// Probes the host on the schedule until it answers, the window ends or
+    /// the launch is cancelled. Runs on the launch thread.
+    pub(super) fn await_handoff_host(
+        &self,
+        core: &HestiaClient,
+        seq: u64,
+        resume: &mut HandoffResume,
+    ) -> Result<(), HandoffWait> {
+        let mut last_error = "the host did not answer".to_owned();
+        loop {
+            let Some(delay) = resume.schedule.next(resume.ended_at.elapsed()) else {
+                return Err(HandoffWait::TimedOut(last_error));
+            };
+            // Sleep in slices so a cancel takes effect at once.
+            let until = Instant::now() + delay;
+            while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+                if !self.launch_current(seq) {
+                    return Err(HandoffWait::Cancelled);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
+            if !self.launch_current(seq) {
+                return Err(HandoffWait::Cancelled);
+            }
+            match core.query_server_info(&resume.host_id) {
+                Ok(_) => {
+                    info!(
+                        "host answered {} ms after the handoff (probe {})",
+                        resume.ended_at.elapsed().as_millis(),
+                        resume.schedule.attempts()
+                    );
+                    return Ok(());
+                }
+                Err(e) if handoff::is_transient(&e) => last_error = e.to_string(),
+                Err(e) => return Err(HandoffWait::Failed(e.to_string())),
+            }
         }
     }
 }
@@ -104,6 +185,30 @@ mod tests {
             launch.status(late + FIRST_DATA_TIMEOUT, late, false),
             LaunchStatus::TimedOut
         );
+    }
+
+    #[test]
+    fn handoff_resume_takes_the_hosts_window_from_the_end_of_the_stream() {
+        let ended = Instant::now() - Duration::from_secs(3);
+        let resume = HandoffResume::new(
+            "host".into(),
+            HostHandoff {
+                reconnect_window: Some(Duration::from_secs(45)),
+            },
+            ended,
+        );
+        assert_eq!(resume.schedule.window(), Duration::from_secs(45));
+        assert!(!resume.window_over());
+        let silent = HandoffResume::new("host".into(), HostHandoff { reconnect_window: None }, ended);
+        assert_eq!(silent.schedule.window(), handoff::DEFAULT_WINDOW);
+        let late = HandoffResume::new(
+            "host".into(),
+            HostHandoff {
+                reconnect_window: Some(Duration::from_secs(10)),
+            },
+            Instant::now() - Duration::from_secs(11),
+        );
+        assert!(late.window_over());
     }
 
     #[test]

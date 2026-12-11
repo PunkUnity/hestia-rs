@@ -151,6 +151,9 @@ pub enum StreamEvent {
     Terminated {
         reason: String,
         graceful: bool,
+        /// Set when a pre-login Hermes is handing over to a logged-in
+        /// session: the client may reconnect instead of ending.
+        handoff: Option<control::HostHandoff>,
     },
 }
 

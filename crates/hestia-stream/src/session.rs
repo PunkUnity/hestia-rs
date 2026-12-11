@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 
 use crate::audio::{AudioConfig, AudioCounters, AudioReceiver};
-use crate::control::{ControlEvent, ControlStream, TERMINATION_GRACEFUL};
+use crate::control::{ControlEvent, ControlStream, HostHandoff, TERMINATION_GRACEFUL};
 use crate::input::{self, InputEvent};
 use crate::rtsp::{self, HandshakeConfig, Negotiated};
 use crate::sdp;
@@ -25,6 +25,46 @@ enum SessionFeedback {
 }
 
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the user is told when a pre-login host hands over to a session.
+pub const HANDOFF_REASON: &str = "the host is switching to the signed-in desktop";
+
+/// How the host ended a stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostEnding {
+    pub reason: String,
+    pub graceful: bool,
+    /// The host said a logged-in session is taking over: reconnect.
+    pub handoff: Option<HostHandoff>,
+}
+
+/// Decides how a stream ended from the host's termination code (`None`: the
+/// connection dropped without one) and the handoff notice, if one came first.
+/// A handoff needs the notice: an ordinary "app closed" is never one. After
+/// a notice, a graceful code or a dropped connection (the host left before
+/// the termination got out) is the handoff; an error code is not.
+pub fn host_ending(code: Option<u32>, notice: Option<HostHandoff>) -> HostEnding {
+    let graceful = matches!(code, Some(code) if code == TERMINATION_GRACEFUL || code == 0);
+    if let Some(handoff) = notice
+        && (graceful || code.is_none())
+    {
+        return HostEnding {
+            reason: HANDOFF_REASON.into(),
+            graceful: true,
+            handoff: Some(handoff),
+        };
+    }
+    let reason = match code {
+        None => "lost the connection to the host".into(),
+        Some(_) if graceful => "the app was closed on the host".into(),
+        Some(code) => format!("the host ended the stream (error {code:#010x})"),
+    };
+    HostEnding {
+        reason,
+        graceful,
+        handoff: None,
+    }
+}
 
 pub struct StreamSession {
     negotiated: Negotiated,
@@ -186,13 +226,14 @@ impl StreamSession {
                 .spawn(move || {
                     let mut last_loss_sent = None;
                     let mut last_stats = Instant::now();
+                    let mut handoff_notice = None;
                     while !stop.load(Ordering::Relaxed) {
                         let wait = STATS_INTERVAL.saturating_sub(last_stats.elapsed());
                         let event = events.recv_timeout(wait);
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        let (reason, graceful) = match event {
+                        let (reason, graceful, handoff) = match event {
                             // The video loop keeps one IDR request in flight.
                             Ok(SessionFeedback::Video(VideoFeedback::NeedIdr { loss_detected_at })) => {
                                 if let Err(e) = control.request_idr() {
@@ -207,49 +248,52 @@ impl StreamSession {
                                     counters.recovery.max_loss_to_send_us.fetch_max(us, Ordering::Relaxed);
                                     counters.recovery.loss_sends.fetch_add(1, Ordering::Relaxed);
                                 }
-                                (None, false)
+                                (None, false, None)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::FecStatus(status))) => {
                                 queued_fec_reports.fetch_sub(1, Ordering::Relaxed);
                                 if control.report_fec(status).is_ok() {
                                     counters.fec_reports_sent.fetch_add(1, Ordering::Relaxed);
                                 }
-                                (None, false)
+                                (None, false, None)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::FirstFrame)) => {
                                 listener.on_event(StreamEvent::FirstFrame);
-                                (None, false)
+                                (None, false, None)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::DolbyVisionMetadata)) => {
                                 listener.on_event(StreamEvent::DolbyVisionMetadata);
-                                (None, false)
+                                (None, false, None)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::Hdr10PlusMetadata)) => {
                                 listener.on_event(StreamEvent::Hdr10PlusMetadata);
-                                (None, false)
+                                (None, false, None)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::NoVideo)) => {
-                                (Some("no video received from the host".into()), false)
+                                (Some("no video received from the host".into()), false, None)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::VideoStalled)) => {
-                                (Some("video stopped arriving from the host".into()), false)
+                                (Some("video stopped arriving from the host".into()), false, None)
                             }
                             Ok(SessionFeedback::Video(VideoFeedback::SocketFailed(e))) => {
-                                (Some(format!("video socket failed: {e}")), false)
+                                (Some(format!("video socket failed: {e}")), false, None)
                             }
-                            Ok(SessionFeedback::Video(VideoFeedback::SinkFailed(reason))) => (Some(reason), false),
+                            Ok(SessionFeedback::Video(VideoFeedback::SinkFailed(reason))) => {
+                                (Some(reason), false, None)
+                            }
+                            Ok(SessionFeedback::Control(ControlEvent::Handoff(notice))) => {
+                                info!("host is handing over to a logged-in session: {notice:?}");
+                                handoff_notice = Some(notice);
+                                (None, false, None)
+                            }
                             Ok(SessionFeedback::Control(ControlEvent::Terminated { code })) => {
-                                let graceful = code == TERMINATION_GRACEFUL || code == 0;
                                 info!("host ended the stream (code {code:#x})");
-                                let reason = if graceful {
-                                    "the app was closed on the host".into()
-                                } else {
-                                    format!("the host ended the stream (error {code:#010x})")
-                                };
-                                (Some(reason), graceful)
+                                let ending = host_ending(Some(code), handoff_notice);
+                                (Some(ending.reason), ending.graceful, ending.handoff)
                             }
                             Ok(SessionFeedback::Control(ControlEvent::ConnectionLost)) => {
-                                (Some("lost the connection to the host".into()), false)
+                                let ending = host_ending(None, handoff_notice);
+                                (Some(ending.reason), ending.graceful, ending.handoff)
                             }
                             Ok(SessionFeedback::Control(ControlEvent::Rumble { controller, low, high })) => {
                                 listener.on_event(StreamEvent::Rumble {
@@ -257,18 +301,22 @@ impl StreamSession {
                                     low,
                                     high,
                                 });
-                                (None, false)
+                                (None, false, None)
                             }
                             Ok(SessionFeedback::Control(ControlEvent::HdrMode { enabled, .. })) => {
                                 listener.on_event(StreamEvent::HdrMode(enabled));
-                                (None, false)
+                                (None, false, None)
                             }
                             Ok(SessionFeedback::Control(ControlEvent::TriggerRumble { .. }))
-                            | Err(RecvTimeoutError::Timeout) => (None, false),
+                            | Err(RecvTimeoutError::Timeout) => (None, false, None),
                             Ok(SessionFeedback::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                         };
                         if let Some(reason) = reason {
-                            listener.on_event(StreamEvent::Terminated { reason, graceful });
+                            listener.on_event(StreamEvent::Terminated {
+                                reason,
+                                graceful,
+                                handoff,
+                            });
                             return;
                         }
                         if last_stats.elapsed() >= STATS_INTERVAL {
@@ -482,6 +530,78 @@ mod tests {
     }
 
     #[test]
+    fn only_a_notice_followed_by_a_graceful_end_is_a_handoff() {
+        use crate::control::TERMINATION_GRACEFUL;
+        let notice = HostHandoff {
+            reconnect_window: Some(Duration::from_secs(45)),
+        };
+
+        let handoff = host_ending(Some(TERMINATION_GRACEFUL), Some(notice));
+        assert_eq!(handoff.handoff, Some(notice));
+        assert!(handoff.graceful);
+        assert_eq!(handoff.reason, HANDOFF_REASON);
+        // The host left before its termination got out.
+        assert_eq!(host_ending(None, Some(notice)).handoff, Some(notice));
+        assert_eq!(host_ending(Some(0), Some(notice)).handoff, Some(notice));
+
+        // An ordinary "app closed" is not a handoff.
+        let closed = host_ending(Some(TERMINATION_GRACEFUL), None);
+        assert_eq!(closed.handoff, None);
+        assert!(closed.graceful);
+        assert_eq!(closed.reason, "the app was closed on the host");
+        // An error after the notice wins over it.
+        let error = host_ending(Some(0x800e_9302), Some(notice));
+        assert_eq!(error.handoff, None);
+        assert!(!error.graceful);
+        assert_eq!(error.reason, "the host ended the stream (error 0x800e9302)");
+        let lost = host_ending(None, None);
+        assert_eq!(lost.handoff, None);
+        assert!(!lost.graceful);
+        assert_eq!(lost.reason, "lost the connection to the host");
+    }
+
+    #[test]
+    fn handoff_notice_before_termination_reaches_the_listener() {
+        let key = [0x24u8; 16];
+        let frames: Vec<Vec<u8>> = (0..2).map(|i| frame(i, 3000)).collect();
+        let host = MockHost::start_handoff(key, frames, 1392);
+        let events = Arc::new(Events(Mutex::new(Vec::new())));
+        let session = StreamSession::start(
+            test_config(&host, key),
+            Box::new(Collect(Arc::default())),
+            Box::new(NoAudio),
+            events.clone(),
+        )
+        .expect("session starts");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let ending = loop {
+            let ended = events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| matches!(e, StreamEvent::Terminated { .. }))
+                .cloned();
+            if let Some(ended) = ended {
+                break ended;
+            }
+            assert!(Instant::now() < deadline, "the stream did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        session.stop();
+        assert_eq!(
+            ending,
+            StreamEvent::Terminated {
+                reason: HANDOFF_REASON.into(),
+                graceful: true,
+                handoff: Some(HostHandoff {
+                    reconnect_window: Some(Duration::from_secs(45))
+                }),
+            }
+        );
+    }
+
+    #[test]
     fn end_to_end_against_mock_host() {
         assert_mock_route(std::net::Ipv4Addr::LOCALHOST.into());
     }
@@ -639,8 +759,13 @@ mod tests {
                 .expect("session should report a stall");
             match event {
                 StreamEvent::FirstFrame => audio_at_first_frame = Some(audio_packets.load(Ordering::Relaxed)),
-                StreamEvent::Terminated { reason, graceful } => {
+                StreamEvent::Terminated {
+                    reason,
+                    graceful,
+                    handoff,
+                } => {
                     assert!(!graceful);
+                    assert_eq!(handoff, None);
                     assert_eq!(reason, "video stopped arriving from the host");
                     break;
                 }

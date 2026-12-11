@@ -12,6 +12,7 @@
 pub mod address;
 pub mod appearance;
 pub mod diagnosis;
+pub mod handoff;
 pub mod hostaddr;
 pub mod logcapture;
 pub mod presets;

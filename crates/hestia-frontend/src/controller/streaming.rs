@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use hestia_core::diagnosis::{self, Bottleneck, SpikeHistory};
 use hestia_core::report::StatsSample;
 use hestia_core::shortcuts::{ShortcutAction, Shortcuts};
+use hestia_core::stream::control::HostHandoff;
 use hestia_core::stream::input::Modifiers;
 use hestia_core::stream::{InputEvent, SessionListener, StreamEvent, StreamStats};
 use hestia_core::{HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
@@ -45,6 +46,8 @@ fn types_ascii_as_keys(snapshot: &HostSnapshot) -> bool {
 
 pub(super) struct ActiveStream {
     launch: Launch,
+    /// The app streaming, to start it again after a host handoff.
+    app_id: u32,
     revealed: Arc<AtomicBool>,
     generation: u64,
     out: Output,
@@ -621,13 +624,50 @@ impl SessionListener for Listener {
             }
             StreamEvent::Connected => report::lock(&self.report).event("connected"),
             StreamEvent::Rumble { gamepad, low, high } => platform::rumble(gamepad, low, high),
-            StreamEvent::Terminated { reason, graceful } => {
+            StreamEvent::Terminated {
+                reason,
+                graceful,
+                handoff,
+            } => {
                 info!("stream ended (graceful: {graceful}): {reason}");
                 *self.terminated.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
-                self.controller.end_stream(Some(self.generation), Some(reason), false);
+                match handoff {
+                    // Only a stream that is already up: one still starting
+                    // ends through `terminated` as before.
+                    Some(notice) if self.controller.stream_is(self.generation) => {
+                        report::lock(&self.report).event(format!("host handoff notice: {notice:?}"));
+                        self.controller
+                            .end_stream_as(Some(self.generation), StreamEnd::Handoff(notice));
+                    }
+                    _ => self.controller.end_stream(Some(self.generation), Some(reason), false),
+                }
             }
         }
     }
+}
+
+/// How a stream stops.
+pub(super) enum StreamEnd {
+    /// For good: `reason` when it failed or the host ended it, `quit` to
+    /// quit the app on the host too.
+    Stopped { reason: Option<String>, quit: bool },
+    /// The pre-login host is handing over to a logged-in session.
+    Handoff(HostHandoff),
+}
+
+/// Clears what the stream view showed (the screen itself is the caller's).
+fn reset_stream_view(ui: &dyn View) {
+    ui.set_stream_direct_video(false);
+    if ui.stream_fullscreen() {
+        ui.set_window_fullscreen(false);
+        ui.set_stream_fullscreen(false);
+    }
+    ui.clear_video();
+    ui.set_stream_stats(String::new());
+    ui.set_stream_keyboard_open(false);
+    ui.set_stream_banner(String::new());
+    ui.set_pointer_capture(false);
+    ui.set_stream_mouse_capture(false);
 }
 
 impl Controller {
@@ -865,6 +905,7 @@ impl Controller {
         platform::set_stream_mode(true, launched.settings.orientation);
         let previous = self.active_stream().replace(ActiveStream {
             launch,
+            app_id: launched.request.app_id,
             revealed,
             generation,
             out: Output {
@@ -988,17 +1029,25 @@ impl Controller {
     /// Stops the stream (`generation`: only if it is still that stream).
     /// The app keeps running on the host unless `quit` is set.
     pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) {
+        self.end_stream_as(generation, StreamEnd::Stopped { reason, quit });
+    }
+
+    /// [`end_stream`](Self::end_stream), or, for a host handoff, wind the
+    /// stream down and start the same app again once the host answers.
+    pub(super) fn end_stream_as(self: &Shared, generation: Option<u64>, end: StreamEnd) {
         let active = {
             let mut guard = self.active_stream();
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
             if stale { None } else { guard.take() }
         };
         let Some(active) = active else { return };
+        let ended_at = Instant::now();
         active.present.close();
         let c = self.clone();
         spawn("hestia-stream-stop", move || {
             let ActiveStream {
                 out: Output { session, .. },
+                app_id,
                 host_id,
                 report: session_report,
                 decode,
@@ -1157,26 +1206,49 @@ impl Controller {
                     format!("{:.2} ms", decode.mean_decode_ms()),
                 );
             }
+            let (reason, quit) = match end {
+                StreamEnd::Stopped { reason, quit } => (reason, quit),
+                StreamEnd::Handoff(notice) => {
+                    // This stream's report ends here; the reconnect gets its
+                    // own, with the wait in its "Handoff" section.
+                    let window = hestia_core::handoff::reconnect_window(notice.reconnect_window);
+                    report::lock(&session_report).field(
+                        "Handoff",
+                        "host notice",
+                        format!(
+                            "a logged-in session is taking over; reconnecting for up to {} s",
+                            window.as_secs()
+                        ),
+                    );
+                    c.finish_report(
+                        session_report,
+                        "the host switched to the signed-in desktop; reconnecting",
+                        Some(host_id.clone()),
+                    );
+                    Self::wind_down_platform();
+                    let controller = c.clone();
+                    c.ui(move |ui| {
+                        controller.finish_launch(launch.seq);
+                        reset_stream_view(ui);
+                        controller
+                            .resume_after_handoff(app_id, super::launch::HandoffResume::new(host_id, notice, ended_at));
+                    });
+                    return;
+                }
+            };
             let outcome = match (&reason, quit) {
                 (Some(reason), _) => reason.clone(),
                 (None, true) => "quit by the user".to_owned(),
                 (None, false) => "disconnected by the user".to_owned(),
             };
             let show_report = c.finish_report(session_report, &outcome, Some(host_id.clone()));
-            platform::set_keyboard_visible(false);
-            platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
-            Self::stop_direct_video();
-            platform::set_gamepads_streaming(false);
+            Self::wind_down_platform();
             let controller = c.clone();
             let startup_error = reason.clone();
             c.ui(move |ui| {
                 let starting = controller.launch_current(launch.seq);
                 controller.finish_launch(launch.seq);
-                ui.set_stream_direct_video(false);
-                if ui.stream_fullscreen() {
-                    ui.set_window_fullscreen(false);
-                    ui.set_stream_fullscreen(false);
-                }
+                reset_stream_view(ui);
                 if starting && ui.screen() == Screen::Launching {
                     ui.set_session_busy(false);
                     ui.set_session_lines(startup_error.into_iter().collect());
@@ -1184,12 +1256,6 @@ impl Controller {
                 } else if ui.screen() == Screen::Stream {
                     ui.set_screen(if show_report { Screen::Report } else { Screen::Apps });
                 }
-                ui.clear_video();
-                ui.set_stream_stats(String::new());
-                ui.set_stream_keyboard_open(false);
-                ui.set_stream_banner(String::new());
-                ui.set_pointer_capture(false);
-                ui.set_stream_mouse_capture(false);
             });
             if let Some(reason) = reason {
                 c.toast(reason);
@@ -1200,6 +1266,15 @@ impl Controller {
                 c.refresh_current_running();
             }
         });
+    }
+
+    /// The device leaves stream mode: keyboard, orientation, direct video
+    /// and gamepads.
+    fn wind_down_platform() {
+        platform::set_keyboard_visible(false);
+        platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
+        Self::stop_direct_video();
+        platform::set_gamepads_streaming(false);
     }
 
     /// Stream menu → Disconnect: the app keeps running on the host.

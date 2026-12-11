@@ -37,7 +37,16 @@ fn be16(b: &[u8], at: usize) -> u16 {
 impl MockHost {
     /// Stops sending video after the given frames while audio and ENet continue.
     pub fn stall_video(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
-        Self::spawn(Ipv4Addr::LOCALHOST.into(), key, frames, packet_size, false, None, false)
+        Self::spawn(
+            Ipv4Addr::LOCALHOST.into(),
+            key,
+            frames,
+            packet_size,
+            false,
+            None,
+            false,
+            false,
+        )
     }
 
     pub fn start_hdr(key: [u8; 16], hdr: [u8; 24]) -> Self {
@@ -49,19 +58,45 @@ impl MockHost {
             false,
             Some(hdr),
             false,
+            false,
         )
     }
 
     /// Streams the frames after START B and a video ping, then ends gracefully.
     pub fn start_on(addr: IpAddr, key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
-        Self::spawn(addr, key, frames, packet_size, true, None, false)
+        Self::spawn(addr, key, frames, packet_size, true, None, false, false)
+    }
+
+    /// Streams the frames, then stops like a pre-login Hermes at login: the
+    /// handoff notice, then the graceful termination.
+    pub fn start_handoff(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
+        Self::spawn(
+            Ipv4Addr::LOCALHOST.into(),
+            key,
+            frames,
+            packet_size,
+            true,
+            None,
+            false,
+            true,
+        )
     }
 
     /// Streams the frames with encrypted video, then ends gracefully.
     pub fn start_protected_video(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
-        Self::spawn(Ipv4Addr::LOCALHOST.into(), key, frames, packet_size, true, None, true)
+        Self::spawn(
+            Ipv4Addr::LOCALHOST.into(),
+            key,
+            frames,
+            packet_size,
+            true,
+            None,
+            true,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         addr: IpAddr,
         key: [u8; 16],
@@ -70,6 +105,7 @@ impl MockHost {
         terminate_after_video: bool,
         hdr: Option<[u8; 24]>,
         protected_media: bool,
+        handoff: bool,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let announce = Arc::new(Mutex::new(None));
@@ -199,6 +235,9 @@ impl MockHost {
                     if frames_done_rx.try_recv().is_ok()
                         && let Some(c) = client
                     {
+                        if handoff {
+                            send(&mut out_seq, control::PT_SESSION_HANDOFF, &[1, 1, 45, 0], c);
+                        }
                         // Graceful termination, encrypted with the host-origin IV.
                         send(
                             &mut out_seq,

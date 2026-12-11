@@ -830,7 +830,7 @@ impl Controller {
     /// Bluetooth on and the Wi-Fi on 2.4 GHz it asks first: the two share
     /// that band, and the stream stutters ([`platform::shared_band_warning`]).
     pub fn launch(self: &Shared, app_id: u32) {
-        self.launch_after_checks(app_id, false);
+        self.launch_after_checks(app_id, false, None);
     }
 
     /// "Stream anyway" in the shared-band warning: starts the app it held
@@ -843,7 +843,7 @@ impl Controller {
         };
         if let Some(app_id) = pending {
             info!("streaming despite Bluetooth on 2.4 GHz Wi-Fi");
-            self.launch_after_checks(app_id, true);
+            self.launch_after_checks(app_id, true, None);
         }
     }
 
@@ -854,10 +854,25 @@ impl Controller {
         }
     }
 
-    /// `warned`: the user saw the shared-band warning for this launch.
-    fn launch_after_checks(self: &Shared, app_id: u32, warned: bool) {
-        let Some(id) = self.state().current_host.clone() else {
-            return;
+    /// Starts the app that was streaming again after the host handed over
+    /// from its login screen to the signed-in desktop: same host, same app,
+    /// same settings, once the session's Hermes answers.
+    fn resume_after_handoff(self: &Shared, app_id: u32, resume: launch::HandoffResume) {
+        self.launch_after_checks(app_id, true, Some(resume));
+    }
+
+    /// `warned`: the user saw the shared-band warning for this launch, or
+    /// this is a [`resume_after_handoff`](Self::resume_after_handoff), which
+    /// doesn't ask again.
+    fn launch_after_checks(self: &Shared, app_id: u32, warned: bool, mut handoff: Option<launch::HandoffResume>) {
+        let id = match &handoff {
+            Some(resume) => resume.host_id.clone(),
+            None => {
+                let Some(id) = self.state().current_host.clone() else {
+                    return;
+                };
+                id
+            }
         };
         let (title, host_name, address, other_running) = {
             let st = self.state();
@@ -873,7 +888,8 @@ impl Controller {
             let address = snapshot.map(|s| s.record.address.clone()).unwrap_or_default();
             (title, host_name, address, current != 0 && current != app_id)
         };
-        if other_running {
+        // After a handoff the app list still shows the pre-login host's app.
+        if other_running && handoff.is_none() {
             self.toast("Another app is running on this host. Quit it first.");
             return;
         }
@@ -888,6 +904,12 @@ impl Controller {
         let seq = {
             let mut st = self.state();
             if st.launching.is_some() {
+                drop(st);
+                if handoff.is_some() {
+                    warn!("another launch is in progress; not reconnecting after the handoff");
+                    self.ui(|ui| ui.set_screen(Screen::Apps));
+                    self.toast("The host switched to the signed-in desktop. Start the app again to reconnect.");
+                }
                 return;
             }
             st.launch_seq += 1;
@@ -895,10 +917,15 @@ impl Controller {
             st.launch_seq
         };
         let c = self.clone();
+        let first_line = if handoff.is_some() {
+            launch::HANDOFF_STATUS
+        } else {
+            "Starting on the host…"
+        };
         self.ui(move |ui| {
             ui.set_session_title(title.clone());
             ui.set_session_subtitle(host_name.clone());
-            ui.set_session_lines(lines(&["Starting on the host…"]));
+            ui.set_session_lines(lines(&[first_line]));
             ui.set_session_busy(true);
             ui.set_screen(Screen::Launching);
             let mut launch = launch::Launch {
@@ -921,7 +948,37 @@ impl Controller {
             spawn("hestia-launch", move || {
                 let Some(core) = c.core() else { return };
                 let session_report = report::begin(&title, &host_name, &device);
-                if warned {
+                if let Some(resume) = &mut handoff {
+                    report::lock(&session_report).field(
+                        "Handoff",
+                        "reason",
+                        "the pre-login host handed over to the signed-in desktop",
+                    );
+                    report::lock(&session_report).field(
+                        "Handoff",
+                        "reconnect window",
+                        format!("{} s", resume.schedule.window().as_secs()),
+                    );
+                    if let Err(why) = c.await_handoff_host(&core, seq, resume) {
+                        c.handoff_wait_failed(seq, session_report, &id, resume, why);
+                        return;
+                    }
+                    let mut r = report::lock(&session_report);
+                    r.field(
+                        "Handoff",
+                        "host answered after",
+                        format!("{} ms", resume.ended_at.elapsed().as_millis()),
+                    );
+                    r.field("Handoff", "probes", resume.schedule.attempts());
+                    r.event("the session's host answered after the handoff");
+                    drop(r);
+                    let controller = c.clone();
+                    c.ui(move |ui| {
+                        if controller.launch_current(seq) && ui.screen() == Screen::Launching {
+                            ui.set_session_lines(lines(&[launch::HANDOFF_STATUS, "Starting on the host…"]));
+                        }
+                    });
+                } else if warned {
                     report::lock(&session_report).field(
                         "Radio",
                         "warned before the stream",
@@ -968,8 +1025,15 @@ impl Controller {
                         }
                     });
                 }
-                let launched = core
-                    .launch_with_video(&id, app_id, &device, |info| {
+                // After a handoff the wait for the host came first: the
+                // codec benchmark gets its whole budget from here.
+                let benchmark_deadline = if handoff.is_some() {
+                    std::time::Instant::now()
+                } else {
+                    launch.shown_at
+                } + hestia_media::benchmark::BUDGET;
+                let launched = loop {
+                    let attempt = core.launch_with_video(&id, app_id, &device, |info| {
                         use crate::video_backend::StreamVideo;
                         use hestia_core::CoreError;
 
@@ -987,12 +1051,39 @@ impl Controller {
                             &effective,
                             c.gpu_window.clone(),
                             Some(info.codec_mode_support).filter(|&m| m != 0),
-                            launch.shown_at + hestia_media::benchmark::BUDGET,
+                            benchmark_deadline,
                         );
                         Ok((effective, (decoder, benchmark)))
-                    })
-                    .map(|(session, (decoder, benchmark))| (core.stream_host(&session), session, decoder, benchmark))
-                    .map_err(|error| error.to_string());
+                    });
+                    // The pre-login host can still answer for a moment on
+                    // its way out, and the session's may not be ready for a
+                    // launch the instant it answers: keep waiting.
+                    if let (Err(e), Some(resume)) = (&attempt, &mut handoff)
+                        && hestia_core::handoff::is_transient(e)
+                        && !resume.window_over()
+                        && c.launch_current(seq)
+                    {
+                        info!("launch after the handoff failed, waiting for the host again: {e}");
+                        report::lock(&session_report).event(format!("launch after the handoff failed: {e}"));
+                        if let Err(why) = c.await_handoff_host(&core, seq, resume) {
+                            c.handoff_wait_failed(seq, session_report, &id, resume, why);
+                            return;
+                        }
+                        continue;
+                    }
+                    break attempt
+                        .map(|(session, (decoder, benchmark))| {
+                            (core.stream_host(&session), session, decoder, benchmark)
+                        })
+                        .map_err(|error| error.to_string());
+                };
+                if let (Ok(_), Some(resume)) = (&launched, &handoff) {
+                    report::lock(&session_report).field(
+                        "Handoff",
+                        "app started again after",
+                        format!("{} ms", resume.ended_at.elapsed().as_millis()),
+                    );
+                }
                 if !c.launch_current(seq) {
                     // Release the preparation before another attempt can start.
                     drop(launched);
@@ -1079,6 +1170,71 @@ impl Controller {
                 c.refresh_current_running();
             });
         });
+    }
+
+    /// Ends a launch that was waiting for the host after a handoff.
+    fn handoff_wait_failed(
+        self: &Shared,
+        seq: u64,
+        session_report: report::SharedReport,
+        id: &str,
+        resume: &launch::HandoffResume,
+        why: launch::HandoffWait,
+    ) {
+        let waited = resume.ended_at.elapsed();
+        {
+            let mut r = report::lock(&session_report);
+            r.field("Handoff", "gave up after", format!("{} ms", waited.as_millis()));
+            r.field("Handoff", "probes", resume.schedule.attempts());
+        }
+        let (outcome, text) = match why {
+            launch::HandoffWait::Cancelled => {
+                info!("reconnect after the handoff cancelled by the user");
+                self.finish_launch(seq);
+                self.finish_report(
+                    session_report,
+                    "cancelled while switching to the desktop",
+                    Some(id.to_owned()),
+                );
+                return;
+            }
+            launch::HandoffWait::TimedOut(last) => {
+                warn!(
+                    "the host did not come back within {} s after the handoff: {last}",
+                    waited.as_secs()
+                );
+                (
+                    format!(
+                        "the signed-in desktop's host did not answer within {} s: {last}",
+                        waited.as_secs()
+                    ),
+                    vec![
+                        "The host switched to the signed-in desktop, but its Hermes did not answer in time.".to_owned(),
+                        format!("Waited {} s. Last error: {last}", waited.as_secs()),
+                        "Check that Hermes is running in the desktop session, then start the app again.".to_owned(),
+                    ],
+                )
+            }
+            launch::HandoffWait::Failed(error) => (
+                format!("could not reconnect after the handoff: {error}"),
+                vec![format!(
+                    "The host switched to the signed-in desktop, but reconnecting failed: {error}"
+                )],
+            ),
+        };
+        let show_report = self.finish_report(session_report, &outcome, Some(id.to_owned()));
+        let controller = self.clone();
+        self.ui(move |ui| {
+            let current = controller.launch_current(seq);
+            controller.finish_launch(seq);
+            if !current || ui.screen() != Screen::Launching {
+                return;
+            }
+            ui.set_session_lines(text);
+            ui.set_session_busy(false);
+            ui.set_screen(if show_report { Screen::Report } else { Screen::Session });
+        });
+        self.refresh_current_running();
     }
 
     fn launch_current(&self, seq: u64) -> bool {

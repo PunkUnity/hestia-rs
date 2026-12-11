@@ -117,7 +117,12 @@ Pure-Rust data plane, following moonlight-common-c's Sunshine path:
   rather than dropped, and loss signalled to the sink.
 - `input`: event model → input packets on per-class channels.
 - `session`: `StreamSession` brings it all up in order and reports
-  `StreamEvent`s (stages, first frame, stats, termination).
+  `StreamEvent`s (stages, first frame, stats, termination). A Hermes that
+  streamed the login screen and is stopping because somebody logged in sends
+  a handoff notice (control type `0x4800`) before its graceful termination;
+  the termination then carries `handoff`, and the frontend waits for the
+  session's Hermes (`hestia_core::handoff`: 250 ms doubling to 2 s, 45 s by
+  default) and starts the same app again instead of ending.
 
 ### hestia-media
 Backends for the sink traits. `DecodingSink` runs a `FrameDecoder` on its own
