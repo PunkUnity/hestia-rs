@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build an arm64 "Hestia RS (test)" APK from the current checkout.
+# Build an arm64 "Hestia Test" APK from the current checkout.
 #
-# The test app has its own ID (com.mroz59.hestia.rs.test), so it installs
+# The test app has its own ID (com.punkunity.hestia.test), so it installs
 # beside the official nightly, and every build is signed with the same test
 # key (test.keystore here) with a higher version code, so it installs over
 # the previous test build and keeps its pairing and settings.
@@ -9,8 +9,8 @@
 # Needs the Android SDK and NDK (setup-android.sh), JDK 17, rustup with the
 # aarch64-linux-android target, and cargo-ndk.
 #
-# HESTIA_TEST_VARIANT=baseline builds "Hestia RS (baseline)"
-# (com.mroz59.hestia.rs.baseline) instead: a third app for A/B runs, so a
+# HESTIA_TEST_VARIANT=baseline builds "Hestia Baseline"
+# (com.punkunity.hestia.baseline) instead: a third app for A/B runs, so a
 # build without a change can sit beside the test build and the nightly.
 #
 # Usage: tools/test-apk/build.sh [output-dir]   (default: apks/)
@@ -39,8 +39,8 @@ done
 
 variant=${HESTIA_TEST_VARIANT:-test}
 case $variant in
-    test) app_label="Hestia RS (test)" ;;
-    baseline) app_label="Hestia RS (baseline)" ;;
+    test) app_label="Hestia Test" ;;
+    baseline) app_label="Hestia Baseline" ;;
     *) echo "unknown HESTIA_TEST_VARIANT $variant (test or baseline)" >&2; exit 1 ;;
 esac
 
@@ -61,7 +61,7 @@ cp scripts/android-package.sh "$work/pkg/scripts/"
 cp -r apps/hestia-app/android "$work/pkg/apps/hestia-app/"
 # The activity class keeps its Java package (com.mroz59.hestia.rs), so its
 # short manifest name must be made absolute before the app ID changes.
-sed -i "s|\"\.HestiaActivity\"|\"com.mroz59.hestia.rs.HestiaActivity\"|g; s|package=\"com.mroz59.hestia.rs\"|package=\"com.mroz59.hestia.rs.$variant\"|; s|android:label=\"Hestia RS\"|android:label=\"$app_label\"|" \
+sed -i "s|\"\.HestiaActivity\"|\"com.mroz59.hestia.rs.HestiaActivity\"|g; s|package=\"com.mroz59.hestia.rs\"|package=\"com.punkunity.hestia.$variant\"|; s|android:label=\"Hestia RS\"|android:label=\"$app_label\"|" \
     "$work/pkg/apps/hestia-app/android/AndroidManifest.xml"
 
 version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
