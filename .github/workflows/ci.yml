@@ -304,7 +304,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload-apks
         with:
-          name: hestia-rs-android-apks
+          name: hestia-vulkan-alpha-android-apks
           path: apks/*.apk
           if-no-files-found: error
           overwrite: true
@@ -337,7 +337,7 @@ jobs:
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           code=$((1000000 + GITHUB_RUN_NUMBER))
           version_name="$version-nightly.$GITHUB_RUN_NUMBER+${GITHUB_SHA::7}"
-          expected_package="package: name='com.mroz59.hestia.rs' versionCode='$code' versionName='$version_name'"
+          expected_package="package: name='com.punkunity.hestia.vulkan' versionCode='$code' versionName='$version_name'"
           expected_cert=
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
             expected_cert=a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b

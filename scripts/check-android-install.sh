@@ -2,7 +2,7 @@
 set -euo pipefail
 
 candidate=$1
-package=com.mroz59.hestia.rs
+package=com.punkunity.hestia.vulkan
 component="$package/android.app.NativeActivity"
 
 check_launch() {

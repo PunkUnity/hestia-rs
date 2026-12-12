@@ -6,7 +6,7 @@
   Version code/name and SDK levels come from the packaging script.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.mroz59.hestia.rs">
+    package="com.punkunity.hestia.vulkan">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -28,7 +28,7 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="false" />
 
     <application
-        android:label="Hestia RS"
+        android:label="Hestia Vulkan Alpha"
         android:icon="@mipmap/ic_launcher"
         android:banner="@drawable/banner"
         android:extractNativeLibs="true"
@@ -37,7 +37,7 @@
         <!-- Rotation, keyboards and display changes must not recreate the
              activity (that would restart the native app mid-stream). -->
         <activity
-            android:name=".HestiaActivity"
+            android:name="com.mroz59.hestia.rs.HestiaActivity"
             android:exported="false"
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
@@ -50,7 +50,7 @@
         <activity-alias
             android:name="android.app.NativeActivity"
             android:exported="true"
-            android:targetActivity=".HestiaActivity">
+            android:targetActivity="com.mroz59.hestia.rs.HestiaActivity">
             <meta-data android:name="android.app.lib_name" android:value="hestia_app" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
