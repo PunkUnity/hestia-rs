@@ -27,9 +27,7 @@ mod linux {
     pub fn probe() -> Result<(), Box<dyn Error>> {
         // The loader is used only for enumeration and physical-device queries.
         let entry = unsafe { Entry::load() }?;
-        if unsafe { entry.try_enumerate_instance_version() }?.unwrap_or(vk::API_VERSION_1_0)
-            < vk::API_VERSION_1_3
-        {
+        if unsafe { entry.try_enumerate_instance_version() }?.unwrap_or(vk::API_VERSION_1_0) < vk::API_VERSION_1_3 {
             return Err("Vulkan 1.3 is required by this probe".into());
         }
         let app = vk::ApplicationInfo::default()
@@ -67,7 +65,10 @@ mod linux {
     ) -> Result<(), vk::Result> {
         let props = unsafe { instance.get_physical_device_properties(device) };
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
-        println!("\n{name} (PCI vendor {:04x}, device {:04x})", props.vendor_id, props.device_id);
+        println!(
+            "\n{name} (PCI vendor {:04x}, device {:04x})",
+            props.vendor_id, props.device_id
+        );
         if props.api_version < vk::API_VERSION_1_3 {
             println!("  Vulkan 1.3 unavailable");
             return Ok(());
@@ -111,7 +112,10 @@ mod linux {
             .enumerate()
             .filter(|(_, queue)| {
                 queue.queue_family_properties.queue_count > 0
-                    && queue.queue_family_properties.queue_flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR)
+                    && queue
+                        .queue_family_properties
+                        .queue_flags
+                        .contains(vk::QueueFlags::VIDEO_DECODE_KHR)
             })
             .map(|(index, _)| index)
             .collect();
@@ -147,17 +151,28 @@ mod linux {
 
         let min = caps.min_coded_extent;
         let max = caps.max_coded_extent;
-        let four_k = (min.width..=max.width).contains(&3840)
-            && (min.height..=max.height).contains(&2160);
-        println!("  coded extent {}×{} to {}×{} (4K in range {four_k})", min.width, min.height, max.width, max.height);
-        println!("  DPB slots {}, active references {}", caps.max_dpb_slots, caps.max_active_reference_pictures);
+        let four_k = (min.width..=max.width).contains(&3840) && (min.height..=max.height).contains(&2160);
+        println!(
+            "  coded extent {}×{} to {}×{} (4K in range {four_k})",
+            min.width, min.height, max.width, max.height
+        );
+        println!(
+            "  DPB slots {}, active references {}",
+            caps.max_dpb_slots, caps.max_active_reference_pictures
+        );
 
         let dst = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
         let sampled = vk::ImageUsageFlags::SAMPLED;
-        if decode_caps.flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT) {
+        if decode_caps
+            .flags
+            .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT)
+        {
             print_sampled_formats(video, device, profile, dst | sampled, "separate decode output")?;
         }
-        if decode_caps.flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE) {
+        if decode_caps
+            .flags
+            .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE)
+        {
             print_sampled_formats(
                 video,
                 device,
