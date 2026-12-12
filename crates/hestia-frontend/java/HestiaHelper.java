@@ -681,7 +681,37 @@ public final class HestiaHelper {
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
                 window.getDecorView().setSystemUiVisibility(on ? flags : 0);
             }
+            setToolkitEditorsFocusable(window.getDecorView(), !on);
         });
+    }
+
+    /**
+     * The toolkit's hidden text editor can always take the focus, and the
+     * first hardware key gives it the focus. Its input type is text, so the
+     * keyboard app then takes the keys first (the native input queue hands
+     * every key to it) and keeps the letters for a word that is never typed:
+     * only the first letter and keys like Enter reach the stream. While
+     * streaming it can't take the focus, so hardware keys come to the native
+     * side like Moonlight's, which has no text editor in its stream view.
+     * The stream's own soft keyboard view ({@link KeyboardView}) is left
+     * alone: it asks for plain key events and manages its own focus.
+     */
+    private static void setToolkitEditorsFocusable(View view, boolean focusable) {
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                setToolkitEditorsFocusable(group.getChildAt(i), focusable);
+            }
+            return;
+        }
+        if (view instanceof KeyboardView || !view.onCheckIsTextEditor()) {
+            return;
+        }
+        if (!focusable) {
+            view.clearFocus();
+        }
+        view.setFocusable(focusable);
+        view.setFocusableInTouchMode(focusable);
     }
 
     private static VideoView sVideoView;
