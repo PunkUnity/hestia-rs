@@ -1,4 +1,4 @@
-//! Read-only Vulkan Video capability probe for the Linux HEVC Main experiment.
+//! Read-only Linux Vulkan Video capability probe for SDR and HDR decode profiles.
 //! Run from the Hestia workspace with:
 //! cargo run -p hestia-media --no-default-features --example vulkan_video_probe
 
@@ -48,7 +48,7 @@ mod linux {
         }
 
         let video = khr::video_queue::Instance::new(entry, instance);
-        println!("HEVC Main, 8-bit 4:2:0, 3840×2160");
+        println!("Vulkan Video decode, 4:2:0, 3840×2160");
         println!("Capability queries only. Decode, presentation and interop are untested.");
         for device in devices {
             if let Err(error) = probe_device(instance, &video, device) {
@@ -81,23 +81,17 @@ mod linux {
         println!("  driver {driver_info}");
 
         let extensions = unsafe { instance.enumerate_device_extension_properties(device) }?;
-        let missing: Vec<_> = [
-            khr::video_queue::NAME,
-            khr::video_decode_queue::NAME,
-            khr::video_decode_h265::NAME,
-        ]
-        .into_iter()
-        .filter(|name| {
-            !extensions.iter().any(|extension| {
+        let has_extension = |name| {
+            extensions.iter().any(|extension| {
                 let available = unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) };
-                available == *name
+                available == name
             })
-        })
-        .map(|name| name.to_string_lossy())
-        .collect();
-        if !missing.is_empty() {
-            println!("  missing {}", missing.join(", "));
-            return Ok(());
+        };
+        for name in [khr::video_queue::NAME, khr::video_decode_queue::NAME] {
+            if !has_extension(name) {
+                println!("  missing {}", name.to_string_lossy());
+                return Ok(());
+            }
         }
 
         let queue_count = unsafe { instance.get_physical_device_queue_family_properties2_len(device) };
@@ -119,32 +113,98 @@ mod linux {
             })
             .map(|(index, _)| index)
             .collect();
-        let hevc_families: Vec<_> = decode_families
-            .into_iter()
-            .filter(|&index| {
-                video_props[index]
-                    .video_codec_operations
-                    .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
-            })
-            .collect();
-        println!("  HEVC decode queue families {hevc_families:?}");
-        if hevc_families.is_empty() {
-            return Ok(());
-        }
-
-        let mut hevc = vk::VideoDecodeH265ProfileInfoKHR::default()
+        let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
+            .std_profile_idc(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
+            .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
+        let mut hevc_main = vk::VideoDecodeH265ProfileInfoKHR::default()
             .std_profile_idc(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN);
-        let profile = vk::VideoProfileInfoKHR::default()
-            .push_next(&mut hevc)
-            .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+        let mut hevc_main10 = vk::VideoDecodeH265ProfileInfoKHR::default()
+            .std_profile_idc(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10);
+        let mut av1_main = vk::VideoDecodeAV1ProfileInfoKHR::default()
+            .std_profile(vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN);
+        let mut av1_main10 = av1_main;
+
+        let profiles = [
+            (
+                "H.264 High 8-bit",
+                khr::video_decode_h264::NAME,
+                profile(vk::VideoCodecOperationFlagsKHR::DECODE_H264, false).push_next(&mut h264),
+            ),
+            (
+                "HEVC Main 8-bit",
+                khr::video_decode_h265::NAME,
+                profile(vk::VideoCodecOperationFlagsKHR::DECODE_H265, false).push_next(&mut hevc_main),
+            ),
+            (
+                "HEVC Main10 10-bit",
+                khr::video_decode_h265::NAME,
+                profile(vk::VideoCodecOperationFlagsKHR::DECODE_H265, true).push_next(&mut hevc_main10),
+            ),
+            (
+                "AV1 Main 8-bit",
+                khr::video_decode_av1::NAME,
+                profile(vk::VideoCodecOperationFlagsKHR::DECODE_AV1, false).push_next(&mut av1_main),
+            ),
+            (
+                "AV1 Main 10-bit",
+                khr::video_decode_av1::NAME,
+                profile(vk::VideoCodecOperationFlagsKHR::DECODE_AV1, true).push_next(&mut av1_main10),
+            ),
+        ];
+
+        for (name, extension, profile) in profiles {
+            if !has_extension(extension) {
+                println!("  {name}: missing {}", extension.to_string_lossy());
+                continue;
+            }
+            let families: Vec<_> = decode_families
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    video_props[index]
+                        .video_codec_operations
+                        .contains(profile.video_codec_operation)
+                })
+                .collect();
+            println!("  {name}: decode queue families {families:?}");
+            if !families.is_empty()
+                && let Err(error) = probe_profile(video, device, profile)
+            {
+                println!("    profile query failed: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    fn profile(operation: vk::VideoCodecOperationFlagsKHR, ten_bit: bool) -> vk::VideoProfileInfoKHR<'static> {
+        let bit_depth = if ten_bit {
+            vk::VideoComponentBitDepthFlagsKHR::TYPE_10
+        } else {
+            vk::VideoComponentBitDepthFlagsKHR::TYPE_8
+        };
+        vk::VideoProfileInfoKHR::default()
+            .video_codec_operation(operation)
             .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-            .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-            .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8);
-        let mut hevc_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
+            .luma_bit_depth(bit_depth)
+            .chroma_bit_depth(bit_depth)
+    }
+
+    fn probe_profile(
+        video: &khr::video_queue::Instance,
+        device: vk::PhysicalDevice,
+        profile: vk::VideoProfileInfoKHR<'_>,
+    ) -> Result<(), vk::Result> {
         let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
-        let mut caps = vk::VideoCapabilitiesKHR::default()
-            .push_next(&mut hevc_caps)
-            .push_next(&mut decode_caps);
+        let mut h264 = vk::VideoDecodeH264CapabilitiesKHR::default();
+        let mut h265 = vk::VideoDecodeH265CapabilitiesKHR::default();
+        let mut av1 = vk::VideoDecodeAV1CapabilitiesKHR::default();
+        let mut caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode_caps);
+        caps = match profile.video_codec_operation {
+            vk::VideoCodecOperationFlagsKHR::DECODE_H264 => caps.push_next(&mut h264),
+            vk::VideoCodecOperationFlagsKHR::DECODE_H265 => caps.push_next(&mut h265),
+            vk::VideoCodecOperationFlagsKHR::DECODE_AV1 => caps.push_next(&mut av1),
+            _ => return Err(vk::Result::ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR),
+        };
 
         let query = video.fp().get_physical_device_video_capabilities_khr;
         unsafe { query(device, &profile, &mut caps) }.result()?;
@@ -153,11 +213,11 @@ mod linux {
         let max = caps.max_coded_extent;
         let four_k = (min.width..=max.width).contains(&3840) && (min.height..=max.height).contains(&2160);
         println!(
-            "  coded extent {}×{} to {}×{} (4K in range {four_k})",
+            "    coded extent {}×{} to {}×{} (4K in range {four_k})",
             min.width, min.height, max.width, max.height
         );
         println!(
-            "  DPB slots {}, active references {}",
+            "    DPB slots {}, active references {}",
             caps.max_dpb_slots, caps.max_active_reference_pictures
         );
 
@@ -200,7 +260,7 @@ mod linux {
         match unsafe { query(device, &info, &mut count, std::ptr::null_mut()) } {
             vk::Result::SUCCESS => {}
             vk::Result::ERROR_FORMAT_NOT_SUPPORTED => {
-                println!("  {label} has no sampled format");
+                println!("    {label} has no sampled format");
                 return Ok(());
             }
             error => return Err(error),
@@ -219,7 +279,7 @@ mod linux {
             })
             .map(|properties| properties.format.as_raw())
             .collect();
-        println!("  {label} sampled optimal 2D VkFormat IDs {optimal:?}");
+        println!("    {label} sampled optimal 2D VkFormat IDs {optimal:?}");
         Ok(())
     }
 }
