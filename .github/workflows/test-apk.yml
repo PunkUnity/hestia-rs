@@ -1,7 +1,7 @@
-# PunkUnity fork only: builds "Hestia RS (test)" from a test/* branch and
+# PunkUnity fork only: builds "Hestia Test" (com.punkunity.hestia.test) from a test/* branch and
 # puts it on the rolling "test-latest" release, so the phone always downloads
 # https://github.com/PunkUnity/hestia-rs/releases/download/test-latest/hestia-rs-test-arm64.apk
-# A test/baseline-* branch builds "Hestia RS (baseline)" instead, a third app
+# A test/baseline-* branch builds "Hestia Baseline" instead, a third app
 # for A/B runs, on its own "baseline-latest" release:
 # https://github.com/PunkUnity/hestia-rs/releases/download/baseline-latest/hestia-rs-baseline-arm64.apk
 name: Test APK
@@ -57,7 +57,7 @@ jobs:
         run: |
           v=$HESTIA_TEST_VARIANT
           tag=$v-latest
-          label="Hestia RS ($v)"
+          label="Hestia ${v^}"
           info=$(cat apks/hestia-rs-$v-arm64.txt)
           notes="$info"$'\n\n'"Built $(date -u '+%Y-%m-%d %H:%M UTC') from ${GITHUB_REF_NAME} (${GITHUB_SHA::7})."
           if gh release view "$tag" >/dev/null 2>&1; then

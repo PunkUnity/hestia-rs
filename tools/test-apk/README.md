@@ -1,6 +1,6 @@
 # Hestia RS test builds (PunkUnity fork)
 
-"Hestia RS (test)" is a separate app (`com.mroz59.hestia.rs.test`), so it installs next to the official nightly. Every build:
+"Hestia Test" is a separate app (`com.punkunity.hestia.test`), so it installs next to the official nightly. Every build:
 - is signed with `test.keystore` (password `android`, alias `androiddebugkey`), a throwaway key for this test app only;
 - has a higher version code than the last.
 
