@@ -97,3 +97,8 @@ opt-level = 3
 # and mouse-wheel fix; see third_party/i-slint-backend-android-activity.
 [patch.crates-io]
 i-slint-backend-android-activity = { path = "third_party/i-slint-backend-android-activity" }
+
+# cros-libva with a separate-layers DMA-BUF export, which the NVIDIA VA-API
+# driver requires; see third_party/cros-libva/PATCHES.md.
+[patch."https://github.com/chromeos/cros-libva"]
+cros-libva = { path = "third_party/cros-libva" }

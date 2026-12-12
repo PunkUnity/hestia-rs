@@ -157,6 +157,12 @@ pub trait FrameDecoder: Send {
 
     fn attach_stats(&mut self, _stats: Arc<DecodeStats>) {}
 
+    /// Called before each `decode_timed` with whether a newer frame is
+    /// already waiting in the queue. A decoder that copies its pictures out
+    /// may then decode this frame without copying its picture, which the
+    /// next one would replace before it was shown.
+    fn set_newer_frame_waiting(&mut self, _waiting: bool) {}
+
     fn attach_hdr_metadata(&mut self, _source: HdrMetadataSource) {}
 
     /// A failure that requesting a new keyframe cannot recover from.
@@ -274,6 +280,9 @@ pub struct DecodeStats {
     pub codec_input_timeouts: AtomicU64,
     pub codec_image_reader_full: AtomicU64,
     pub codec_output_superseded: AtomicU64,
+    /// Pictures decoded but not copied out, because a newer frame was
+    /// already waiting (see [`FrameDecoder::set_newer_frame_waiting`]).
+    pub copies_skipped: AtomicU64,
     #[cfg(target_os = "android")]
     pub direct_video: crate::direct_video::DirectVideoStats,
     pub receive_to_queue: LatencyHistogram,
@@ -281,17 +290,29 @@ pub struct DecodeStats {
     pub codec_feed: LatencyHistogram,
     pub codec: LatencyHistogram,
     pub frame_conversion: LatencyHistogram,
+    /// Parts of "codec output to frame ready" for decoders that copy
+    /// pictures out: reading the picture back from the decoder (image
+    /// create, read and map), then the CPU work on its planes: a copy into
+    /// the upload buffer, or colour conversion without the GPU renderer.
+    /// Neither includes the upload to the GPU.
+    pub picture_download: LatencyHistogram,
+    pub picture_copy: LatencyHistogram,
     pub recovery: RecoveryLatency,
 }
 
 impl DecodeStats {
-    pub fn latency_stages(&self) -> [(&'static str, &LatencyHistogram); 6] {
+    pub fn latency_stages(&self) -> [(&'static str, &LatencyHistogram); 8] {
         [
             ("first packet to decode queue", &self.receive_to_queue),
             ("decoder queue", &self.queue_wait),
             ("decoder worker to codec input", &self.codec_feed),
             ("codec input to output", &self.codec),
             ("codec output to frame ready", &self.frame_conversion),
+            (
+                "  of which: read back from the decoder (create, read, map)",
+                &self.picture_download,
+            ),
+            ("  of which: CPU plane copy or colour conversion", &self.picture_copy),
             ("IDR request to first decoded picture", &self.recovery.latency),
         ]
     }
@@ -607,7 +628,9 @@ fn decode_loop(
                 }
                 continue;
             }
+            let newer_waiting = !queue.frames.is_empty();
             drop(queue);
+            decoder.set_newer_frame_waiting(newer_waiting);
             let timing = FrameTiming::new(&frame, queued_at, started);
             let result = if decoder_generation != generation {
                 shared.stats.resets.fetch_add(1, Ordering::Relaxed);
@@ -826,6 +849,64 @@ mod tests {
         sink.cleanup();
         assert_eq!(stats.decoded.load(Ordering::Relaxed), 1);
         assert_eq!(stats.idle_output.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn tells_the_decoder_when_a_newer_frame_is_waiting() {
+        /// Holds the first frame until told to go, then records the flag
+        /// it was given for each frame.
+        struct Gated {
+            go: mpsc::Receiver<()>,
+            waiting: bool,
+            seen: Arc<Mutex<Vec<(u32, bool)>>>,
+        }
+
+        impl FrameDecoder for Gated {
+            fn name(&self) -> &'static str {
+                "gated"
+            }
+            fn supports(&self, _: VideoFormat) -> bool {
+                true
+            }
+            fn set_newer_frame_waiting(&mut self, waiting: bool) {
+                self.waiting = waiting;
+            }
+            fn decode(&mut self, frame: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
+                if frame.frame_number == 1 {
+                    self.go.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                self.seen.lock().unwrap().push((frame.frame_number, self.waiting));
+                out.reshape(1, 1);
+                Ok(true)
+            }
+        }
+
+        let (go, gate) = mpsc::channel();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (presented, pictures) = mpsc::channel();
+        let mut sink = DecodingSink::new(
+            Box::new(Gated {
+                go: gate,
+                waiting: false,
+                seen: seen.clone(),
+            }),
+            Box::new(move |f: &DecodedFrame| presented.send(f.frame_number).unwrap()),
+        );
+        sink.setup(H264, 1, 1, 60).unwrap();
+        sink.submit(frame(1, true));
+        // Frame 1 is held in the decoder; queue two behind it.
+        sink.submit(frame(2, false));
+        sink.submit(frame(3, false));
+        go.send(()).unwrap();
+        for _ in 0..3 {
+            pictures.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        sink.cleanup();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 3]);
+        // Frame 2 was decoded with frame 3 still queued; frame 3 had nothing behind it.
+        assert_eq!(seen[1], (2, true));
+        assert_eq!(seen[2], (3, false));
     }
 
     #[test]
