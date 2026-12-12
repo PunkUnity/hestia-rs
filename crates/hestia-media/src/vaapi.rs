@@ -554,8 +554,9 @@ struct Session {
     visible: Resolution,
     nv12: Option<libva::VAImageFormat>,
     ready: Vec<Output>,
-    /// How long the last read-back took: reading the picture from the
-    /// decoder, then handing its planes on.
+    /// How long the last read-back took: creating, reading and mapping the
+    /// image, then the CPU work on its planes (a plane copy, or colour
+    /// conversion without the GPU renderer).
     last_read_back: Option<(Duration, Duration)>,
 }
 
@@ -1069,11 +1070,13 @@ impl FrameDecoder for VaapiDecoder {
         }
         match catch_unwind(AssertUnwindSafe(|| self.present(picture, out))) {
             Ok(result) => {
+                // Taken whatever the result, so a failed read-back's timings
+                // are never recorded for a later picture.
+                let timings = self.session.as_mut().and_then(|s| s.last_read_back.take());
                 result?;
                 if self.mode != OutputMode::ZeroCopy {
                     self.last_copy = Some(timing.codec_output_at);
                 }
-                let timings = self.session.as_mut().and_then(|s| s.last_read_back.take());
                 if let (Some((read_back, copy)), Some(stats)) = (timings, &self.stats) {
                     stats.picture_download.record(read_back);
                     stats.picture_copy.record(copy);

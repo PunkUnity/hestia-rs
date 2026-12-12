@@ -52,11 +52,13 @@ pub(super) fn begin(title: &str, host_name: &str, device: &DeviceInfo) -> Shared
             device.platform
         ),
     );
-    // The screen's preferred mode (from its EDID on Linux), not the mode it
-    // runs in or the window's own rate.
+    // What the streaming presets start from: on Linux the largest connected
+    // screen's EDID preferred mode, on Android the current mode at its
+    // highest refresh, else the window size. Not the rate the stream is
+    // shown at, and not necessarily the screen the window is on.
     r.field(
         "Client",
-        "display (preferred mode)",
+        "display mode hint (for presets)",
         format!(
             "{}x{} @ {} Hz",
             device.display_width, device.display_height, device.refresh_rate

@@ -291,8 +291,10 @@ pub struct DecodeStats {
     pub codec: LatencyHistogram,
     pub frame_conversion: LatencyHistogram,
     /// Parts of "codec output to frame ready" for decoders that copy
-    /// pictures out: reading the picture back from the decoder, then
-    /// copying it into the buffer that goes to the GPU.
+    /// pictures out: reading the picture back from the decoder (image
+    /// create, read and map), then the CPU work on its planes: a copy into
+    /// the upload buffer, or colour conversion without the GPU renderer.
+    /// Neither includes the upload to the GPU.
     pub picture_download: LatencyHistogram,
     pub picture_copy: LatencyHistogram,
     pub recovery: RecoveryLatency,
@@ -306,8 +308,11 @@ impl DecodeStats {
             ("decoder worker to codec input", &self.codec_feed),
             ("codec input to output", &self.codec),
             ("codec output to frame ready", &self.frame_conversion),
-            ("  of which: read back from the decoder", &self.picture_download),
-            ("  of which: copy into the upload buffer", &self.picture_copy),
+            (
+                "  of which: read back from the decoder (create, read, map)",
+                &self.picture_download,
+            ),
+            ("  of which: CPU plane copy or colour conversion", &self.picture_copy),
             ("IDR request to first decoded picture", &self.recovery.latency),
         ]
     }
