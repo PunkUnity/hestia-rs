@@ -248,13 +248,18 @@ pub fn network_hint(error: &str) -> Option<&'static str> {
     let e = error.to_ascii_lowercase();
     if e.contains("timed out") {
         Some(
-            "No answer from the host. Check that this device is on the host's network, and that the \
-             host's firewall lets Hermes in (TCP 47984, 47989, 47990, 48010; UDP 47998-48000).",
+            "No answer from the host. At home, check that this device is on the host's network. Away \
+             from home, use a VPN to the host or its public address with Hermes UPnP or a router port \
+             forward. Either way, the host's firewall must let Hermes in (TCP 47984, 47989, 47990, \
+             48010; UDP 47998-48002).",
         )
     } else if e.contains("connection refused") {
         Some("The host is reachable but nothing answered on that port. Is Hermes running?")
     } else if e.contains("unreachable") || e.contains("no route") {
-        Some("This device has no route to the host. Check the address and that you're on the host's network.")
+        Some(
+            "This device has no route to the host. Check the address. Away from home, a home network \
+             address only works over a VPN to the host.",
+        )
     } else {
         None
     }
@@ -267,7 +272,7 @@ mod tests {
     #[test]
     fn network_hints() {
         let timeout = "network error: 192.168.1.205:47989: connection timed out";
-        assert!(network_hint(timeout).is_some_and(|h| h.contains("firewall")));
+        assert!(network_hint(timeout).is_some_and(|h| h.contains("firewall") && h.contains("port forward")));
         assert!(
             network_hint("network error: Connection refused (os error 111)")
                 .is_some_and(|h| h.contains("Hermes running"))

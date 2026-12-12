@@ -546,7 +546,7 @@ impl LaunchedSession {
         let mut session_url = SessionUrl::parse(&self.response.session_url, &self.host.address)
             .map_err(|e| CoreError::Invalid(format!("bad session URL {:?}: {e}", self.response.session_url)))?;
         if let Some(peer) = self.response.authenticated_peer {
-            session_url.use_authenticated_peer(&self.host.address, peer);
+            session_url.use_authenticated_peer(peer);
         }
         let remote_ip = session_url.host.parse::<std::net::IpAddr>().ok().or_else(|| {
             use std::net::ToSocketAddrs;
@@ -1727,7 +1727,23 @@ impl HestiaClient {
 
 /// Adds the stream parameters a session asked for to a report.
 pub fn add_stream_config_to_report(c: &hestia_stream::StreamConfig, decoder: &str, r: &mut report::StreamReport) {
-    r.field("Stream", "RTSP", &c.session_url.raw);
+    // The address actually dialed, then the host's URL, which can name its
+    // private address behind a port forward.
+    let url = &c.session_url;
+    let target = if url.host.contains(':') {
+        format!("[{}]:{}", url.host, url.port)
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    r.field(
+        "Stream",
+        "RTSP",
+        if url.raw.is_empty() {
+            target
+        } else {
+            format!("{target} (host sent {})", url.raw)
+        },
+    );
     r.field("Stream", "decoder", decoder);
     r.field("Stream", "offered formats", format!("{:?}", c.video_formats));
     r.field("Stream", "packet size", c.packet_size);
@@ -1975,6 +1991,29 @@ mod tests {
         );
 
         assert!(session("", CodecPreference::Auto).stream_config(&[HEVC10]).is_err());
+    }
+
+    #[test]
+    fn stream_through_a_port_forward_uses_the_address_that_answered() {
+        // Through a port forward, the host reports its private LAN address.
+        let mut s = session("rtspenc://192.168.1.20:48010", CodecPreference::Auto);
+        s.host.address = "203.0.113.9".into();
+        s.response.authenticated_peer = Some("203.0.113.9:47984".parse().unwrap());
+        let c = s.stream_config(&[H264]).unwrap();
+        assert_eq!(
+            (c.session_url.host.as_str(), c.session_url.port),
+            ("203.0.113.9", 48010)
+        );
+        assert!(c.session_url.encrypted);
+        assert!(c.streaming_remotely);
+        let mut r = report::StreamReport::new("Desktop", 0);
+        add_stream_config_to_report(&c, "test", &mut r);
+        assert!(
+            r.render()
+                .contains("203.0.113.9:48010 (host sent rtspenc://192.168.1.20:48010)"),
+            "{}",
+            r.render()
+        );
     }
 }
 
