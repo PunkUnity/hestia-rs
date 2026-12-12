@@ -766,6 +766,19 @@ pub struct VaapiDecoder {
     session: Option<Session>,
     mode: OutputMode,
     failed: Option<String>,
+    /// Pictures are always read back, never handed over as DMA-BUFs (see
+    /// [`copies_only`]).
+    copy_only: bool,
+}
+
+/// Whether a driver's pictures must be read back rather than shown from
+/// their DMA-BUFs. The NVIDIA VA-API driver (nvidia-vaapi-driver) ignores
+/// imported memory before 0.0.18 and decodes into memory of its own, so the
+/// DMA-BUFs never get the picture; later versions can still show a picture
+/// before its copy has finished (nvidia-vaapi-driver#482). Reading back
+/// from the decoded surface is right with every version.
+fn copies_only(vendor: &str) -> bool {
+    vendor.contains("NVDEC")
 }
 
 // SAFETY: the only non-`Send` state is `session` (libva objects counted with
@@ -778,7 +791,15 @@ unsafe impl Send for VaapiDecoder {}
 
 impl VaapiDecoder {
     fn new(node: PathBuf, caps: Capabilities, colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Self {
+        let copy_only = copies_only(&caps.vendor);
+        if copy_only {
+            info!(
+                "VA-API ({}): pictures are copied, not shown from their DMA-BUFs",
+                caps.vendor
+            );
+        }
         Self {
+            copy_only,
             node,
             vendor: caps.vendor,
             codecs: caps.codecs,
@@ -862,7 +883,7 @@ impl VaapiDecoder {
         let (width, height) = (frame.visible.width, frame.visible.height);
         let colorimetry = self.colorimetry;
         let gpu = self.output.as_ref();
-        if gpu.is_some_and(|gpu| gpu.dmabuf()) {
+        if !self.copy_only && gpu.is_some_and(|gpu| gpu.dmabuf()) {
             out.width = width;
             out.height = height;
             out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(frame.dmabuf(colorimetry)));
@@ -1005,6 +1026,18 @@ impl FrameDecoder for VaapiDecoder {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn nvidia_driver_pictures_are_copied() {
+        assert!(super::copies_only("VA-API NVDEC driver [direct backend]"));
+        assert!(!super::copies_only(
+            "Mesa Gallium driver 25.2.0 for AMD Radeon RX 9070 XT"
+        ));
+        assert!(!super::copies_only(
+            "Intel iHD driver for Intel(R) Gen Graphics - 25.2.0"
+        ));
+    }
+
     use super::*;
 
     fn layer(drm_format: u32, planes: &[(u8, u32, u32)]) -> DrmPrimeSurfaceDescriptorLayer {
