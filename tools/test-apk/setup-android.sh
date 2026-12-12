@@ -13,7 +13,9 @@ if [ ! -x cmdline-tools/latest/bin/sdkmanager ]; then
     rm -rf tmp && unzip -q cmdline.zip -d tmp && mkdir -p cmdline-tools && rm -rf cmdline-tools/latest
     mv tmp/cmdline-tools cmdline-tools/latest && rm -rf tmp cmdline.zip
 fi
-yes | cmdline-tools/latest/bin/sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null
+# Newer command-line tools accept licenses on their own and may exit
+# non-zero here; the install below fails if a license is still missing.
+yes | cmdline-tools/latest/bin/sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
 cmdline-tools/latest/bin/sdkmanager --sdk_root="$ANDROID_HOME" \
     "platforms;android-34" "build-tools;34.0.0" "ndk;30.0.16248370"
 rustup target add aarch64-linux-android
