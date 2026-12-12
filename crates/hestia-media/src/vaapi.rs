@@ -39,7 +39,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::ThreadId;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cros_codecs::backend::vaapi::decoder::{VaapiBackend, VaapiDecodedHandle};
 use cros_codecs::decoder::stateless::av1::Av1;
@@ -772,7 +772,22 @@ pub struct VaapiDecoder {
     /// A newer frame is already queued (see
     /// [`FrameDecoder::set_newer_frame_waiting`]).
     newer_waiting: bool,
+    /// When a picture last left by a copy. A copy is skipped only within
+    /// [`MAX_SKIPPED_COPIES`] of it, so a queue that never empties still
+    /// shows pictures.
+    last_copy: Option<Instant>,
     stats: Option<Arc<DecodeStats>>,
+}
+
+/// Longest time pictures may go uncopied because newer frames are waiting:
+/// about three refreshes of a 60 Hz display.
+const MAX_SKIPPED_COPIES: Duration = Duration::from_millis(50);
+
+/// Whether to skip copying a picture decoded at `now`: only while a newer
+/// frame is waiting and a picture was copied within [`MAX_SKIPPED_COPIES`].
+/// The first picture, and the first after a reset, is always copied.
+fn skip_copy(newer_waiting: bool, last_copy: Option<Instant>, now: Instant) -> bool {
+    newer_waiting && last_copy.is_some_and(|at| now.saturating_duration_since(at) < MAX_SKIPPED_COPIES)
 }
 
 /// Whether a driver's pictures must be read back rather than shown from
@@ -805,6 +820,7 @@ impl VaapiDecoder {
         Self {
             copy_only,
             newer_waiting: false,
+            last_copy: None,
             stats: None,
             node,
             vendor: caps.vendor,
@@ -981,6 +997,8 @@ impl FrameDecoder for VaapiDecoder {
     }
 
     fn reset(&mut self) -> Result<(), String> {
+        // The first picture after a reset is always shown.
+        self.last_copy = None;
         let Some(session) = self.session_on_this_thread() else {
             return Ok(());
         };
@@ -1029,7 +1047,7 @@ impl FrameDecoder for VaapiDecoder {
             return Ok(None);
         };
         timing.codec_output_at = Instant::now();
-        if self.newer_waiting && self.copies() {
+        if self.copies() && skip_copy(self.newer_waiting, self.last_copy, timing.codec_output_at) {
             // The next frame's picture would replace this one before it was
             // shown. The copy costs more than decoding at high resolutions,
             // so skipping it lets a slow copy fall behind by whole pictures
@@ -1041,7 +1059,12 @@ impl FrameDecoder for VaapiDecoder {
             return Ok(None);
         }
         match catch_unwind(AssertUnwindSafe(|| self.present(picture, out))) {
-            Ok(result) => result?,
+            Ok(result) => {
+                result?;
+                if self.mode != OutputMode::ZeroCopy {
+                    self.last_copy = Some(timing.codec_output_at);
+                }
+            }
             Err(panic) => {
                 self.fail(format!(
                     "VA-API panicked reading a picture: {}",
@@ -1056,6 +1079,23 @@ impl FrameDecoder for VaapiDecoder {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn skipped_copies_are_bounded() {
+        use super::{MAX_SKIPPED_COPIES, skip_copy};
+        let now = Instant::now();
+        let recent = now - Duration::from_millis(10);
+        let stale = now - MAX_SKIPPED_COPIES;
+        // Nothing waiting: always copy.
+        assert!(!skip_copy(false, Some(recent), now));
+        // A newer frame is waiting and a picture went out recently: skip.
+        assert!(skip_copy(true, Some(recent), now));
+        // The queue never emptied for too long: copy anyway.
+        assert!(!skip_copy(true, Some(stale), now));
+        // First picture, or the first after a reset: copy.
+        assert!(!skip_copy(true, None, now));
+    }
 
     #[test]
     fn nvidia_driver_pictures_are_copied() {
