@@ -32,6 +32,13 @@ pub trait SurfaceMemoryDescriptor {
     /// The returned object, if any, is the descriptor pointed to by the attributes. The caller
     /// must keep it around and unmoved until `vaCreateSurfaces` has returned.
     fn add_attrs(&mut self, attrs: &mut Vec<bindings::VASurfaceAttrib>) -> Option<Box<dyn Any>>;
+
+    /// Whether dropping a surface with this descriptor destroys the VA surface. A descriptor
+    /// for a surface that something else keeps alive (see [`Surface::from_raw_parts`]) returns
+    /// false.
+    fn destroy_on_drop(&self) -> bool {
+        true
+    }
 }
 
 /// VA memory types, aka `VA_SURFACE_ATTRIB_MEM_TYPE_*`.
@@ -74,6 +81,11 @@ pub trait ExternalBufferDescriptor {
     /// Returns the `Self::DescriptorAttribute` instance allowing this memory to be imported
     /// into VAAPI.
     fn va_surface_attribute(&mut self) -> Self::DescriptorAttribute;
+
+    /// See [`SurfaceMemoryDescriptor::destroy_on_drop`].
+    fn destroy_on_drop(&self) -> bool {
+        true
+    }
 }
 
 impl<T> SurfaceMemoryDescriptor for T
@@ -92,6 +104,10 @@ where
         ));
 
         Some(desc)
+    }
+
+    fn destroy_on_drop(&self) -> bool {
+        ExternalBufferDescriptor::destroy_on_drop(self)
     }
 }
 
@@ -250,6 +266,30 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
         }
 
         Ok(surfaces)
+    }
+
+    /// Wraps an existing VA surface of `display`.
+    ///
+    /// # Safety
+    ///
+    /// `id` must name a valid surface of `display` of `width` x `height`. If
+    /// `descriptor.destroy_on_drop()` is false, the surface must stay valid as long as the
+    /// returned object exists (the descriptor can hold whatever keeps it alive); otherwise the
+    /// returned object owns it and destroys it when dropped.
+    pub unsafe fn from_raw_parts(
+        display: Rc<Display>,
+        id: bindings::VASurfaceID,
+        descriptor: D,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            display,
+            id,
+            descriptor,
+            width,
+            height,
+        }
     }
 
     pub(crate) fn display(&self) -> &Rc<Display> {
@@ -432,6 +472,9 @@ impl<D: SurfaceMemoryDescriptor> AsMut<D> for Surface<D> {
 
 impl<D: SurfaceMemoryDescriptor> Drop for Surface<D> {
     fn drop(&mut self) {
+        if !self.descriptor.destroy_on_drop() {
+            return;
+        }
         // Safe because `self` represents a valid VASurface.
         unsafe { bindings::vaDestroySurfaces(self.display.handle(), &mut self.id, 1) };
     }

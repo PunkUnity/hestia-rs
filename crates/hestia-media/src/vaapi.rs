@@ -31,6 +31,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,19 @@ const DRM_FORMAT_RG88: u32 = u32::from_le_bytes(*b"RG88");
 /// for the renderer, one being drawn, one the renderer keeps until the next
 /// draw has replaced it.
 const EXTRA_FRAMES: usize = 4;
+
+thread_local! {
+    /// The VA surface each frame memory is decoded through, by
+    /// `FrameMemory::buffer_id`, on the decoder thread (see
+    /// [`FrameMemory::shared_surface`]).
+    static IMPORTED: RefCell<HashMap<u64, Rc<Surface<VaImport>>>> = RefCell::new(HashMap::new());
+}
+
+/// Forgets the shared surfaces of earlier allocations. Pictures that still
+/// use one keep it alive until they are dropped.
+fn forget_imported_surfaces() {
+    IMPORTED.with(|imported| imported.borrow_mut().clear());
+}
 
 /// How often one access unit may stop for decoder events (a format change,
 /// a resolution change flush) before the decoder counts as stuck.
@@ -163,7 +177,35 @@ impl FrameMemory {
         })
     }
 
-    /// A new VA surface over this memory (what cros-codecs decodes into).
+    /// The VA surface cros-codecs decodes into: imported the first time, the
+    /// same surface after that. The NVIDIA VA-API driver's releases (through
+    /// 0.0.15) give each new surface one of the decoder's 32 picture slots
+    /// and never hand it back, so a surface imported anew for every picture
+    /// failed every decode after about 31 pictures
+    /// (`VA_STATUS_ERROR_MAX_NUM_EXCEEDED`).
+    fn shared_surface(self: &Arc<Self>, display: &Rc<Display>) -> Result<Surface<VaImport>, String> {
+        let owner = IMPORTED.with(|imported| -> Result<_, String> {
+            if let Some(owner) = imported.borrow().get(&self.buffer_id) {
+                return Ok(owner.clone());
+            }
+            let owner = Rc::new(self.import(display)?);
+            imported.borrow_mut().insert(self.buffer_id, owner.clone());
+            Ok(owner)
+        })?;
+        let (width, height) = owner.size();
+        let id = owner.id();
+        let descriptor = VaImport {
+            fds: Vec::new(),
+            memory: self.clone(),
+            shared: Some(owner),
+        };
+        // SAFETY: `id` is a surface of `display` of this size; the descriptor
+        // holds its owner, so it outlives this handle, which doesn't destroy
+        // it (`destroy_on_drop` is false with `shared`).
+        Ok(unsafe { Surface::from_raw_parts(display.clone(), id, descriptor, width, height) })
+    }
+
+    /// A new VA surface over this memory.
     fn import(self: &Arc<Self>, display: &Rc<Display>) -> Result<Surface<VaImport>, String> {
         let fds = self
             .objects
@@ -174,6 +216,7 @@ impl FrameMemory {
         let import = VaImport {
             fds,
             memory: self.clone(),
+            shared: None,
         };
         let mut surfaces = display
             .create_surfaces(
@@ -230,14 +273,22 @@ fn nv12_planes(layers: &[DrmPrimeSurfaceDescriptorLayer]) -> Result<Vec<PlaneLay
 
 /// The DRM PRIME descriptor libva imports a [`FrameMemory`] from.
 struct VaImport {
-    /// Duplicates of the memory's DMA-BUFs, owned by the surface.
+    /// Duplicates of the memory's DMA-BUFs, owned by the surface (none for a
+    /// shared surface's handle: the owner has them).
     fds: Vec<OwnedFd>,
     memory: Arc<FrameMemory>,
+    /// For a handle on a shared surface (see [`FrameMemory::shared_surface`]),
+    /// the surface that owns it, kept alive while the handle is in use.
+    shared: Option<Rc<Surface<VaImport>>>,
 }
 
 impl ExternalBufferDescriptor for VaImport {
     const MEMORY_TYPE: MemoryType = MemoryType::DrmPrime2;
     type DescriptorAttribute = VADRMPRIMESurfaceDescriptor;
+
+    fn destroy_on_drop(&self) -> bool {
+        self.shared.is_none()
+    }
 
     fn va_surface_attribute(&mut self) -> VADRMPRIMESurfaceDescriptor {
         let memory = &self.memory;
@@ -372,7 +423,7 @@ impl VideoFrame for VaFrame {
     }
 
     fn to_native_handle(&self, display: &Rc<Display>) -> Result<Self::NativeHandle, String> {
-        self.memory.import(display)
+        self.memory.shared_surface(display)
     }
 }
 
@@ -505,6 +556,12 @@ struct Session {
     ready: Vec<Output>,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        forget_imported_surfaces();
+    }
+}
+
 impl Session {
     fn open(node: &Path, codec: VideoCodec) -> Result<Self, String> {
         let display = Display::open_drm_display(node).map_err(|e| e.to_string())?;
@@ -624,6 +681,7 @@ impl Session {
             )
             .map_err(|e| format!("allocating {count} {}x{} surfaces: {e}", coded.width, coded.height))?;
         self.generation += 1;
+        forget_imported_surfaces();
         let pool = Arc::new(FramePool::default());
         for surface in &surfaces {
             pool.put(Arc::new(FrameMemory::export(surface, self.generation)?));
