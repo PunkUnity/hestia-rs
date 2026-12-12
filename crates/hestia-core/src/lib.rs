@@ -689,6 +689,17 @@ pub struct HestiaClient {
     identity: Arc<ClientIdentity>,
     hosts: Mutex<Vec<HostRecord>>,
     settings: Mutex<StreamSettings>,
+    startup_notices: Vec<String>,
+}
+
+const IDENTITY_REPLACED: &str = "This device's identity was damaged and has been replaced. Pair with your hosts again.";
+const HOSTS_REPLACED: &str = "The saved host list was damaged and has been cleared. Add your hosts again.";
+
+/// Moves a damaged state file aside (see [`Store::quarantine`]) and logs it.
+fn set_aside_corrupt(store: &Store, name: &str, error: &dyn std::fmt::Display) -> std::io::Result<()> {
+    let aside = store.quarantine(name)?;
+    warn!("{name} could not be read ({error}); moved it to {}", aside.display());
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -703,8 +714,33 @@ impl HestiaClient {
     /// identity on first run, which takes a moment.
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self> {
         let store = Store::open(data_dir)?;
-        let identity = match store.load_identity()? {
-            Some(saved) => ClientIdentity::from_pem(&saved.unique_id, &saved.certificate_pem, &saved.private_key_pem)?,
+        let mut startup_notices = Vec::new();
+        // A damaged file (an unclean shutdown, a full disk) is moved aside
+        // rather than stopping the app from starting.
+        let saved = match store.load_identity() {
+            Ok(saved) => saved,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                set_aside_corrupt(&store, "identity.json", &e)?;
+                startup_notices.push(IDENTITY_REPLACED.to_owned());
+                None
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let restored = match saved {
+            Some(saved) => {
+                match ClientIdentity::from_pem(&saved.unique_id, &saved.certificate_pem, &saved.private_key_pem) {
+                    Ok(identity) => Some(identity),
+                    Err(e) => {
+                        set_aside_corrupt(&store, "identity.json", &e)?;
+                        startup_notices.push(IDENTITY_REPLACED.to_owned());
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let identity = match restored {
+            Some(identity) => identity,
             None => {
                 info!("generating a new client identity");
                 let identity = ClientIdentity::generate()?;
@@ -716,7 +752,15 @@ impl HestiaClient {
                 identity
             }
         };
-        let mut hosts = store.load_hosts()?;
+        let mut hosts = match store.load_hosts() {
+            Ok(hosts) => hosts,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                set_aside_corrupt(&store, "hosts.json", &e)?;
+                startup_notices.push(HOSTS_REPLACED.to_owned());
+                Vec::new()
+            }
+            Err(e) => return Err(e.into()),
+        };
         let settings = store.load_settings().unwrap_or_else(|e| {
             warn!("ignoring unreadable settings: {e}");
             StreamSettings::default()
@@ -727,7 +771,14 @@ impl HestiaClient {
             identity: Arc::new(identity),
             hosts: Mutex::new(hosts),
             settings: Mutex::new(settings),
+            startup_notices,
         })
+    }
+
+    /// What [`HestiaClient::open`] had to repair, worded for the user: a
+    /// damaged identity or host list it moved aside. Empty normally.
+    pub fn startup_notices(&self) -> &[String] {
+        &self.startup_notices
     }
 
     pub fn identity(&self) -> &ClientIdentity {
@@ -1989,6 +2040,52 @@ mod host_records {
         adopt_legacy_profiles(&store, &mut hosts);
         assert!(hosts[0].profiles.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_host_list_is_set_aside_instead_of_failing_to_start() {
+        let dir = test_dir("corrupt-hosts");
+        let id = HestiaClient::open(&dir).unwrap().identity().unique_id().to_owned();
+        // Zero-length, as an unclean shutdown can leave it.
+        std::fs::write(dir.join("hosts.json"), b"").unwrap();
+        let client = HestiaClient::open(&dir).unwrap();
+        assert!(client.hosts().is_empty());
+        assert_eq!(client.identity().unique_id(), id);
+        assert_eq!(client.startup_notices(), [HOSTS_REPLACED]);
+        assert!(!dir.join("hosts.json").exists());
+        let aside: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("hosts.json.corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        // Clean on the next start.
+        assert!(HestiaClient::open(&dir).unwrap().startup_notices().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_identity_is_replaced_and_says_so() {
+        for (name, damage) in [
+            ("corrupt-identity-json", &b"{\"unique_id\": \"0123"[..]),
+            (
+                "corrupt-identity-pem",
+                &br#"{"unique_id":"0123456789ABCDEF","certificate_pem":"junk","private_key_pem":"junk"}"#[..],
+            ),
+        ] {
+            let dir = test_dir(name);
+            let old = HestiaClient::open(&dir).unwrap().identity().unique_id().to_owned();
+            assert!(HestiaClient::open(&dir).unwrap().startup_notices().is_empty());
+            std::fs::write(dir.join("identity.json"), damage).unwrap();
+            let client = HestiaClient::open(&dir).unwrap();
+            assert_ne!(client.identity().unique_id(), old);
+            assert_eq!(client.startup_notices(), [IDENTITY_REPLACED]);
+            // The new identity was saved and loads back.
+            let again = HestiaClient::open(&dir).unwrap();
+            assert_eq!(again.identity().unique_id(), client.identity().unique_id());
+            assert!(again.startup_notices().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
