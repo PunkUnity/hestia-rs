@@ -30,6 +30,8 @@
 //! and never leaves it (see the `Send` impl).
 
 use std::any::Any;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -39,15 +41,15 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::ThreadId;
 use std::time::Instant;
 
-use cros_codecs::backend::vaapi::decoder::VaapiBackend;
+use cros_codecs::backend::vaapi::decoder::{VaapiBackend, VaapiDecodedHandle};
 use cros_codecs::decoder::stateless::av1::Av1;
 use cros_codecs::decoder::stateless::h264::H264;
 use cros_codecs::decoder::stateless::h265::H265;
 use cros_codecs::decoder::stateless::{DecodeError, StatelessDecoder, StatelessVideoDecoder};
 use cros_codecs::decoder::{DecodedHandle, DecoderEvent};
 use cros_codecs::libva::{
-    self, Display, ExternalBufferDescriptor, MemoryType, Surface, UsageHint, VADRMPRIMESurfaceDescriptor,
-    VADRMPRIMESurfaceDescriptorLayer, VADRMPRIMESurfaceDescriptorObject,
+    self, Display, DrmPrimeSurfaceDescriptorLayer, ExternalBufferDescriptor, MemoryType, Surface, UsageHint,
+    VADRMPRIMESurfaceDescriptor, VADRMPRIMESurfaceDescriptorLayer, VADRMPRIMESurfaceDescriptorObject,
 };
 use cros_codecs::video_frame::{ReadMapping, VideoFrame, WriteMapping};
 use cros_codecs::{BlockingMode, Fourcc, Resolution};
@@ -61,11 +63,28 @@ use crate::video_decoder::DecoderChoice;
 
 /// `DRM_FORMAT_NV12` (the same code as `VA_FOURCC_NV12`).
 const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+/// The single-plane layers of a one-layer-per-plane NV12 export.
+const DRM_FORMAT_R8: u32 = u32::from_le_bytes(*b"R8  ");
+const DRM_FORMAT_GR88: u32 = u32::from_le_bytes(*b"GR88");
+const DRM_FORMAT_RG88: u32 = u32::from_le_bytes(*b"RG88");
 
 /// Frames beyond the codec's minimum: one being decoded into, one waiting
 /// for the renderer, one being drawn, one the renderer keeps until the next
 /// draw has replaced it.
 const EXTRA_FRAMES: usize = 4;
+
+thread_local! {
+    /// The VA surface each frame memory is decoded through, by
+    /// `FrameMemory::buffer_id`, on the decoder thread (see
+    /// [`FrameMemory::shared_surface`]).
+    static IMPORTED: RefCell<HashMap<u64, Rc<Surface<VaImport>>>> = RefCell::new(HashMap::new());
+}
+
+/// Forgets the shared surfaces of earlier allocations. Pictures that still
+/// use one keep it alive until they are dropped.
+fn forget_imported_surfaces() {
+    IMPORTED.with(|imported| imported.borrow_mut().clear());
+}
 
 /// How often one access unit may stop for decoder events (a format change,
 /// a resolution change flush) before the decoder counts as stuck.
@@ -115,8 +134,6 @@ struct PlaneLayout {
 /// A driver-allocated NV12 surface, exported as DMA-BUFs.
 #[derive(Debug)]
 struct FrameMemory {
-    /// The surface it was exported from, in `Session::surfaces`.
-    index: usize,
     /// The session allocation it belongs to.
     generation: u64,
     buffer_id: u64,
@@ -129,35 +146,22 @@ struct FrameMemory {
 }
 
 impl FrameMemory {
-    fn export(surface: &Surface<()>, index: usize, generation: u64) -> Result<Self, String> {
-        let desc = surface
-            .export_prime()
-            .map_err(|e| format!("exporting a surface as DMA-BUF: {e}"))?;
-        let [layer] = &desc.layers[..] else {
-            return Err(format!(
-                "exported surface has {} layers, expected one",
-                desc.layers.len()
-            ));
+    fn export(surface: &Surface<()>, generation: u64) -> Result<Self, String> {
+        // One NV12 layer first; the NVIDIA VA-API driver refuses that and
+        // only exports one layer per plane.
+        let desc = match surface.export_prime() {
+            Ok(desc) => desc,
+            Err(composed) => surface.export_prime_separate_layers().map_err(|separate| {
+                format!(
+                    "exporting a surface as DMA-BUF: {composed} (as one layer), {separate} (as one layer per plane)"
+                )
+            })?,
         };
-        let num_planes = layer.num_planes as usize;
-        if layer.drm_format != DRM_FORMAT_NV12 || !matches!(num_planes, 2 | 4) {
-            return Err(format!(
-                "exported surface is {:?} with {num_planes} planes, expected NV12",
-                Fourcc::from(layer.drm_format)
-            ));
-        }
-        let planes: Vec<PlaneLayout> = (0..num_planes)
-            .map(|i| PlaneLayout {
-                object: usize::from(layer.object_index[i]),
-                offset: layer.offset[i],
-                pitch: layer.pitch[i],
-            })
-            .collect();
+        let planes = nv12_planes(&desc.layers)?;
         if planes.iter().any(|p| p.object >= desc.objects.len()) || desc.objects.len() > 4 {
             return Err("exported surface names a missing memory object".into());
         }
         Ok(Self {
-            index,
             generation,
             buffer_id: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
             objects: desc
@@ -173,7 +177,35 @@ impl FrameMemory {
         })
     }
 
-    /// A new VA surface over this memory (what cros-codecs decodes into).
+    /// The VA surface cros-codecs decodes into: imported the first time, the
+    /// same surface after that. The NVIDIA VA-API driver's releases (through
+    /// 0.0.15) give each new surface one of the decoder's 32 picture slots
+    /// and never hand it back, so a surface imported anew for every picture
+    /// failed every decode after about 31 pictures
+    /// (`VA_STATUS_ERROR_MAX_NUM_EXCEEDED`).
+    fn shared_surface(self: &Arc<Self>, display: &Rc<Display>) -> Result<Surface<VaImport>, String> {
+        let owner = IMPORTED.with(|imported| -> Result<_, String> {
+            if let Some(owner) = imported.borrow().get(&self.buffer_id) {
+                return Ok(owner.clone());
+            }
+            let owner = Rc::new(self.import(display)?);
+            imported.borrow_mut().insert(self.buffer_id, owner.clone());
+            Ok(owner)
+        })?;
+        let (width, height) = owner.size();
+        let id = owner.id();
+        let descriptor = VaImport {
+            fds: Vec::new(),
+            memory: self.clone(),
+            shared: Some(owner),
+        };
+        // SAFETY: `id` is a surface of `display` of this size; the descriptor
+        // holds its owner, so it outlives this handle, which doesn't destroy
+        // it (`destroy_on_drop` is false with `shared`).
+        Ok(unsafe { Surface::from_raw_parts(display.clone(), id, descriptor, width, height) })
+    }
+
+    /// A new VA surface over this memory.
     fn import(self: &Arc<Self>, display: &Rc<Display>) -> Result<Surface<VaImport>, String> {
         let fds = self
             .objects
@@ -184,6 +216,7 @@ impl FrameMemory {
         let import = VaImport {
             fds,
             memory: self.clone(),
+            shared: None,
         };
         let mut surfaces = display
             .create_surfaces(
@@ -201,16 +234,61 @@ impl FrameMemory {
     }
 }
 
+/// Where Y and UV lie in an exported NV12 surface, then their compression
+/// planes if the driver compresses. Takes one NV12 layer, or the
+/// one-layer-per-plane form: an R8 layer for Y and a GR88 (or RG88) layer
+/// for UV, each with the same number of planes.
+fn nv12_planes(layers: &[DrmPrimeSurfaceDescriptorLayer]) -> Result<Vec<PlaneLayout>, String> {
+    let plane = |layer: &DrmPrimeSurfaceDescriptorLayer, i: usize| PlaneLayout {
+        object: usize::from(layer.object_index[i]),
+        offset: layer.offset[i],
+        pitch: layer.pitch[i],
+    };
+    match layers {
+        [layer] if layer.drm_format == DRM_FORMAT_NV12 && matches!(layer.num_planes, 2 | 4) => {
+            Ok((0..layer.num_planes as usize).map(|i| plane(layer, i)).collect())
+        }
+        [y, uv]
+            if y.drm_format == DRM_FORMAT_R8
+                && matches!(uv.drm_format, DRM_FORMAT_GR88 | DRM_FORMAT_RG88)
+                && matches!(y.num_planes, 1 | 2)
+                && uv.num_planes == y.num_planes =>
+        {
+            let mut planes = vec![plane(y, 0), plane(uv, 0)];
+            if y.num_planes == 2 {
+                planes.extend([plane(y, 1), plane(uv, 1)]);
+            }
+            Ok(planes)
+        }
+        _ => Err(format!(
+            "exported surface is {}, expected NV12",
+            layers
+                .iter()
+                .map(|l| format!("{:?} with {} planes", Fourcc::from(l.drm_format), l.num_planes))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        )),
+    }
+}
+
 /// The DRM PRIME descriptor libva imports a [`FrameMemory`] from.
 struct VaImport {
-    /// Duplicates of the memory's DMA-BUFs, owned by the surface.
+    /// Duplicates of the memory's DMA-BUFs, owned by the surface (none for a
+    /// shared surface's handle: the owner has them).
     fds: Vec<OwnedFd>,
     memory: Arc<FrameMemory>,
+    /// For a handle on a shared surface (see [`FrameMemory::shared_surface`]),
+    /// the surface that owns it, kept alive while the handle is in use.
+    shared: Option<Rc<Surface<VaImport>>>,
 }
 
 impl ExternalBufferDescriptor for VaImport {
     const MEMORY_TYPE: MemoryType = MemoryType::DrmPrime2;
     type DescriptorAttribute = VADRMPRIMESurfaceDescriptor;
+
+    fn destroy_on_drop(&self) -> bool {
+        self.shared.is_none()
+    }
 
     fn va_surface_attribute(&mut self) -> VADRMPRIMESurfaceDescriptor {
         let memory = &self.memory;
@@ -345,7 +423,7 @@ impl VideoFrame for VaFrame {
     }
 
     fn to_native_handle(&self, display: &Rc<Display>) -> Result<Self::NativeHandle, String> {
-        self.memory.import(display)
+        self.memory.shared_surface(display)
     }
 }
 
@@ -397,7 +475,7 @@ impl Capabilities {
                 vec![()],
             )
             .map_err(|e| format!("{vendor}: creating a surface: {e}"))?;
-        let memory = Arc::new(FrameMemory::export(&surfaces[0], 0, 0).map_err(|e| format!("{vendor}: {e}"))?);
+        let memory = Arc::new(FrameMemory::export(&surfaces[0], 0).map_err(|e| format!("{vendor}: {e}"))?);
         memory.import(&display).map_err(|e| format!("{vendor}: {e}"))?;
         Ok(Self { vendor, codecs })
     }
@@ -452,6 +530,8 @@ macro_rules! with_decoder {
 /// A decoded picture, ready.
 struct Output {
     frame: Arc<VaFrame>,
+    /// The decoder's handle on it, holding the surface it was decoded into.
+    handle: Rc<RefCell<VaapiDecodedHandle<VaFrame>>>,
 }
 
 enum Event {
@@ -465,8 +545,8 @@ struct Session {
     display: Rc<Display>,
     codec: Codec,
     pool: Arc<FramePool>,
-    /// The allocation the pool's memory was exported from; kept for reading
-    /// pictures back.
+    /// The allocation the pool's memory was exported from; kept while the
+    /// memory is in use.
     surfaces: Vec<Surface<()>>,
     generation: u64,
     /// Coded size and frame count of the current allocation.
@@ -474,6 +554,12 @@ struct Session {
     visible: Resolution,
     nv12: Option<libva::VAImageFormat>,
     ready: Vec<Output>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        forget_imported_surfaces();
+    }
 }
 
 impl Session {
@@ -559,6 +645,7 @@ impl Session {
             let event = with_decoder!(&mut self.codec, d => d.next_event().map(|e| match e {
                 DecoderEvent::FrameReady(handle) => Event::Frame(Output {
                     frame: handle.video_frame(),
+                    handle,
                 }),
                 DecoderEvent::FormatChanged => Event::FormatChanged,
             }));
@@ -594,9 +681,10 @@ impl Session {
             )
             .map_err(|e| format!("allocating {count} {}x{} surfaces: {e}", coded.width, coded.height))?;
         self.generation += 1;
+        forget_imported_surfaces();
         let pool = Arc::new(FramePool::default());
-        for (index, surface) in surfaces.iter().enumerate() {
-            pool.put(Arc::new(FrameMemory::export(surface, index, self.generation)?));
+        for surface in &surfaces {
+            pool.put(Arc::new(FrameMemory::export(surface, self.generation)?));
         }
         info!(
             "VA-API: {count} frames of {}x{} ({}x{} shown)",
@@ -621,7 +709,8 @@ impl Session {
 
     /// Reads a picture back as NV12 and hands its planes to `f`:
     /// `(y, y_stride, uv, uv_stride)`.
-    fn read_back<R>(&mut self, frame: &VaFrame, f: impl FnOnce(&[u8], usize, &[u8], usize) -> R) -> Result<R, String> {
+    fn read_back<R>(&mut self, output: &Output, f: impl FnOnce(&[u8], usize, &[u8], usize) -> R) -> Result<R, String> {
+        let frame = &output.frame;
         if frame.memory.generation != self.generation {
             return Err("picture from an earlier allocation".into());
         }
@@ -638,10 +727,11 @@ impl Session {
                 *self.nv12.insert(format)
             }
         };
-        let surface = self
-            .surfaces
-            .get(frame.memory.index)
-            .ok_or("picture without its surface")?;
+        // The surface the picture was decoded into, not the one its memory was
+        // exported from: that one never had a decoding context, and NVIDIA's
+        // driver refuses to read it ("invalid VAContextID").
+        let handle = output.handle.borrow();
+        let surface = handle.surface();
         let visible = (frame.visible.width, frame.visible.height);
         let image = libva::Image::create_from(surface, format, surface.size(), visible)
             .map_err(|e| format!("reading the picture back: {e}"))?;
@@ -676,6 +766,19 @@ pub struct VaapiDecoder {
     session: Option<Session>,
     mode: OutputMode,
     failed: Option<String>,
+    /// Pictures are always read back, never handed over as DMA-BUFs (see
+    /// [`copies_only`]).
+    copy_only: bool,
+}
+
+/// Whether a driver's pictures must be read back rather than shown from
+/// their DMA-BUFs. The NVIDIA VA-API driver (nvidia-vaapi-driver) ignores
+/// imported memory before 0.0.18 and decodes into memory of its own, so the
+/// DMA-BUFs never get the picture; later versions can still show a picture
+/// before its copy has finished (nvidia-vaapi-driver#482). Reading back
+/// from the decoded surface is right with every version.
+fn copies_only(vendor: &str) -> bool {
+    vendor.contains("NVDEC")
 }
 
 // SAFETY: the only non-`Send` state is `session` (libva objects counted with
@@ -688,7 +791,15 @@ unsafe impl Send for VaapiDecoder {}
 
 impl VaapiDecoder {
     fn new(node: PathBuf, caps: Capabilities, colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Self {
+        let copy_only = copies_only(&caps.vendor);
+        if copy_only {
+            info!(
+                "VA-API ({}): pictures are copied, not shown from their DMA-BUFs",
+                caps.vendor
+            );
+        }
         Self {
+            copy_only,
             node,
             vendor: caps.vendor,
             codecs: caps.codecs,
@@ -768,11 +879,11 @@ impl VaapiDecoder {
 
     /// Hands `output` on the way the renderer can take it.
     fn present(&mut self, output: Output, out: &mut DecodedFrame) -> Result<(), String> {
-        let frame = output.frame;
+        let frame = output.frame.clone();
         let (width, height) = (frame.visible.width, frame.visible.height);
         let colorimetry = self.colorimetry;
         let gpu = self.output.as_ref();
-        if gpu.is_some_and(|gpu| gpu.dmabuf()) {
+        if !self.copy_only && gpu.is_some_and(|gpu| gpu.dmabuf()) {
             out.width = width;
             out.height = height;
             out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(frame.dmabuf(colorimetry)));
@@ -782,7 +893,7 @@ impl VaapiDecoder {
         let session = self.session.as_mut().ok_or("no VA-API session")?;
         if gpu.is_some_and(|gpu| gpu.available()) {
             let pool = &self.planes;
-            let picture = session.read_back(&frame, |y, y_stride, uv, uv_stride| {
+            let picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
                 PlanarPicture::copy_from_nv12(
                     pool,
                     (y, uv),
@@ -799,7 +910,7 @@ impl VaapiDecoder {
             return Ok(());
         }
         let pixels = out.reshape(width, height);
-        session.read_back(&frame, |y, y_stride, uv, uv_stride| {
+        session.read_back(&output, |y, y_stride, uv, uv_stride| {
             let source = Yuv420 {
                 y,
                 u: uv,
@@ -915,7 +1026,93 @@ impl FrameDecoder for VaapiDecoder {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn nvidia_driver_pictures_are_copied() {
+        assert!(super::copies_only("VA-API NVDEC driver [direct backend]"));
+        assert!(!super::copies_only(
+            "Mesa Gallium driver 25.2.0 for AMD Radeon RX 9070 XT"
+        ));
+        assert!(!super::copies_only(
+            "Intel iHD driver for Intel(R) Gen Graphics - 25.2.0"
+        ));
+    }
+
     use super::*;
+
+    fn layer(drm_format: u32, planes: &[(u8, u32, u32)]) -> DrmPrimeSurfaceDescriptorLayer {
+        let mut layer = DrmPrimeSurfaceDescriptorLayer {
+            drm_format,
+            num_planes: planes.len() as u32,
+            object_index: [0; 4],
+            offset: [0; 4],
+            pitch: [0; 4],
+        };
+        for (i, &(object, offset, pitch)) in planes.iter().enumerate() {
+            layer.object_index[i] = object;
+            layer.offset[i] = offset;
+            layer.pitch[i] = pitch;
+        }
+        layer
+    }
+
+    fn layout(planes: &[PlaneLayout]) -> Vec<(usize, u32, u32)> {
+        planes.iter().map(|p| (p.object, p.offset, p.pitch)).collect()
+    }
+
+    #[test]
+    fn one_nv12_layer_gives_its_planes_in_order() {
+        let planes = nv12_planes(&[layer(DRM_FORMAT_NV12, &[(0, 0, 2048), (0, 2_211_840, 2048)])]).unwrap();
+        assert_eq!(layout(&planes), [(0, 0, 2048), (0, 2_211_840, 2048)]);
+    }
+
+    #[test]
+    fn one_layer_per_plane_is_merged_into_y_then_uv() {
+        // What the NVIDIA VA-API driver exports: Y and UV as separate objects.
+        let planes = nv12_planes(&[
+            layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
+            layer(DRM_FORMAT_GR88, &[(1, 0, 4096)]),
+        ])
+        .unwrap();
+        assert_eq!(layout(&planes), [(0, 0, 4096), (1, 0, 4096)]);
+
+        let compressed = nv12_planes(&[
+            layer(DRM_FORMAT_R8, &[(0, 0, 4096), (0, 8_847_360, 512)]),
+            layer(DRM_FORMAT_RG88, &[(0, 9_000_000, 4096), (0, 13_000_000, 512)]),
+        ])
+        .unwrap();
+        assert_eq!(
+            layout(&compressed),
+            [
+                (0, 0, 4096),
+                (0, 9_000_000, 4096),
+                (0, 8_847_360, 512),
+                (0, 13_000_000, 512)
+            ]
+        );
+    }
+
+    #[test]
+    fn other_layouts_are_refused() {
+        let p010 = u32::from_le_bytes(*b"P010");
+        assert!(nv12_planes(&[layer(p010, &[(0, 0, 4096), (0, 1, 4096)])]).is_err());
+        assert!(nv12_planes(&[layer(DRM_FORMAT_NV12, &[(0, 0, 4096)])]).is_err());
+        assert!(
+            nv12_planes(&[
+                layer(DRM_FORMAT_GR88, &[(0, 0, 4096)]),
+                layer(DRM_FORMAT_R8, &[(1, 0, 4096)])
+            ])
+            .is_err()
+        );
+        assert!(
+            nv12_planes(&[
+                layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
+                layer(DRM_FORMAT_GR88, &[(1, 0, 4096), (1, 9, 512)])
+            ])
+            .is_err()
+        );
+        assert!(nv12_planes(&[]).is_err());
+    }
 
     // Run explicitly on a Linux machine with a VA-API-capable render node.
     #[test]

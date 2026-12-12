@@ -52,6 +52,13 @@ at `59384456ac2ae78c0c3e5515f41ef1efd9b802cf` (its fix, #37), whose
 (`encoder/stateless/vp9/vaapi.rs`) passes 0. Hestia RS doesn't encode; this
 only keeps the crate building.
 
+## Reading back the decoded surface
+
+`VaapiDecodedHandle::surface` is public (upstream: `pub(crate)`), so a picture
+can be read back from the surface it was decoded into. NVIDIA's driver
+refuses to read the surface the memory was exported from, which never had a
+decoding context.
+
 ## Packaging
 
 `Cargo.toml`: version 0.0.6, no examples, tests or dev-dependencies (their
