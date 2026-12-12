@@ -290,17 +290,24 @@ pub struct DecodeStats {
     pub codec_feed: LatencyHistogram,
     pub codec: LatencyHistogram,
     pub frame_conversion: LatencyHistogram,
+    /// Parts of "codec output to frame ready" for decoders that copy
+    /// pictures out: reading the picture back from the decoder, then
+    /// copying it into the buffer that goes to the GPU.
+    pub picture_download: LatencyHistogram,
+    pub picture_copy: LatencyHistogram,
     pub recovery: RecoveryLatency,
 }
 
 impl DecodeStats {
-    pub fn latency_stages(&self) -> [(&'static str, &LatencyHistogram); 6] {
+    pub fn latency_stages(&self) -> [(&'static str, &LatencyHistogram); 8] {
         [
             ("first packet to decode queue", &self.receive_to_queue),
             ("decoder queue", &self.queue_wait),
             ("decoder worker to codec input", &self.codec_feed),
             ("codec input to output", &self.codec),
             ("codec output to frame ready", &self.frame_conversion),
+            ("  of which: read back from the decoder", &self.picture_download),
+            ("  of which: copy into the upload buffer", &self.picture_copy),
             ("IDR request to first decoded picture", &self.recovery.latency),
         ]
     }

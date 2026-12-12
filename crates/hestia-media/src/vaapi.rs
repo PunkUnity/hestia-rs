@@ -554,6 +554,9 @@ struct Session {
     visible: Resolution,
     nv12: Option<libva::VAImageFormat>,
     ready: Vec<Output>,
+    /// How long the last read-back took: reading the picture from the
+    /// decoder, then handing its planes on.
+    last_read_back: Option<(Duration, Duration)>,
 }
 
 impl Drop for Session {
@@ -596,6 +599,7 @@ impl Session {
             visible: Resolution::default(),
             nv12: None,
             ready: Vec::new(),
+            last_read_back: None,
         })
     }
 
@@ -733,15 +737,20 @@ impl Session {
         let handle = output.handle.borrow();
         let surface = handle.surface();
         let visible = (frame.visible.width, frame.visible.height);
+        let started = Instant::now();
         let image = libva::Image::create_from(surface, format, surface.size(), visible)
             .map_err(|e| format!("reading the picture back: {e}"))?;
+        let read_back = started.elapsed();
         let va = image.image();
         let data: &[u8] = image.as_ref();
         let (y_offset, uv_offset) = (va.offsets[0] as usize, va.offsets[1] as usize);
         let (Some(y), Some(uv)) = (data.get(y_offset..), data.get(uv_offset..)) else {
             return Err("read-back image is shorter than its planes".into());
         };
-        Ok(f(y, va.pitches[0] as usize, uv, va.pitches[1] as usize))
+        let copy_started = Instant::now();
+        let result = f(y, va.pitches[0] as usize, uv, va.pitches[1] as usize);
+        self.last_read_back = Some((read_back, copy_started.elapsed()));
+        Ok(result)
     }
 }
 
@@ -1063,6 +1072,11 @@ impl FrameDecoder for VaapiDecoder {
                 result?;
                 if self.mode != OutputMode::ZeroCopy {
                     self.last_copy = Some(timing.codec_output_at);
+                }
+                let timings = self.session.as_mut().and_then(|s| s.last_read_back.take());
+                if let (Some((read_back, copy)), Some(stats)) = (timings, &self.stats) {
+                    stats.picture_download.record(read_back);
+                    stats.picture_copy.record(copy);
                 }
             }
             Err(panic) => {
