@@ -1039,6 +1039,11 @@ impl Controller {
                     decode.dropped_backlog.load(Ordering::Relaxed),
                 );
                 r.field(
+                    "Decoder totals",
+                    "pictures not copied (a newer one was waiting)",
+                    decode.copies_skipped.load(Ordering::Relaxed),
+                );
+                r.field(
                     "Video delivery",
                     "presenter handoffs (UI or direct)",
                     present.delivered.load(Ordering::Relaxed),

@@ -57,7 +57,7 @@ use hestia_stream::{EncodedFrame, VideoCodec, VideoFormat};
 use log::{info, warn};
 
 use crate::color::{Colorimetry, Yuv420, yuv420_to_rgba};
-use crate::decode::{DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming};
+use crate::decode::{DecodeStats, DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming};
 use crate::native_picture::{DmabufPicture, DmabufPlane, GpuOutput, NativePicture, PlanarPicture, PlanePool};
 use crate::video_decoder::DecoderChoice;
 
@@ -769,6 +769,10 @@ pub struct VaapiDecoder {
     /// Pictures are always read back, never handed over as DMA-BUFs (see
     /// [`copies_only`]).
     copy_only: bool,
+    /// A newer frame is already queued (see
+    /// [`FrameDecoder::set_newer_frame_waiting`]).
+    newer_waiting: bool,
+    stats: Option<Arc<DecodeStats>>,
 }
 
 /// Whether a driver's pictures must be read back rather than shown from
@@ -800,6 +804,8 @@ impl VaapiDecoder {
         }
         Self {
             copy_only,
+            newer_waiting: false,
+            stats: None,
             node,
             vendor: caps.vendor,
             codecs: caps.codecs,
@@ -875,6 +881,11 @@ impl VaapiDecoder {
             return None;
         }
         self.session.as_mut()
+    }
+
+    /// Whether pictures leave by a copy rather than as DMA-BUFs.
+    fn copies(&self) -> bool {
+        self.copy_only || !self.output.as_ref().is_some_and(|gpu| gpu.dmabuf())
     }
 
     /// Hands `output` on the way the renderer can take it.
@@ -986,6 +997,14 @@ impl FrameDecoder for VaapiDecoder {
         self.failed.as_deref()
     }
 
+    fn attach_stats(&mut self, stats: Arc<DecodeStats>) {
+        self.stats = Some(stats);
+    }
+
+    fn set_newer_frame_waiting(&mut self, waiting: bool) {
+        self.newer_waiting = waiting;
+    }
+
     fn decode_timed(
         &mut self,
         frame: &EncodedFrame,
@@ -1010,6 +1029,17 @@ impl FrameDecoder for VaapiDecoder {
             return Ok(None);
         };
         timing.codec_output_at = Instant::now();
+        if self.newer_waiting && self.copies() {
+            // The next frame's picture would replace this one before it was
+            // shown. The copy costs more than decoding at high resolutions,
+            // so skipping it lets a slow copy fall behind by whole pictures
+            // instead of building a backlog that ends in a keyframe request.
+            drop(picture);
+            if let Some(stats) = &self.stats {
+                stats.copies_skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
         match catch_unwind(AssertUnwindSafe(|| self.present(picture, out))) {
             Ok(result) => result?,
             Err(panic) => {
