@@ -52,9 +52,11 @@ pub(super) fn begin(title: &str, host_name: &str, device: &DeviceInfo) -> Shared
             device.platform
         ),
     );
+    // The screen's preferred mode (from its EDID on Linux), not the mode it
+    // runs in or the window's own rate.
     r.field(
         "Client",
-        "window",
+        "display (preferred mode)",
         format!(
             "{}x{} @ {} Hz",
             device.display_width, device.display_height, device.refresh_rate
