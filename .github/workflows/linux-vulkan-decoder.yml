@@ -2,7 +2,7 @@ name: Experimental Linux Vulkan decoder
 
 on:
   push:
-    branches: ['research/linux-vulkan-decoder']
+    branches: ['research/linux-vulkan-decoder', 'test/vulkan-linux']
   workflow_dispatch:
 
 permissions:
@@ -35,3 +35,52 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy -p hestia-app --all-targets --features vulkan-video
       - run: cargo test -p hestia-media --no-default-features --features vulkan-video vulkan_video
+
+  arch-test-build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      HESTIA_BUILD_ID: ${{ github.sha }}
+    steps:
+      - name: Install Arch build and native runtime packages
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust cmake pkgconf nasm clang ffmpeg zstd \
+            vulkan-headers vulkan-icd-loader libdrm mesa libglvnd \
+            fontconfig libxkbcommon libxkbcommon-x11 wayland \
+            libx11 libxcursor libxrandr libxi opus alsa-lib libva openssl
+
+      - uses: actions/checkout@v5
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arch-vulkan-decoder
+
+      - name: Build and test Hestia with the Linux Vulkan decoder
+        run: |
+          cargo test -p hestia-media --no-default-features --features vulkan-video vulkan_video
+          cargo build --release -p hestia-app --features vulkan-video
+
+      - name: Prepare native x86-64 test bundle
+        run: |
+          mkdir -p bundle/lib
+          install -m755 target/release/hestia-app bundle/
+          scripts/build-pyrowave.sh linux bundle/lib
+          ldd bundle/hestia-app | tee bundle/DEPENDENCIES
+          grep -q 'libavcodec.so' bundle/DEPENDENCIES
+          grep -q 'libavutil.so' bundle/DEPENDENCIES
+          if grep -q 'not found' bundle/DEPENDENCIES; then
+            exit 1
+          fi
+          cp LICENSE bundle/
+          printf '%s\n' "$HESTIA_BUILD_ID" > bundle/SOURCE_COMMIT
+          tar --zstd -cf hestia-linux-vulkan-arch-x86_64.tar.zst -C bundle .
+          sha256sum hestia-linux-vulkan-arch-x86_64.tar.zst > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hestia-linux-vulkan-arch-x86_64
+          path: |
+            hestia-linux-vulkan-arch-x86_64.tar.zst
+            SHA256SUMS
+          if-no-files-found: error
