@@ -22,7 +22,7 @@ fn main() -> std::process::ExitCode {
 mod linux {
     use std::{error::Error, ffi::CStr};
 
-    use ash::{Entry, Instance, khr, vk};
+    use ash::{Entry, Instance, ext, khr, vk};
 
     pub fn probe() -> Result<(), Box<dyn Error>> {
         // The loader is used only for enumeration and physical-device queries.
@@ -93,6 +93,14 @@ mod linux {
                 return Ok(());
             }
         }
+
+        let dma_buf_export = [
+            ext::external_memory_dma_buf::NAME,
+            ext::image_drm_format_modifier::NAME,
+            khr::external_memory_fd::NAME,
+        ]
+        .into_iter()
+        .all(has_extension);
 
         let queue_count = unsafe { instance.get_physical_device_queue_family_properties2_len(device) };
         let mut video_props = vec![vk::QueueFamilyVideoPropertiesKHR::default(); queue_count];
@@ -168,7 +176,7 @@ mod linux {
                 .collect();
             println!("  {name}: decode queue families {families:?}");
             if !families.is_empty()
-                && let Err(error) = probe_profile(video, device, profile)
+                && let Err(error) = probe_profile(instance, video, device, profile, dma_buf_export)
             {
                 println!("    profile query failed: {error}");
             }
@@ -190,9 +198,11 @@ mod linux {
     }
 
     fn probe_profile(
+        instance: &Instance,
         video: &khr::video_queue::Instance,
         device: vk::PhysicalDevice,
         profile: vk::VideoProfileInfoKHR<'_>,
+        dma_buf_export: bool,
     ) -> Result<(), vk::Result> {
         let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
         let mut h264 = vk::VideoDecodeH264CapabilitiesKHR::default();
@@ -228,20 +238,51 @@ mod linux {
             .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT)
         {
             print_sampled_formats(video, device, profile, dst | sampled, "separate decode output")?;
+            if dma_buf_export && four_k {
+                print_exportable_formats(instance, video, device, profile, dst, "separate decode output")?;
+            }
         }
         if decode_caps
             .flags
             .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE)
         {
-            print_sampled_formats(
-                video,
-                device,
-                profile,
-                dst | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | sampled,
-                "shared reference and output image",
-            )?;
+            let shared = dst | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+            let label = "shared reference and output image";
+            print_sampled_formats(video, device, profile, shared | sampled, label)?;
+            if dma_buf_export && four_k {
+                print_exportable_formats(instance, video, device, profile, shared, label)?;
+            }
+        }
+        if !dma_buf_export {
+            println!("    DMA-BUF export extensions unavailable");
         }
         Ok(())
+    }
+
+    fn video_output_formats(
+        video: &khr::video_queue::Instance,
+        device: vk::PhysicalDevice,
+        profile: vk::VideoProfileInfoKHR<'_>,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>, vk::Result> {
+        let mut profiles = vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(&profile));
+        let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+            .push_next(&mut profiles)
+            .image_usage(usage);
+        let query = video.fp().get_physical_device_video_format_properties_khr;
+        let mut count = 0;
+        match unsafe { query(device, &info, &mut count, std::ptr::null_mut()) } {
+            vk::Result::SUCCESS => {}
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED => return Ok(Vec::new()),
+            error => return Err(error),
+        }
+
+        let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
+        if count > 0 {
+            unsafe { query(device, &info, &mut count, formats.as_mut_ptr()) }.result()?;
+        }
+        formats.truncate(count as usize);
+        Ok(formats)
     }
 
     fn print_sampled_formats(
@@ -251,27 +292,8 @@ mod linux {
         usage: vk::ImageUsageFlags,
         label: &str,
     ) -> Result<(), vk::Result> {
-        let mut profiles = vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(&profile));
-        let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
-            .push_next(&mut profiles)
-            .image_usage(usage);
-        let query = video.fp().get_physical_device_video_format_properties_khr;
-        let mut count = 0;
-        match unsafe { query(device, &info, &mut count, std::ptr::null_mut()) } {
-            vk::Result::SUCCESS => {}
-            vk::Result::ERROR_FORMAT_NOT_SUPPORTED => {
-                println!("    {label} has no sampled format");
-                return Ok(());
-            }
-            error => return Err(error),
-        }
-
-        let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
-        if count > 0 {
-            unsafe { query(device, &info, &mut count, formats.as_mut_ptr()) }.result()?;
-        }
-        let optimal: Vec<_> = formats[..count as usize]
-            .iter()
+        let optimal: Vec<_> = video_output_formats(video, device, profile, usage)?
+            .into_iter()
             .filter(|properties| {
                 properties.image_type == vk::ImageType::TYPE_2D
                     && properties.image_tiling == vk::ImageTiling::OPTIMAL
@@ -280,6 +302,75 @@ mod linux {
             .map(|properties| properties.format.as_raw())
             .collect();
         println!("    {label} sampled optimal 2D VkFormat IDs {optimal:?}");
+        Ok(())
+    }
+
+    fn print_exportable_formats(
+        instance: &Instance,
+        video: &khr::video_queue::Instance,
+        device: vk::PhysicalDevice,
+        profile: vk::VideoProfileInfoKHR<'_>,
+        usage: vk::ImageUsageFlags,
+        label: &str,
+    ) -> Result<(), vk::Result> {
+        let mut formats = video_output_formats(video, device, profile, usage)?;
+        formats
+            .retain(|format| format.image_type == vk::ImageType::TYPE_2D && format.image_usage_flags.contains(usage));
+        let key =
+            |format: &vk::VideoFormatPropertiesKHR<'_>| (format.format.as_raw(), format.image_create_flags.as_raw());
+        formats.sort_unstable_by_key(key);
+        formats.dedup_by_key(|format| key(format));
+        let mut exportable = Vec::new();
+        for format in formats {
+            let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+            let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+            unsafe { instance.get_physical_device_format_properties2(device, format.format, &mut properties) };
+            let mut modifiers =
+                vec![vk::DrmFormatModifierPropertiesEXT::default(); list.drm_format_modifier_count as usize];
+            let mut list =
+                vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut modifiers);
+            let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+            unsafe { instance.get_physical_device_format_properties2(device, format.format, &mut properties) };
+            let count = list.drm_format_modifier_count as usize;
+            modifiers.truncate(count);
+
+            for modifier in modifiers {
+                let mut profiles = vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(&profile));
+                let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+                    .drm_format_modifier(modifier.drm_format_modifier)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE);
+                let mut handle = vk::PhysicalDeviceExternalImageFormatInfo::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                    .format(format.format)
+                    .ty(vk::ImageType::TYPE_2D)
+                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                    .usage(usage)
+                    .flags(format.image_create_flags)
+                    .push_next(&mut profiles)
+                    .push_next(&mut drm)
+                    .push_next(&mut handle);
+                let mut external = vk::ExternalImageFormatProperties::default();
+                let mut result = vk::ImageFormatProperties2::default().push_next(&mut external);
+                if unsafe { instance.get_physical_device_image_format_properties2(device, &info, &mut result) }.is_err()
+                {
+                    continue;
+                }
+                let extent = result.image_format_properties.max_extent;
+                if extent.width >= 3840
+                    && extent.height >= 2160
+                    && external
+                        .external_memory_properties
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                {
+                    exportable.push((format.format.as_raw(), modifier.drm_format_modifier));
+                }
+            }
+        }
+        exportable.sort_unstable();
+        exportable.dedup();
+        println!("    {label} exportable 4K DMA-BUF candidates (VkFormat, modifier): {exportable:?}");
         Ok(())
     }
 }
