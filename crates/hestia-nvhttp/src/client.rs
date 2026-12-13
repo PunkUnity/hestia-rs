@@ -292,6 +292,7 @@ impl NvHttpClient {
         Ok(LaunchResponse {
             session_url,
             resumed: verb == "resume",
+            codec_mode_support: root.child_text("ServerCodecModeSupport").and_then(|value| value.parse().ok()),
             authenticated_peer,
         })
     }

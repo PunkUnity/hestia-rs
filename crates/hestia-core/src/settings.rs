@@ -284,6 +284,8 @@ pub struct StreamSettings {
     pub media_encryption: MediaEncryptionPolicy,
     /// Apollo/Hermes: stream from a virtual display matching this client.
     pub virtual_display: bool,
+    /// Prefer the Vulkan Video encoder when Hermes uses automatic selection.
+    pub prefer_vulkan_video: bool,
     /// Desktop scale in percent (Hermes `scale_factor` feature).
     pub scale_factor: u32,
     pub launch_mode: LaunchMode,
@@ -339,6 +341,14 @@ pub struct StreamSettings {
     pub shortcuts: crate::shortcuts::Shortcuts,
 }
 
+impl StreamSettings {
+    pub fn prefers_vulkan_encoder(&self) -> bool {
+        self.prefer_vulkan_video
+            && self.codec != CodecPreference::PyroWave
+            && matches!(self.video_range, VideoRange::Sdr | VideoRange::Hdr)
+    }
+}
+
 impl Default for StreamSettings {
     fn default() -> Self {
         Self {
@@ -354,6 +364,7 @@ impl Default for StreamSettings {
             play_audio_on_host: false,
             media_encryption: MediaEncryptionPolicy::default(),
             virtual_display: true,
+            prefer_vulkan_video: false,
             scale_factor: 100,
             launch_mode: LaunchMode::Normal,
             optimize_game_settings: true,
@@ -415,6 +426,7 @@ impl StreamSettings {
         r.field("Settings", "audio", format!("{:?}", self.audio));
         r.field("Settings", "video range", self.video_range.label());
         r.field("Settings", "virtual display", self.virtual_display);
+        r.field("Settings", "prefer Vulkan Video", self.prefer_vulkan_video);
         r.field("Settings", "launch mode", format!("{:?}", self.launch_mode));
         r.field("Settings", "touch", self.touch().label());
         r.field("Settings", "orientation", self.orientation.label());
@@ -466,6 +478,23 @@ impl StreamSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulkan_encoder_preference_applies_to_sdr_and_hdr10() {
+        let mut settings = StreamSettings::default();
+        assert!(!settings.prefers_vulkan_encoder());
+        settings.prefer_vulkan_video = true;
+        assert!(settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::Hdr;
+        assert!(settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::Hdr10Plus;
+        assert!(!settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::DolbyVision;
+        assert!(!settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::Sdr;
+        settings.codec = CodecPreference::PyroWave;
+        assert!(!settings.prefers_vulkan_encoder());
+    }
 
     #[test]
     fn defaults_roundtrip() {

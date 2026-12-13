@@ -225,6 +225,7 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         video_range: index(VideoRange::ALL.iter().position(|&mode| mode == s.video_range)),
         hdr_game_mapping: s.hdr_game_mapping,
         virtual_display: s.virtual_display,
+        prefer_vulkan_video: s.prefer_vulkan_video,
         host_audio: s.play_audio_on_host,
         media_encryption: index(
             MediaEncryptionPolicy::ALL
@@ -290,6 +291,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
             .unwrap_or(base.video_range),
         hdr_game_mapping: form.hdr_game_mapping,
         virtual_display: form.virtual_display,
+        prefer_vulkan_video: form.prefer_vulkan_video,
         play_audio_on_host: form.host_audio,
         media_encryption: MediaEncryptionPolicy::ALL
             .get(form.media_encryption as usize)

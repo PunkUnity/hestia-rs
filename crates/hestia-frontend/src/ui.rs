@@ -173,6 +173,7 @@ pub struct SettingsForm {
     pub video_range: i32,
     pub hdr_game_mapping: bool,
     pub virtual_display: bool,
+    pub prefer_vulkan_video: bool,
     pub host_audio: bool,
     pub media_encryption: i32,
     pub gamescope: bool,

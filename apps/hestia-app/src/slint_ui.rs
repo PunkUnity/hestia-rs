@@ -504,6 +504,7 @@ impl View for SlintView<'_> {
         w.set_cfg_video_range(form.video_range);
         w.set_cfg_hdr_game_mapping(form.hdr_game_mapping);
         w.set_cfg_virtual_display(form.virtual_display);
+        w.set_cfg_prefer_vulkan_video(form.prefer_vulkan_video);
         w.set_cfg_host_audio(form.host_audio);
         w.set_cfg_media_encryption(form.media_encryption);
         w.set_cfg_gamescope(form.gamescope);
@@ -541,6 +542,7 @@ impl View for SlintView<'_> {
             video_range: w.get_cfg_video_range(),
             hdr_game_mapping: w.get_cfg_hdr_game_mapping(),
             virtual_display: w.get_cfg_virtual_display(),
+            prefer_vulkan_video: w.get_cfg_prefer_vulkan_video(),
             host_audio: w.get_cfg_host_audio(),
             media_encryption: w.get_cfg_media_encryption(),
             gamescope: w.get_cfg_gamescope(),

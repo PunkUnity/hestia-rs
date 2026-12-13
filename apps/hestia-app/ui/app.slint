@@ -297,6 +297,7 @@ export component AppWindow inherits Window {
     in-out property <int> cfg-video-range;
     in-out property <bool> cfg-hdr-game-mapping: true;
     in-out property <bool> cfg-virtual-display: true;
+    in-out property <bool> cfg-prefer-vulkan-video: false;
     in-out property <bool> cfg-host-audio;
     in-out property <int> cfg-media-encryption;
     in-out property <bool> cfg-gamescope;
@@ -840,6 +841,7 @@ export component AppWindow inherits Window {
             video-range <=> root.cfg-video-range;
             hdr-game-mapping <=> root.cfg-hdr-game-mapping;
             virtual-display <=> root.cfg-virtual-display;
+            prefer-vulkan-video <=> root.cfg-prefer-vulkan-video;
             host-audio <=> root.cfg-host-audio;
             media-encryption <=> root.cfg-media-encryption;
             gamescope <=> root.cfg-gamescope;
