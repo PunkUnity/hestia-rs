@@ -27,13 +27,10 @@ import android.os.Build;
 import android.os.PersistableBundle;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
-import android.text.Editable;
 import android.text.InputType;
-import android.text.Selection;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
-import android.view.KeyEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -684,36 +681,7 @@ public final class HestiaHelper {
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
                 window.getDecorView().setSystemUiVisibility(on ? flags : 0);
             }
-            setToolkitEditorsFocusable(window.getDecorView(), !on);
         });
-    }
-
-    /**
-     * The toolkit's hidden text editor can always take the focus, and the
-     * first hardware key gives it the focus. Its input type is text, so the
-     * keyboard app then takes the keys first (the native input queue hands
-     * every key to it) and keeps the letters for a word that is never typed:
-     * only the first letter and keys like Enter reach the stream. While
-     * streaming it can't take the focus, so hardware keys come to the native
-     * side like Moonlight's, which has no text editor in its stream view.
-     * The stream's own editor ({@link KeyboardView}) manages its own focus.
-     */
-    private static void setToolkitEditorsFocusable(View view, boolean focusable) {
-        if (view instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                setToolkitEditorsFocusable(group.getChildAt(i), focusable);
-            }
-            return;
-        }
-        if (view instanceof KeyboardView || !view.onCheckIsTextEditor()) {
-            return;
-        }
-        if (!focusable) {
-            view.clearFocus();
-        }
-        view.setFocusable(focusable);
-        view.setFocusableInTouchMode(focusable);
     }
 
     private static VideoView sVideoView;
@@ -882,13 +850,12 @@ public final class HestiaHelper {
             }
             KeyboardView view = keyboardView(activity);
             if (visible) {
+                view.setFocusable(true);
                 view.setFocusableInTouchMode(true);
-                if (view.requestFocus()) {
-                    imm.restartInput(view);
-                    imm.showSoftInput(view, 0);
-                }
+                view.requestFocus();
+                imm.restartInput(view);
+                imm.showSoftInput(view, 0);
             } else {
-                view.connection = null;
                 imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
                 view.clearFocus();
                 view.setFocusable(false);
@@ -904,10 +871,13 @@ public final class HestiaHelper {
         return sKeyboardView;
     }
 
-    /** A local editor for IME composition. The committed text lives on the host. */
+    /**
+     * An invisible view the keyboard types into. Its input type is "null",
+     * so keyboards send plain key events for ordinary keys (those reach the
+     * native side like a hardware keyboard's); what they can only send as
+     * text, or deletions, comes through this InputConnection.
+     */
     static final class KeyboardView extends View {
-        private InputConnection connection;
-
         KeyboardView(Context context) {
             super(context);
         }
@@ -919,85 +889,28 @@ public final class HestiaHelper {
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
-            // Even keyboards that compose simple words can commit text directly.
-            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            outAttrs.inputType = InputType.TYPE_NULL;
+            // No full-screen editor in landscape; no action button.
             outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                    | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
                     | EditorInfo.IME_ACTION_NONE;
-            outAttrs.initialSelStart = 0;
-            outAttrs.initialSelEnd = 0;
-            connection = new BaseInputConnection(this, true) {
+            return new BaseInputConnection(this, false) {
                 @Override
-                public void closeConnection() {
-                    if (connection == this) {
-                        connection = null;
-                    }
-                    super.closeConnection();
-                    getEditable().clear();
-                }
-
-                private boolean takeText(String text) {
-                    if (connection != this) {
-                        return false;
-                    }
-                    super.finishComposingText();
-                    Editable editable = getEditable();
-                    editable.clear();
-                    Selection.setSelection(editable, 0);
-                    if (text != null && !text.isEmpty()) {
-                        nativeCommitText(text);
+                public boolean commitText(CharSequence text, int newCursorPosition) {
+                    if (text != null && text.length() > 0) {
+                        nativeCommitText(text.toString());
                     }
                     return true;
                 }
 
                 @Override
-                public boolean commitText(CharSequence text, int newCursorPosition) {
-                    return takeText(text == null ? null : text.toString());
-                }
-
-                @Override
-                public boolean finishComposingText() {
-                    // Some IMEs finish the current composition in place.
-                    return takeText(getEditable().toString());
-                }
-
-                @Override
-                public boolean sendKeyEvent(KeyEvent event) {
-                    if (connection != this) {
-                        return false;
-                    }
-                    if (event.getAction() == KeyEvent.ACTION_MULTIPLE
-                            && event.getKeyCode() == KeyEvent.KEYCODE_UNKNOWN
-                            && event.getCharacters() != null) {
-                        return takeText(event.getCharacters());
-                    }
-                    return super.sendKeyEvent(event);
-                }
-
-                @Override
                 public boolean deleteSurroundingText(int beforeLength, int afterLength) {
-                    return deleteBefore(beforeLength);
-                }
-
-                @Override
-                public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
-                    return deleteBefore(beforeLength);
-                }
-
-                private boolean deleteBefore(int beforeLength) {
-                    if (connection != this) {
-                        return false;
-                    }
-                    // The IME edits its composing span with setComposingText.
-                    // Surrounding deletions refer to already committed host text.
                     if (beforeLength > 0) {
                         nativeDeleteBefore(beforeLength);
                     }
                     return true;
                 }
             };
-            return connection;
         }
     }
 
