@@ -131,6 +131,24 @@ references; libva runs the GPU's decoder. 8-bit 4:2:0 H.264, HEVC and AV1.
   device cannot be opened mid-stream, or cros-codecs panics, the stream
   stops with the reason (no switch to software mid-stream).
 
+### Experimental Vulkan Video (Linux)
+
+Build the GUI with Cargo feature `vulkan-video` and FFmpeg development
+packages for libavcodec and libavutil, plus Vulkan headers. FFmpeg needs
+Vulkan Video decode, libdrm, and a driver that can export a DRM-modifier
+NV12 decode target. Run the build with the opt-in environment variable.
+
+```sh
+HESTIA_VULKAN_VIDEO=1 cargo run --release -p hestia-app --features vulkan-video
+```
+
+Enable hardware decoding and GPU video, and choose SDR. Hestia probes
+H.264, HEVC and AV1 using sample access units on the renderer's DRM GPU.
+If the renderer or the device cannot export a usable NV12 picture, the
+normal decoder selection remains available. The EGL renderer holds an
+exported frame until its GPU read fence signals. This path supports SDR
+and requires separate hardware testing for each vendor and display stack.
+
 ### MediaCodec Direct video (Android)
 
 For HEVC Main 10 in Direct video, Hestia RS uses the vendor's
