@@ -226,7 +226,7 @@ class SlintInputView extends View {
     public boolean onKeyPreIme(int keyCode, KeyEvent event) {
         int action = event.getAction();
         if ((action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)
-                && SlintAndroidJavaHelper.pre_ime_key(event.getScanCode(), event.getSource(),
+                && SlintAndroidJavaHelper.preImeKey(event.getScanCode(), event.getSource(),
                         event.getDeviceId(), action == KeyEvent.ACTION_DOWN,
                         event.getRepeatCount() > 0)) {
             return true;
@@ -615,7 +615,7 @@ public class SlintAndroidJavaHelper {
         mActivity.runOnUiThread(mActivity::finish);
     }
 
-    static native boolean pre_ime_key(int scanCode, int source, int deviceId, boolean pressed, boolean repeat);
+    public static native boolean preImeKey(int scanCode, int source, int deviceId, boolean pressed, boolean repeat);
 
     public static native void updateText(String text, int cursorPosition, int anchorPosition, int preeditStart,
             int preeditEnd);
