@@ -20,6 +20,7 @@ use hestia_media::native_picture::{DmabufPicture, DmabufPlane};
 
 type EglDisplay = *mut c_void;
 type EglImage = *mut c_void;
+type EglSync = *mut c_void;
 type EglInt = i32;
 type EglAttrib = isize;
 
@@ -29,6 +30,10 @@ const EGL_WIDTH: EglInt = 0x3057;
 const EGL_EXTENSIONS: EglInt = 0x3055;
 const EGL_DEVICE_EXT: EglInt = 0x322C;
 const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+const EGL_SYNC_FENCE_KHR: u32 = 0x30F9;
+const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: EglInt = 0x0001;
+const EGL_CONDITION_SATISFIED_KHR: EglInt = 0x30F6;
+const EGL_TIMEOUT_EXPIRED_KHR: EglInt = 0x30F5;
 const EGL_LINUX_DRM_FOURCC_EXT: EglInt = 0x3271;
 const EGL_DRM_RENDER_NODE_FILE_EXT: EglInt = 0x3377;
 
@@ -50,6 +55,9 @@ type GetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type GetError = unsafe extern "C" fn() -> EglInt;
 type CreateImage = unsafe extern "C" fn(EglDisplay, *mut c_void, u32, *mut c_void, *const EglInt) -> EglImage;
 type DestroyImage = unsafe extern "C" fn(EglDisplay, EglImage) -> u32;
+type CreateSync = unsafe extern "C" fn(EglDisplay, u32, *const EglInt) -> EglSync;
+type ClientWaitSync = unsafe extern "C" fn(EglDisplay, EglSync, EglInt, u64) -> EglInt;
+type DestroySync = unsafe extern "C" fn(EglDisplay, EglSync) -> u32;
 type QueryDisplayAttrib = unsafe extern "C" fn(EglDisplay, EglInt, *mut EglAttrib) -> u32;
 type QueryDeviceString = unsafe extern "C" fn(*mut c_void, EglInt) -> *const c_char;
 
@@ -58,6 +66,9 @@ pub struct DmabufImporter {
     display: EglDisplay,
     create_image: CreateImage,
     destroy_image: DestroyImage,
+    create_sync: CreateSync,
+    wait_sync: ClientWaitSync,
+    destroy_sync: DestroySync,
     get_error: GetError,
     /// `EGL_EXT_image_dma_buf_import_modifiers`: tiled and compressed
     /// buffers can be imported.
@@ -110,6 +121,9 @@ impl DmabufImporter {
             if !has_extension(extensions, "EGL_EXT_image_dma_buf_import") {
                 return Err("EGL_EXT_image_dma_buf_import is missing".into());
             }
+            if !has_extension(extensions, "EGL_KHR_fence_sync") {
+                return Err("EGL_KHR_fence_sync is missing".into());
+            }
             let modifiers = has_extension(extensions, "EGL_EXT_image_dma_buf_import_modifiers");
             let proc_address = |name: &CStr| {
                 let p = get_proc_address(name.as_ptr());
@@ -117,11 +131,17 @@ impl DmabufImporter {
             };
             let create_image = proc_address(c"eglCreateImageKHR").ok_or_else(|| missing("eglCreateImageKHR"))?;
             let destroy_image = proc_address(c"eglDestroyImageKHR").ok_or_else(|| missing("eglDestroyImageKHR"))?;
+            let create_sync = proc_address(c"eglCreateSyncKHR").ok_or_else(|| missing("eglCreateSyncKHR"))?;
+            let wait_sync = proc_address(c"eglClientWaitSyncKHR").ok_or_else(|| missing("eglClientWaitSyncKHR"))?;
+            let destroy_sync = proc_address(c"eglDestroySyncKHR").ok_or_else(|| missing("eglDestroySyncKHR"))?;
             let render_node = render_node(display, query_string, &proc_address);
             Ok(Self {
                 display,
                 create_image: std::mem::transmute::<*mut c_void, CreateImage>(create_image),
                 destroy_image: std::mem::transmute::<*mut c_void, DestroyImage>(destroy_image),
+                create_sync: std::mem::transmute::<*mut c_void, CreateSync>(create_sync),
+                wait_sync: std::mem::transmute::<*mut c_void, ClientWaitSync>(wait_sync),
+                destroy_sync: std::mem::transmute::<*mut c_void, DestroySync>(destroy_sync),
                 get_error,
                 modifiers,
                 render_node,
@@ -147,6 +167,21 @@ impl DmabufImporter {
         Ok(ImportedNv12 {
             importer: self,
             images: [luma, chroma],
+        })
+    }
+
+    /// Inserts a fence after the draw that sampled the imported video frame.
+    pub fn read_fence(&self) -> Result<DmabufReadFence, String> {
+        // SAFETY: the draw's EGL context is still current on this thread.
+        let sync = unsafe { (self.create_sync)(self.display, EGL_SYNC_FENCE_KHR, ptr::null()) };
+        if sync.is_null() {
+            return Err("eglCreateSyncKHR failed for the video read fence".into());
+        }
+        Ok(DmabufReadFence {
+            display: self.display,
+            sync,
+            wait: self.wait_sync,
+            destroy: self.destroy_sync,
         })
     }
 
@@ -243,6 +278,34 @@ unsafe fn render_node(
         }
         let node = query_device(device, EGL_DRM_RENDER_NODE_FILE_EXT);
         (!node.is_null()).then(|| PathBuf::from(CStr::from_ptr(node).to_string_lossy().into_owned()))
+    }
+}
+
+/// Completion of an EGL context's reads from a decoded frame.
+pub struct DmabufReadFence {
+    display: EglDisplay,
+    sync: EglSync,
+    wait: ClientWaitSync,
+    destroy: DestroySync,
+}
+
+impl DmabufReadFence {
+    /// Flushes queued work if needed and polls the fence without waiting for it.
+    pub fn signaled(&self) -> Result<bool, String> {
+        // SAFETY: the sync belongs to this display and has not been destroyed.
+        let result = unsafe { (self.wait)(self.display, self.sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0) };
+        match result {
+            EGL_CONDITION_SATISFIED_KHR => Ok(true),
+            EGL_TIMEOUT_EXPIRED_KHR => Ok(false),
+            _ => Err("eglClientWaitSyncKHR failed for the video read fence".into()),
+        }
+    }
+}
+
+impl Drop for DmabufReadFence {
+    fn drop(&mut self) {
+        // SAFETY: created on this display and destroyed once.
+        unsafe { (self.destroy)(self.display, self.sync) };
     }
 }
 
