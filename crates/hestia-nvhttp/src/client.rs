@@ -332,13 +332,19 @@ mod tests {
 
     #[test]
     fn sdr_retry_requires_a_specific_host_response() {
-        let fallback = xml::parse(r#"<root status_code="503" hdr_fallback="sdr" status_message="Scanout is 8-bit"/>"#).unwrap();
-        assert!(matches!(verify_status(&fallback), Err(NvHttpError::RetryWithSdr(message)) if message == "Scanout is 8-bit"));
+        let fallback =
+            xml::parse(r#"<root status_code="503" hdr_fallback="sdr" status_message="Scanout is 8-bit"/>"#).unwrap();
+        assert!(
+            matches!(verify_status(&fallback), Err(NvHttpError::RetryWithSdr(message)) if message == "Scanout is 8-bit")
+        );
         for response in [
             r#"<root status_code="503" status_message="Scanout is 8-bit"/>"#,
             r#"<root status_code="403" hdr_fallback="sdr"/>"#,
         ] {
-            assert!(matches!(verify_status(&xml::parse(response).unwrap()), Err(NvHttpError::Host { .. })));
+            assert!(matches!(
+                verify_status(&xml::parse(response).unwrap()),
+                Err(NvHttpError::Host { .. })
+            ));
         }
     }
 
