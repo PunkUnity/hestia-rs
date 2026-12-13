@@ -97,7 +97,11 @@ impl NativeDecoder {
                 i32::from(keyframe),
             )
         };
-        if result < 0 { Err(ffmpeg_error(result)) } else { Ok(result > 0) }
+        if result < 0 {
+            Err(ffmpeg_error(result))
+        } else {
+            Ok(result > 0)
+        }
     }
 
     fn receive(&mut self) -> Result<Option<(Picture, Lease)>, String> {
@@ -251,7 +255,10 @@ impl FrameDecoder for Decoder {
 
             // FFmpeg needs us to read pending output before accepting this
             // access unit. Keep the newest decoded picture for presentation.
-            ready = Some(self.receive(out)?.ok_or("Vulkan Video returned no output while its input was full")?);
+            ready = Some(
+                self.receive(out)?
+                    .ok_or("Vulkan Video returned no output while its input was full")?,
+            );
         }
         self.timings.push_back(timing);
         match ready {
