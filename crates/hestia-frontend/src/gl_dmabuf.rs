@@ -101,7 +101,16 @@ unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
 fn texture_modifiers(query: QueryDmaBufModifiers, display: EglDisplay, format: u32) -> Option<Vec<u64>> {
     let mut count = 0;
     // SAFETY: a zero capacity query returns the number of modifiers.
-    let found = unsafe { query(display, format as EglInt, 0, ptr::null_mut(), ptr::null_mut(), &mut count) };
+    let found = unsafe {
+        query(
+            display,
+            format as EglInt,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut count,
+        )
+    };
     if found == 0 || count < 0 {
         return None;
     }
@@ -409,7 +418,10 @@ mod tests {
 
     #[test]
     fn excludes_modifiers_that_require_external_textures() {
-        assert_eq!(texture_modifiers(sample_modifiers, ptr::null_mut(), DRM_FORMAT_R8), Some(vec![0, 43]));
+        assert_eq!(
+            texture_modifiers(sample_modifiers, ptr::null_mut(), DRM_FORMAT_R8),
+            Some(vec![0, 43])
+        );
     }
 
     #[test]

@@ -454,7 +454,13 @@ mod tests {
         assert!(output.dmabuf());
         assert!(output.vulkan_dmabuf_renderer().is_none());
 
-        status.set_dmabuf(Some(node.clone()), Some(Nv12Modifiers { luma: vec![0], chroma: vec![1] }));
+        status.set_dmabuf(
+            Some(node.clone()),
+            Some(Nv12Modifiers {
+                luma: vec![0],
+                chroma: vec![1],
+            }),
+        );
         let (selected, modifiers) = output.vulkan_dmabuf_renderer().unwrap();
         assert_eq!(selected, node);
         assert!(modifiers.supports(0, 1));
