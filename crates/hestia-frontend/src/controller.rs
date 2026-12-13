@@ -1022,6 +1022,10 @@ impl Controller {
                             return;
                         }
                         report::launched(&session_report, &session);
+                        if let Some(reason) = &session.hdr_fallback {
+                            report::lock(&session_report).field("Launch", "HDR fallback", reason);
+                            c.toast(format!("Streaming in SDR. {reason}"));
+                        }
                         if let Some(why) = &session.prepare_error {
                             c.toast(format!(
                                 "Hermes declined to prepare this session ({why}); streaming in standard mode"

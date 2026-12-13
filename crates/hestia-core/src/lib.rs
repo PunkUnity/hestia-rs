@@ -366,6 +366,8 @@ pub struct LaunchedSession {
     /// Why the capability check or session preparation failed. The app
     /// was launched in plain GameStream mode instead.
     pub prepare_error: Option<String>,
+    /// The host reason for retrying the launch in SDR.
+    pub hdr_fallback: Option<String>,
     /// Settings in effect when the app was launched.
     pub settings: StreamSettings,
 }
@@ -1490,7 +1492,7 @@ impl HestiaClient {
             ));
         }
 
-        let (settings, video) = select(&server_info)?;
+        let (mut settings, video) = select(&server_info)?;
         if settings.codec == CodecPreference::PyroWave {
             if settings.video_range.is_hdr() {
                 return Err(CoreError::Invalid(
@@ -1512,30 +1514,42 @@ impl HestiaClient {
             AudioLayout::Surround51 => AudioConfig::Surround51,
             AudioLayout::Surround71 => AudioConfig::Surround71,
         };
-        request.hdr = settings.video_range.is_hdr();
         request.virtual_display = settings.virtual_display && server_info.virtual_display_capable;
         if settings.scale_factor != 100 {
             request.scale_factor = Some(settings.scale_factor);
         }
 
-        let (prepared, prepare_error) = match self.prepare_hermes_session(&client, &settings, device, app_id) {
-            Ok(prepared) => (prepared, None),
-            Err(why) => {
-                warn!("Hermes session not prepared, continuing with plain GameStream: {why}");
-                (None, Some(why))
+        let mut hdr_fallback = None;
+        let (response, prepared, prepare_error) = loop {
+            request.hdr = settings.video_range.is_hdr();
+            let (prepared, prepare_error) = match self.prepare_hermes_session(&client, &settings, device, app_id) {
+                Ok(prepared) => (prepared, None),
+                Err(why) => {
+                    warn!("Hermes session not prepared, continuing with plain GameStream: {why}");
+                    (None, Some(why))
+                }
+            };
+
+            let launch = if server_info.is_busy() {
+                client.resume(&request)
+            } else {
+                client.launch(&request)
+            }
+            .inspect_err(|_| {
+                if prepared.is_some() {
+                    release_hermes_session(&client);
+                }
+            });
+            match launch {
+                Ok(response) => break (response, prepared, prepare_error),
+                Err(hestia_nvhttp::NvHttpError::RetryWithSdr(reason)) if request.hdr => {
+                    warn!("Retrying launch in SDR: {reason}");
+                    settings.video_range = VideoRange::Sdr;
+                    hdr_fallback = Some(reason);
+                }
+                Err(error) => return Err(error.into()),
             }
         };
-
-        let response = if server_info.is_busy() {
-            client.resume(&request)
-        } else {
-            client.launch(&request)
-        }
-        .inspect_err(|_| {
-            if prepared.is_some() {
-                release_hermes_session(&client);
-            }
-        })?;
         info!("session started on {}: {}", record.name, response.session_url);
 
         Ok((
@@ -1546,6 +1560,7 @@ impl HestiaClient {
                 server_info,
                 prepared,
                 prepare_error,
+                hdr_fallback,
                 settings,
             },
             video,
@@ -1786,6 +1801,7 @@ mod tests {
             },
             prepared: None,
             prepare_error: None,
+            hdr_fallback: None,
             settings: StreamSettings {
                 bitrate_kbps: 15_000,
                 codec,
