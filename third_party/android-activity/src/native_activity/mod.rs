@@ -574,7 +574,22 @@ impl InputIteratorInner<'_> {
         if let Ok(Some(ndk_event)) = queue.event() {
             log::trace!("queue: got event: {ndk_event:?}");
 
-            if let Some(ndk_event) = queue.pre_dispatch(ndk_event) {
+            // Hestia RS patch: keys the application asks for skip the
+            // input method's pre-dispatch (see `set_pre_ime_key_filter`).
+            let ndk_event = match ndk_event {
+                ndk::event::InputEvent::KeyEvent(e) => {
+                    let key = input::KeyEvent::new(e);
+                    let skip = crate::skips_ime(&key);
+                    let e = ndk::event::InputEvent::KeyEvent(key.into_ndk_event());
+                    if skip {
+                        Some(e)
+                    } else {
+                        queue.pre_dispatch(e)
+                    }
+                }
+                e => queue.pre_dispatch(e),
+            };
+            if let Some(ndk_event) = ndk_event {
                 let event = match ndk_event {
                     ndk::event::InputEvent::MotionEvent(e) => {
                         input::InputEvent::MotionEvent(input::MotionEvent::new(e))

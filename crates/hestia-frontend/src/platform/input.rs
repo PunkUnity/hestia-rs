@@ -65,6 +65,16 @@ pub fn android_input_hook(event: &android_activity::input::InputEvent<'_>) -> bo
     }
 }
 
+/// Whether a key skips the keyboard app and comes to [`android_input_hook`]
+/// first (the patched android-activity's pre-IME filter): a hardware
+/// keyboard's keys while streaming. Otherwise, once the toolkit's text
+/// editor has the focus, the keyboard app takes the letters to build words
+/// and only some reach the host. On-screen keyboards' keys are left to it.
+#[cfg(target_os = "android")]
+pub fn android_key_skips_ime(key: &android_activity::input::KeyEvent<'_>) -> bool {
+    super::gamepads::streaming() && android::is_hardware_key(key)
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use android_activity::input::{
@@ -83,19 +93,24 @@ mod android {
     /// On-screen keyboards have none: they type characters, which the
     /// toolkit's key events carry.
     pub(super) fn key(key: &KeyEvent<'_>) -> bool {
-        let code = key.scan_code();
-        if code <= 0
-            || key.device_id() == VIRTUAL_KEYBOARD
-            || crate::gamepad::is_controller_source(u32::from(key.source()))
-        {
+        if !is_hardware_key(key) {
             return false;
         }
+        let code = key.scan_code();
         let pressed = match key.action() {
             KeyAction::Down => true,
             KeyAction::Up => false,
             _ => return false,
         };
         super::physical_key(code as u32, pressed, key.repeat_count() > 0)
+    }
+
+    /// A key of a hardware keyboard: it has a scan code and isn't from an
+    /// on-screen keyboard or a game controller.
+    pub(super) fn is_hardware_key(key: &KeyEvent<'_>) -> bool {
+        key.scan_code() > 0
+            && key.device_id() != VIRTUAL_KEYBOARD
+            && !crate::gamepad::is_controller_source(u32::from(key.source()))
     }
 
     /// Fingers and pens on the touch screen (mice and touchpads are the

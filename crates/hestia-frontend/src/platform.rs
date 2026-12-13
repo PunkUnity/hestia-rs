@@ -30,7 +30,7 @@ pub use gamepads::{
     set_gamepads_streaming,
 };
 #[cfg(target_os = "android")]
-pub use input::android_input_hook;
+pub use input::{android_input_hook, android_key_skips_ime};
 pub use input::{has_pointer_capture, set_key_sink, set_pointer_sink};
 pub use keyboard::{has_physical_keyboard, has_soft_keyboard, set_ime_sink, set_keyboard_visible};
 #[cfg(target_os = "android")]

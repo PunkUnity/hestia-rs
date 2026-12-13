@@ -388,6 +388,29 @@ mod init;
 pub mod input;
 use input::KeyCharacterMap;
 
+// Hestia RS patch: keys the application takes before the input method.
+static PRE_IME_KEY_FILTER: RwLock<Option<fn(&input::KeyEvent<'_>) -> bool>> = RwLock::new(None);
+
+/// Hestia RS patch. Picks the keys the application is given before the
+/// input method (the keyboard app) sees them.
+///
+/// A native activity first receives each key ahead of the input method, but
+/// the input queue's pre-dispatch then passes it straight to the input
+/// method, and the application only gets what the input method doesn't
+/// take. While a text editor has the focus, a keyboard app takes a hardware
+/// keyboard's letters to build words. Keys the filter returns true for skip
+/// that step: the application's handler sees them first, and only those it
+/// leaves unhandled go on to the input method, as usual.
+pub fn set_pre_ime_key_filter(filter: Option<fn(&input::KeyEvent<'_>) -> bool>) {
+    *PRE_IME_KEY_FILTER.write().unwrap_or_else(|e| e.into_inner()) = filter;
+}
+
+#[cfg_attr(not(feature = "native-activity"), allow(dead_code))]
+pub(crate) fn skips_ime(key: &input::KeyEvent<'_>) -> bool {
+    let filter = *PRE_IME_KEY_FILTER.read().unwrap_or_else(|e| e.into_inner());
+    filter.is_some_and(|filter| filter(key))
+}
+
 mod config;
 pub use config::ConfigurationRef;
 

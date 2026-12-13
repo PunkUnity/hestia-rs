@@ -97,3 +97,6 @@ opt-level = 3
 # and mouse-wheel fix; see third_party/i-slint-backend-android-activity.
 [patch.crates-io]
 i-slint-backend-android-activity = { path = "third_party/i-slint-backend-android-activity" }
+# android-activity with a filter for keys the app takes before the keyboard
+# app (hardware keyboards while streaming); see third_party/android-activity.
+android-activity = { path = "third_party/android-activity" }

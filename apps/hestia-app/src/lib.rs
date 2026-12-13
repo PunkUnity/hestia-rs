@@ -106,6 +106,8 @@ fn android_main(app: slint::android::AndroidApp) {
     i_slint_backend_android_activity::set_input_hook(|event| {
         android_pip::blocks_input() || hestia_frontend::platform::android_input_hook(event)
     });
+    // A hardware keyboard's keys reach that hook before the keyboard app.
+    slint::android::android_activity::set_pre_ime_key_filter(Some(hestia_frontend::platform::android_key_skips_ime));
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/hestia-rs"));
