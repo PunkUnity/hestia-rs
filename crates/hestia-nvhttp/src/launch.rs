@@ -175,6 +175,10 @@ mod tests {
         let mut request = LaunchRequest::new(1, 1920, 1080, 60);
         request.prefer_vulkan_video = true;
         let query = request.query_pairs();
-        assert!(query.iter().any(|(key, value)| *key == "preferVulkanVideo" && value == "1"));
+        assert!(
+            query
+                .iter()
+                .any(|(key, value)| *key == "preferVulkanVideo" && value == "1")
+        );
     }
 }
