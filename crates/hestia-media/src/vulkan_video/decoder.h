@@ -33,7 +33,7 @@ struct hestia_vk_picture {
 };
 
 int hestia_vk_open(struct hestia_vk_decoder **decoder, const char *render_node,
-                   enum hestia_vk_codec codec);
+                   enum hestia_vk_codec codec, uint32_t width, uint32_t height);
 void hestia_vk_close(struct hestia_vk_decoder *decoder);
 // 1 if the packet was accepted, 0 if decoded output must be read first.
 int hestia_vk_send(struct hestia_vk_decoder *decoder, const uint8_t *data,

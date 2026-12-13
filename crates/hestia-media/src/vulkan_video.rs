@@ -36,7 +36,13 @@ struct Picture {
 }
 
 unsafe extern "C" {
-    fn hestia_vk_open(decoder: *mut *mut c_void, render_node: *const c_char, codec: c_int) -> c_int;
+    fn hestia_vk_open(
+        decoder: *mut *mut c_void,
+        render_node: *const c_char,
+        codec: c_int,
+        width: u32,
+        height: u32,
+    ) -> c_int;
     fn hestia_vk_close(decoder: *mut c_void);
     fn hestia_vk_send(decoder: *mut c_void, data: *const u8, size: usize, pts: i64, keyframe: c_int) -> c_int;
     fn hestia_vk_receive(decoder: *mut c_void, picture: *mut Picture) -> c_int;
@@ -65,7 +71,7 @@ struct NativeDecoder {
 unsafe impl Send for NativeDecoder {}
 
 impl NativeDecoder {
-    fn open(node: &CStr, codec: VideoCodec) -> Result<Self, String> {
+    fn open(node: &CStr, codec: VideoCodec, width: u32, height: u32) -> Result<Self, String> {
         let codec = match codec {
             VideoCodec::H264 => 0,
             VideoCodec::Hevc => 1,
@@ -74,7 +80,7 @@ impl NativeDecoder {
         };
         let mut decoder = ptr::null_mut();
         // SAFETY: the output pointer is writable and node is NUL-terminated.
-        let result = unsafe { hestia_vk_open(&mut decoder, node.as_ptr(), codec) };
+        let result = unsafe { hestia_vk_open(&mut decoder, node.as_ptr(), codec, width, height) };
         if result < 0 {
             return Err(ffmpeg_error(result));
         }
@@ -215,11 +221,11 @@ impl FrameDecoder for Decoder {
         self.formats.contains(&format)
     }
 
-    fn configure(&mut self, format: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+    fn configure(&mut self, format: VideoFormat, width: u32, height: u32, _: u32) -> Result<(), String> {
         if !self.supports(format) {
             return Err("Vulkan Video output supports only the probed NV12 formats".into());
         }
-        self.native = Some(NativeDecoder::open(&self.node, format.codec)?);
+        self.native = Some(NativeDecoder::open(&self.node, format.codec, width, height)?);
         self.timings.clear();
         self.failure = None;
         Ok(())
@@ -305,7 +311,7 @@ pub fn probe(colorimetry: Colorimetry, output: Arc<GpuOutput>, width: u32, heigh
             continue;
         };
         let result = (|| {
-            let mut decoder = NativeDecoder::open(&node, codec)?;
+            let mut decoder = NativeDecoder::open(&node, codec, width, height)?;
             for (index, packet) in units.into_iter().enumerate() {
                 let accepted = decoder.try_send(packet, index as i64, index == 0)?;
                 if let Some((picture, _lease)) = decoder.receive()? {
@@ -355,6 +361,8 @@ mod tests {
 
     #[test]
     fn unavailable_render_node_cannot_open_a_decoder() {
-        assert!(NativeDecoder::open(c"/dev/dri/hestia-test-missing-render-node", VideoCodec::H264).is_err());
+        assert!(
+            NativeDecoder::open(c"/dev/dri/hestia-test-missing-render-node", VideoCodec::H264, 1920, 1080).is_err()
+        );
     }
 }
