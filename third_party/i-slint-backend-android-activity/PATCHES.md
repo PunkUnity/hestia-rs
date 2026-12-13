@@ -28,5 +28,10 @@
    Report the keyboard rectangle in Slint window coordinates, including in
    Android split-screen and freeform windows.
 
+6. **Physical keyboard before the IME** (`SlintAndroidJavaHelper.java`,
+   `javahelper.rs`, `lib.rs`). If the Slint text editor has Android focus,
+   offer its key events to the application before the IME. The stream can
+   consume physical keys it owns while leaving normal editor focus intact.
+
 To update, copy the new upstream directory, reapply the changes listed above,
 and bump the pinned Slint version in the root `Cargo.toml` and this crate.

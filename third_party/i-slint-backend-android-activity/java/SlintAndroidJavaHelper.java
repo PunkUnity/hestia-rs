@@ -24,6 +24,7 @@ import android.text.SpannableStringBuilder;
 import android.util.Log;
 import android.view.ActionMode;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
@@ -219,6 +220,18 @@ class SlintInputView extends View {
     @Override
     public boolean onCheckIsTextEditor() {
         return true;
+    }
+
+    @Override
+    public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        int action = event.getAction();
+        if ((action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)
+                && SlintAndroidJavaHelper.pre_ime_key(event.getScanCode(), event.getSource(),
+                        event.getDeviceId(), action == KeyEvent.ACTION_DOWN,
+                        event.getRepeatCount() > 0)) {
+            return true;
+        }
+        return super.onKeyPreIme(keyCode, event);
     }
 
     @Override
@@ -601,6 +614,8 @@ public class SlintAndroidJavaHelper {
     public void finish_activity() {
         mActivity.runOnUiThread(mActivity::finish);
     }
+
+    static native boolean pre_ime_key(int scanCode, int source, int deviceId, boolean pressed, boolean repeat);
 
     public static native void updateText(String text, int cursorPosition, int anchorPosition, int preeditStart,
             int preeditEnd);
