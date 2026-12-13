@@ -361,8 +361,7 @@ mod tests {
 
     #[test]
     fn unavailable_render_node_cannot_open_a_decoder() {
-        assert!(
-            NativeDecoder::open(c"/dev/dri/hestia-test-missing-render-node", VideoCodec::H264, 1920, 1080).is_err()
-        );
+        let missing = c"/dev/dri/hestia-test-missing-render-node";
+        assert!(NativeDecoder::open(missing, VideoCodec::H264, 1920, 1080).is_err());
     }
 }
