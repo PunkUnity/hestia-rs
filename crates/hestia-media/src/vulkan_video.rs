@@ -85,7 +85,7 @@ impl NativeDecoder {
         })
     }
 
-    fn send(&mut self, bytes: &[u8], pts: i64, keyframe: bool) -> Result<(), String> {
+    fn try_send(&mut self, bytes: &[u8], pts: i64, keyframe: bool) -> Result<bool, String> {
         let _guard = self.gate.lock().unwrap_or_else(|error| error.into_inner());
         // SAFETY: decoder is live and the call copies the packet bytes before returning.
         let result = unsafe {
@@ -97,7 +97,7 @@ impl NativeDecoder {
                 i32::from(keyframe),
             )
         };
-        if result < 0 { Err(ffmpeg_error(result)) } else { Ok(()) }
+        if result < 0 { Err(ffmpeg_error(result)) } else { Ok(result > 0) }
     }
 
     fn receive(&mut self) -> Result<Option<(Picture, Lease)>, String> {
@@ -241,11 +241,23 @@ impl FrameDecoder for Decoder {
         if self.timings.len() >= 32 {
             return Err("Vulkan Video stopped returning queued pictures".into());
         }
-        let native = self.native.as_mut().ok_or("Vulkan Video was not configured")?;
-        timing.codec_input_at = Instant::now();
-        native.send(&frame.data, i64::from(frame.frame_number), frame.keyframe)?;
+        let mut ready = None;
+        loop {
+            let native = self.native.as_mut().ok_or("Vulkan Video was not configured")?;
+            timing.codec_input_at = Instant::now();
+            if native.try_send(&frame.data, i64::from(frame.frame_number), frame.keyframe)? {
+                break;
+            }
+
+            // FFmpeg needs us to read pending output before accepting this
+            // access unit. Keep the newest decoded picture for presentation.
+            ready = Some(self.receive(out)?.ok_or("Vulkan Video returned no output while its input was full")?);
+        }
         self.timings.push_back(timing);
-        self.receive(out)
+        match ready {
+            Some(timing) => Ok(Some(timing)),
+            None => self.receive(out),
+        }
     }
 
     fn output_poll_interval(&self) -> Option<Duration> {
@@ -284,9 +296,12 @@ pub fn probe(colorimetry: Colorimetry, output: Arc<GpuOutput>, width: u32, heigh
         let result = (|| {
             let mut decoder = NativeDecoder::open(&node, codec)?;
             for (index, packet) in units.into_iter().enumerate() {
-                decoder.send(packet, index as i64, index == 0)?;
+                let accepted = decoder.try_send(packet, index as i64, index == 0)?;
                 if decoder.receive()?.is_some() {
                     return Ok(());
+                }
+                if !accepted {
+                    return Err("Vulkan Video returned no output while its input was full".into());
                 }
             }
             Err("decoder produced no exportable frames".to_owned())

@@ -35,6 +35,7 @@ struct hestia_vk_picture {
 int hestia_vk_open(struct hestia_vk_decoder **decoder, const char *render_node,
                    enum hestia_vk_codec codec);
 void hestia_vk_close(struct hestia_vk_decoder *decoder);
+// 1 if the packet was accepted, 0 if decoded output must be read first.
 int hestia_vk_send(struct hestia_vk_decoder *decoder, const uint8_t *data,
                    size_t size, int64_t pts, int keyframe);
 // 1 for a picture, 0 when no picture is available, or a negative FFmpeg error.

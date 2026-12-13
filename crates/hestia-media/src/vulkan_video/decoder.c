@@ -135,7 +135,10 @@ int hestia_vk_send(struct hestia_vk_decoder *decoder, const uint8_t *data,
     }
     error = avcodec_send_packet(decoder->codec, packet);
     av_packet_unref(packet);
-    return error;
+    if (error == AVERROR(EAGAIN)) {
+        return 0;
+    }
+    return error < 0 ? error : 1;
 }
 
 static int add_plane(struct hestia_vk_picture *picture, const AVDRMFrameDescriptor *descriptor,
