@@ -77,6 +77,11 @@ fn clip(codec: VideoCodec, width: u32, height: u32) -> Option<Clip> {
     Some(Clip { width, height, data })
 }
 
+#[cfg(all(feature = "vulkan-video", target_os = "linux"))]
+pub(crate) fn vulkan_probe_units(codec: VideoCodec, width: u32, height: u32) -> Option<Vec<&'static [u8]>> {
+    clip(codec, width, height)?.access_units().ok()
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Score {
     codec: VideoCodec,

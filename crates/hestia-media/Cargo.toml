@@ -17,6 +17,8 @@ audio = ["dep:opus", "dep:cpal", "dep:alsa"]
 # Hardware H.264/HEVC/AV1 decoding through VA-API (Linux only; builds
 # against libva's headers and links libva, libva-drm and libgbm).
 vaapi = ["dep:cros-codecs"]
+# Opt-in Linux Vulkan Video decoder using FFmpeg and DRM PRIME output.
+vulkan-video = ["dep:cc", "dep:pkg-config"]
 
 [dependencies]
 hestia-stream.workspace = true
@@ -39,3 +41,7 @@ ndk-sys = { version = "0.6", features = ["audio"] }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 libloading = "0.8"
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }

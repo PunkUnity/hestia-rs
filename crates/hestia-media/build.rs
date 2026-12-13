@@ -13,6 +13,9 @@ use std::env;
 use std::process::Command;
 
 fn main() {
+    #[cfg(feature = "vulkan-video")]
+    build_vulkan_video();
+
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=OPENH264_NO_ASM");
     println!("cargo::rerun-if-env-changed=NASM");
@@ -33,5 +36,30 @@ fn main() {
             "cargo::warning=nasm not found: OpenH264 will decode without its x86 SIMD code (about 25% slower). \
              Install nasm, then rebuild it with `cargo clean -p openh264-sys2`."
         );
+    }
+}
+
+#[cfg(feature = "vulkan-video")]
+fn build_vulkan_video() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+
+    let dependencies = ["libavcodec", "libavutil", "vulkan"];
+    let mut build = cc::Build::new();
+    for name in dependencies {
+        let library = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe(name)
+            .unwrap_or_else(|error| panic!("Linux Vulkan Video needs {name} development files: {error}"));
+        for include in library.include_paths {
+            build.include(include);
+        }
+    }
+    println!("cargo::rerun-if-changed=src/vulkan_video/decoder.c");
+    println!("cargo::rerun-if-changed=src/vulkan_video/decoder.h");
+    build.file("src/vulkan_video/decoder.c").compile("hestia_vulkan_video");
+    for name in dependencies {
+        pkg_config::probe_library(name).expect("development libraries checked before compilation");
     }
 }
