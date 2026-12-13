@@ -681,45 +681,7 @@ public final class HestiaHelper {
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
                 window.getDecorView().setSystemUiVisibility(on ? flags : 0);
             }
-            sStreamMode = on;
-            setToolkitEditorsFocusable(window.getDecorView(), !on || sKeyboardShown);
         });
-    }
-
-    /** Streaming, and whether the stream's soft keyboard is up (UI thread only). */
-    private static boolean sStreamMode;
-    private static boolean sKeyboardShown;
-
-    /**
-     * The toolkit's hidden text editor can always take the focus, and the
-     * first hardware key gives it the focus. Its input type is text, so the
-     * keyboard app then takes the keys first (the native input queue hands
-     * every key to it) and keeps the letters for a word that is never typed:
-     * only the first letter and keys like Enter reach the stream. While
-     * streaming it can't take the focus, so hardware keys come to the native
-     * side like Moonlight's, which has no text editor in its stream view.
-     * The stream's own soft keyboard view ({@link KeyboardView}) is left
-     * alone: it asks for plain key events and manages its own focus. While
-     * the soft keyboard is up the editors stay focusable, as before this
-     * change: typing on the soft keyboard depends on it, and a hardware
-     * keyboard is only kept away from the keyboard app while it is down.
-     */
-    private static void setToolkitEditorsFocusable(View view, boolean focusable) {
-        if (view instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                setToolkitEditorsFocusable(group.getChildAt(i), focusable);
-            }
-            return;
-        }
-        if (view instanceof KeyboardView || !view.onCheckIsTextEditor()) {
-            return;
-        }
-        if (!focusable) {
-            view.clearFocus();
-        }
-        view.setFocusable(focusable);
-        view.setFocusableInTouchMode(focusable);
     }
 
     private static VideoView sVideoView;
@@ -887,10 +849,6 @@ public final class HestiaHelper {
                 return;
             }
             KeyboardView view = keyboardView(activity);
-            sKeyboardShown = visible;
-            if (sStreamMode) {
-                setToolkitEditorsFocusable(activity.getWindow().getDecorView(), visible);
-            }
             if (visible) {
                 view.setFocusable(true);
                 view.setFocusableInTouchMode(true);
