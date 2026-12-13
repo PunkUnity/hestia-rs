@@ -681,9 +681,14 @@ public final class HestiaHelper {
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
                 window.getDecorView().setSystemUiVisibility(on ? flags : 0);
             }
-            setToolkitEditorsFocusable(window.getDecorView(), !on);
+            sStreamMode = on;
+            setToolkitEditorsFocusable(window.getDecorView(), !on || sKeyboardShown);
         });
     }
+
+    /** Streaming, and whether the stream's soft keyboard is up (UI thread only). */
+    private static boolean sStreamMode;
+    private static boolean sKeyboardShown;
 
     /**
      * The toolkit's hidden text editor can always take the focus, and the
@@ -694,7 +699,10 @@ public final class HestiaHelper {
      * streaming it can't take the focus, so hardware keys come to the native
      * side like Moonlight's, which has no text editor in its stream view.
      * The stream's own soft keyboard view ({@link KeyboardView}) is left
-     * alone: it asks for plain key events and manages its own focus.
+     * alone: it asks for plain key events and manages its own focus. While
+     * the soft keyboard is up the editors stay focusable, as before this
+     * change: typing on the soft keyboard depends on it, and a hardware
+     * keyboard is only kept away from the keyboard app while it is down.
      */
     private static void setToolkitEditorsFocusable(View view, boolean focusable) {
         if (view instanceof ViewGroup) {
@@ -879,6 +887,10 @@ public final class HestiaHelper {
                 return;
             }
             KeyboardView view = keyboardView(activity);
+            sKeyboardShown = visible;
+            if (sStreamMode) {
+                setToolkitEditorsFocusable(activity.getWindow().getDecorView(), visible);
+            }
             if (visible) {
                 view.setFocusable(true);
                 view.setFocusableInTouchMode(true);
