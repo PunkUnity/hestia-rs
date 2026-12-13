@@ -584,9 +584,6 @@ pub(crate) fn pen(pointer: &RawPointer, (x, y): (f32, f32), (width, height): (f3
 
 pub(crate) fn ime(event: ImeEvent, hermes: bool, mut emit: impl FnMut(InputEvent)) {
     match event {
-        ImeEvent::Text(text) if matches!(text.as_str(), "\n" | "\r" | "\r\n") => {
-            typing::special_key_events("enter").into_iter().for_each(emit);
-        }
         ImeEvent::Text(text) if hermes && text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) => {
             // Hermes' Linux keyboard can inject UTF-8 via Ctrl+Shift+U and
             // Return. A greeter can see the Return as a submit. Use the same
@@ -694,15 +691,6 @@ mod tests {
             let mut events = Vec::new();
             ime(ImeEvent::Text(text.into()), hermes, |event| events.push(event));
             assert!(matches!(&events[..], [InputEvent::Text(actual)] if actual == text));
-        }
-    }
-
-    #[test]
-    fn ime_can_commit_enter_as_a_newline() {
-        for text in ["\n", "\r", "\r\n"] {
-            let mut events = Vec::new();
-            ime(ImeEvent::Text(text.into()), true, |event| events.push(event));
-            assert_eq!(events, typing::special_key_events("enter"));
         }
     }
 

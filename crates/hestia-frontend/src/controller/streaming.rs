@@ -51,7 +51,6 @@ pub(super) struct ActiveStream {
     host_id: String,
     /// Type printable ASCII from the on-screen keyboard as key taps.
     ascii_as_keys: bool,
-    ime_input_seen: bool,
     input: StreamInput,
     report: SharedReport,
     decode: Arc<DecodeStats>,
@@ -884,7 +883,6 @@ impl Controller {
             },
             host_id,
             ascii_as_keys: listener.ascii_as_keys,
-            ime_input_seen: false,
             input,
             report: session_report,
             decode,
@@ -1693,14 +1691,8 @@ impl Controller {
 
     /// Text and deletions from the on-screen keyboard, typed on the host.
     pub(super) fn stream_ime(self: &Shared, event: ImeEvent) {
-        if let Some(active) = self.active_stream().as_mut() {
-            stream_input::ime(event, active.ascii_as_keys, |event| {
-                active.out.send(&event);
-                if !active.ime_input_seen {
-                    active.ime_input_seen = true;
-                    info!("queued input from the stream keyboard");
-                }
-            });
+        if let Some(active) = self.active_stream().as_ref() {
+            stream_input::ime(event, active.ascii_as_keys, |event| active.out.send(&event));
         }
     }
 
