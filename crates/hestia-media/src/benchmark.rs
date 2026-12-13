@@ -574,7 +574,7 @@ mod tests {
 
         // Zero-copy, as with the app's GPU video: pictures stay DMA-BUFs.
         let renderer = Arc::new(GpuRendererStatus::default());
-        renderer.set_dmabuf(None);
+        renderer.set_dmabuf(None, None);
         renderer.ready();
         let probe = move || {
             let output = Arc::new(GpuOutput::new(renderer.clone()));

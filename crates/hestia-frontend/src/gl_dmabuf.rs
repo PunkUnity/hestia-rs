@@ -16,7 +16,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
 
-use hestia_media::native_picture::{DmabufPicture, DmabufPlane};
+use hestia_media::native_picture::{DmabufPicture, DmabufPlane, Nv12Modifiers};
 
 type EglDisplay = *mut c_void;
 type EglImage = *mut c_void;
@@ -61,6 +61,8 @@ type DestroySync = unsafe extern "C" fn(EglDisplay, EglSync) -> u32;
 type QueryDisplayAttrib = unsafe extern "C" fn(EglDisplay, EglInt, *mut EglAttrib) -> u32;
 type QueryDeviceString = unsafe extern "C" fn(*mut c_void, EglInt) -> *const c_char;
 
+type QueryDmaBufModifiers = unsafe extern "C" fn(EglDisplay, EglInt, EglInt, *mut u64, *mut u32, *mut EglInt) -> u32;
+
 /// Imports DMA-BUF pictures on the EGL display current when it was made.
 pub struct DmabufImporter {
     display: EglDisplay,
@@ -73,6 +75,7 @@ pub struct DmabufImporter {
     /// `EGL_EXT_image_dma_buf_import_modifiers`: tiled and compressed
     /// buffers can be imported.
     modifiers: bool,
+    query_modifiers: Option<QueryDmaBufModifiers>,
     /// The display's GPU, for decoding on the same one.
     pub render_node: Option<PathBuf>,
 }
@@ -93,6 +96,45 @@ unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
     // SAFETY: `lib` is a dlopen handle; the caller names the right type.
     let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
     (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
+}
+
+fn texture_modifiers(query: QueryDmaBufModifiers, display: EglDisplay, format: u32) -> Option<Vec<u64>> {
+    let mut count = 0;
+    // SAFETY: a zero capacity query returns the number of modifiers.
+    let found = unsafe { query(display, format as EglInt, 0, ptr::null_mut(), ptr::null_mut(), &mut count) };
+    if found == 0 || count < 0 {
+        return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+
+    let mut modifiers = vec![0; count as usize];
+    let mut external_only = vec![0; count as usize];
+    // SAFETY: both arrays have room for count entries. EGLBool is an unsigned int.
+    let found = unsafe {
+        query(
+            display,
+            format as EglInt,
+            count,
+            modifiers.as_mut_ptr(),
+            external_only.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if found == 0 || count < 0 {
+        return None;
+    }
+    // The shader uses GL_TEXTURE_2D, so formats that require
+    // GL_TEXTURE_EXTERNAL_OES cannot carry these plane textures.
+    modifiers.truncate(count as usize);
+    Some(
+        modifiers
+            .into_iter()
+            .zip(external_only)
+            .filter_map(|(modifier, external)| (external == 0).then_some(modifier))
+            .collect(),
+    )
 }
 
 impl DmabufImporter {
@@ -134,6 +176,10 @@ impl DmabufImporter {
             let create_sync = proc_address(c"eglCreateSyncKHR").ok_or_else(|| missing("eglCreateSyncKHR"))?;
             let wait_sync = proc_address(c"eglClientWaitSyncKHR").ok_or_else(|| missing("eglClientWaitSyncKHR"))?;
             let destroy_sync = proc_address(c"eglDestroySyncKHR").ok_or_else(|| missing("eglDestroySyncKHR"))?;
+            let query_modifiers = modifiers
+                .then(|| proc_address(c"eglQueryDmaBufModifiersEXT"))
+                .flatten()
+                .map(|entry| std::mem::transmute::<*mut c_void, QueryDmaBufModifiers>(entry));
             let render_node = render_node(display, query_string, &proc_address);
             Ok(Self {
                 display,
@@ -144,9 +190,18 @@ impl DmabufImporter {
                 destroy_sync: std::mem::transmute::<*mut c_void, DestroySync>(destroy_sync),
                 get_error,
                 modifiers,
+                query_modifiers,
                 render_node,
             })
         }
+    }
+
+    pub fn nv12_modifiers(&self) -> Option<Nv12Modifiers> {
+        let query = self.query_modifiers?;
+        Some(Nv12Modifiers {
+            luma: texture_modifiers(query, self.display, DRM_FORMAT_R8)?,
+            chroma: texture_modifiers(query, self.display, DRM_FORMAT_GR88)?,
+        })
     }
 
     /// The picture's luma and chroma as EGL images, for this frame's draw.
@@ -329,6 +384,33 @@ impl Drop for ImportedNv12<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" fn sample_modifiers(
+        _: EglDisplay,
+        _: EglInt,
+        capacity: EglInt,
+        modifiers: *mut u64,
+        external_only: *mut u32,
+        count: *mut EglInt,
+    ) -> u32 {
+        // SAFETY: texture_modifiers always passes count and allocates both
+        // output arrays at the capacity given by the first call.
+        unsafe {
+            *count = 3;
+            if capacity >= 3 {
+                for (index, (modifier, external)) in [(0, 0), (42, 1), (43, 0)].into_iter().enumerate() {
+                    *modifiers.add(index) = modifier;
+                    *external_only.add(index) = external;
+                }
+            }
+        }
+        1
+    }
+
+    #[test]
+    fn excludes_modifiers_that_require_external_textures() {
+        assert_eq!(texture_modifiers(sample_modifiers, ptr::null_mut(), DRM_FORMAT_R8), Some(vec![0, 43]));
+    }
 
     #[test]
     fn drm_fourccs_match_the_kernel_codes() {

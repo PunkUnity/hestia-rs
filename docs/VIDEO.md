@@ -144,7 +144,8 @@ HESTIA_VULKAN_VIDEO=1 cargo run --release -p hestia-app --features vulkan-video
 
 Enable hardware decoding and GPU video, and choose SDR. Hestia probes
 H.264, HEVC and AV1 using sample access units on the renderer's DRM GPU.
-If the renderer or the device cannot export a usable NV12 picture, the
+Each decoded sample must export luma and chroma with modifiers that EGL
+reports as usable for ordinary 2D textures. If either side lacks support, the
 normal decoder selection remains available. The EGL renderer holds an
 exported frame until its GPU read fence signals. This path supports SDR
 and requires separate hardware testing for each vendor and display stack.

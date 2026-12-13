@@ -263,6 +263,28 @@ impl Drop for PlanarPicture {
     }
 }
 
+/// DRM modifiers the EGL display can sample as regular 2D textures.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct Nv12Modifiers {
+    pub luma: Vec<u64>,
+    pub chroma: Vec<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl Nv12Modifiers {
+    pub fn supports(&self, luma: u64, chroma: u64) -> bool {
+        self.luma.contains(&luma) && self.chroma.contains(&chroma)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct DmabufRenderer {
+    render_node: Option<PathBuf>,
+    nv12_modifiers: Option<Nv12Modifiers>,
+}
+
 /// Availability of a window's native video renderer. Carries no frames.
 #[derive(Default)]
 pub struct GpuRendererStatus {
@@ -271,17 +293,19 @@ pub struct GpuRendererStatus {
     /// The renderer imports DMA-BUF pictures (Linux, EGL).
     #[cfg(target_os = "linux")]
     dmabuf: AtomicBool,
-    /// The DRM render node of the renderer's GPU, when it knows it.
     #[cfg(target_os = "linux")]
-    render_node: Mutex<Option<PathBuf>>,
+    dmabuf_renderer: Mutex<DmabufRenderer>,
 }
 
 impl GpuRendererStatus {
     /// The renderer can draw [`DmabufPicture`]s from buffers on its GPU
     /// (`render_node`, when known: a hardware decoder there shares them).
     #[cfg(target_os = "linux")]
-    pub fn set_dmabuf(&self, render_node: Option<PathBuf>) {
-        *self.render_node.lock().unwrap_or_else(|p| p.into_inner()) = render_node;
+    pub fn set_dmabuf(&self, render_node: Option<PathBuf>, nv12_modifiers: Option<Nv12Modifiers>) {
+        *self.dmabuf_renderer.lock().unwrap_or_else(|p| p.into_inner()) = DmabufRenderer {
+            render_node,
+            nv12_modifiers,
+        };
         self.dmabuf.store(true, Ordering::Release);
     }
 
@@ -301,6 +325,11 @@ impl GpuRendererStatus {
 
     pub fn pause(&self) {
         self.ready.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        {
+            self.dmabuf.store(false, Ordering::Release);
+            *self.dmabuf_renderer.lock().unwrap_or_else(|p| p.into_inner()) = DmabufRenderer::default();
+        }
     }
 
     pub fn fail(&self, why: String) {
@@ -338,13 +367,24 @@ impl GpuOutput {
         self.available() && self.renderer.dmabuf.load(Ordering::Acquire)
     }
 
+    /// Vulkan needs the renderer's GPU and explicit support for both plane formats.
+    #[cfg(target_os = "linux")]
+    pub fn vulkan_dmabuf_renderer(&self) -> Option<(PathBuf, Nv12Modifiers)> {
+        if !self.dmabuf() {
+            return None;
+        }
+        let renderer = self.renderer.dmabuf_renderer.lock().unwrap_or_else(|p| p.into_inner());
+        Some((renderer.render_node.clone()?, renderer.nv12_modifiers.clone()?))
+    }
+
     /// The renderer's GPU, as a DRM render node, when it knows it.
     #[cfg(target_os = "linux")]
     pub fn render_node(&self) -> Option<PathBuf> {
         self.renderer
-            .render_node
+            .dmabuf_renderer
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .render_node
             .clone()
     }
 
@@ -401,6 +441,28 @@ mod tests {
         let y = [0u8; 8];
         let picture = PlanarPicture::copy_from(&pool, (&y, &y, &y), (4, 2, 2), 4, 4, Colorimetry::default());
         assert!(picture.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vulkan_uses_modifiers_for_the_current_renderer() {
+        let status = Arc::new(GpuRendererStatus::default());
+        let output = GpuOutput::new(status.clone());
+        let node = PathBuf::from("/dev/dri/renderD128");
+        status.set_dmabuf(Some(node.clone()), None);
+        status.ready();
+        assert!(output.dmabuf());
+        assert!(output.vulkan_dmabuf_renderer().is_none());
+
+        status.set_dmabuf(Some(node.clone()), Some(Nv12Modifiers { luma: vec![0], chroma: vec![1] }));
+        let (selected, modifiers) = output.vulkan_dmabuf_renderer().unwrap();
+        assert_eq!(selected, node);
+        assert!(modifiers.supports(0, 1));
+        assert!(!modifiers.supports(1, 0));
+        status.pause();
+        status.ready();
+        assert!(!output.dmabuf());
+        assert!(output.vulkan_dmabuf_renderer().is_none());
     }
 
     #[test]

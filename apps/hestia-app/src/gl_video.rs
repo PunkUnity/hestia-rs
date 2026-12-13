@@ -108,7 +108,9 @@ impl Renderer {
                     Some(node) => info!("DMA-BUF video import ready (GPU {})", node.display()),
                     None => info!("DMA-BUF video import ready"),
                 }
-                self.gpu.status.set_dmabuf(importer.render_node.clone());
+                self.gpu
+                    .status
+                    .set_dmabuf(importer.render_node.clone(), importer.nv12_modifiers());
                 self.dmabuf = Some(importer);
             }
             Err(e) => info!("DMA-BUF video import unavailable ({e}): hardware-decoded pictures are copied"),

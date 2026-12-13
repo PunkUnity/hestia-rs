@@ -294,7 +294,11 @@ pub fn probe(colorimetry: Colorimetry, output: Arc<GpuOutput>, width: u32, heigh
     if !output.dmabuf() {
         return None;
     }
-    let node = CString::new(output.render_node()?.as_os_str().as_bytes()).ok()?;
+    let Some((render_node, modifiers)) = output.vulkan_dmabuf_renderer() else {
+        log::debug!("Vulkan Video needs the EGL render node and modifier support for separate NV12 plane textures");
+        return None;
+    };
+    let node = CString::new(render_node.as_os_str().as_bytes()).ok()?;
     let mut formats = Vec::new();
     for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
         let Some(units) = vulkan_probe_units(codec, width, height) else {
@@ -304,8 +308,15 @@ pub fn probe(colorimetry: Colorimetry, output: Arc<GpuOutput>, width: u32, heigh
             let mut decoder = NativeDecoder::open(&node, codec)?;
             for (index, packet) in units.into_iter().enumerate() {
                 let accepted = decoder.try_send(packet, index as i64, index == 0)?;
-                if decoder.receive()?.is_some() {
-                    return Ok(());
+                if let Some((picture, _lease)) = decoder.receive()? {
+                    let [luma, chroma, ..] = picture.planes;
+                    if modifiers.supports(luma.modifier, chroma.modifier) {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "EGL cannot sample the exported NV12 plane modifiers {:#x} and {:#x}",
+                        luma.modifier, chroma.modifier
+                    ));
                 }
                 if !accepted {
                     return Err("Vulkan Video returned no output while its input was full".into());
