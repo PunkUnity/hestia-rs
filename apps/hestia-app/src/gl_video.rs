@@ -159,6 +159,12 @@ impl Renderer {
         }
         let Some(presentation) = self.gpu.active() else { return };
         let Some(frame) = presentation.take_gpu() else { return };
+        if presentation.gpu_waiting()
+            && let Some(ui) = self.weak.upgrade()
+        {
+            // Smoothest kept an earlier picture: the newer one takes the next refresh.
+            ui.window().request_redraw();
+        }
         let Some(result) = self.draw(&frame) else { return };
         match result {
             Ok((size, (texture, resized))) => {

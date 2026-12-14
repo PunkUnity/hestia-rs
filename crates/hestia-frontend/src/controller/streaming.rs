@@ -728,6 +728,7 @@ impl Controller {
             generation,
             video.gpu,
             launched.settings.allow_tearing,
+            launched.settings.frame_pacing == hestia_core::FramePacing::Smoothest,
         ));
         self.gpu_window.set_active(&present);
         let sink = DecodingSink::new(

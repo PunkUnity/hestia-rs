@@ -1617,7 +1617,7 @@ export component SettingsPage inherits Page {
         if (from == root.preview-row) { return dir > 0 ? 0 : root.launch-row; }
         if (from == 0 && dir < 0) { return root.preview-row; }
         if (from == 35) { return dir > 0 ? 4 : 3; }
-        if (root.android && ((from == 3 && dir > 0) || (from == 4 && dir < 0))) { return 35; }
+        if (((from == 3 && dir > 0) || (from == 4 && dir < 0))) { return 35; }
         if (from == 24) { return dir > 0 ? 5 : 4; }
         if (root.android && ((from == 4 && dir > 0) || (from == 5 && dir < 0))) { return 24; }
         if (from == 6 && dir > 0) { return root.android ? root.hdr10plus-row : 15; }
@@ -1916,9 +1916,10 @@ export component SettingsPage inherits Page {
                                 root.sheet = 3;
                             }
                         }
-                        if root.android: ChoiceRow {
+                        ChoiceRow {
                             label: "Video frame pacing";
-                            hint: !root.direct-frame-pacing ? "Uses Direct video with hardware decoding on a supported codec"
+                            hint: !root.android ? (root.frame-pacing == 2 ? "Shows frames that arrive together one refresh apart instead of dropping one (up to one refresh more latency)" : "Shows the newest frame at each refresh")
+                                : !root.direct-frame-pacing ? (root.frame-pacing == 2 ? "Shows frames that arrive together one refresh apart instead of dropping one (up to one refresh more latency)" : "Uses Direct video with hardware decoding on a supported codec")
                                 : root.frame-pacing == 1 ? "Times output to the display refresh"
                                 : root.frame-pacing == 2 ? "Times output to the display refresh and shows frames that arrive together one refresh apart (up to one refresh more latency)"
                                 : "Releases frames as soon as they are decoded";

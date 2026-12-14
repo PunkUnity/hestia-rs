@@ -164,11 +164,22 @@ pub struct Presentation {
 }
 
 impl Presentation {
-    pub(crate) fn new(generation: u64, output: Option<Arc<GpuOutput>>, allow_tearing: bool) -> Self {
+    /// `keep_earlier`: Smoothest pacing (see [`PictureMailbox::keeping_earlier`]).
+    pub(crate) fn new(
+        generation: u64,
+        output: Option<Arc<GpuOutput>>,
+        allow_tearing: bool,
+        keep_earlier: bool,
+    ) -> Self {
         Self {
             generation,
             output,
             allow_tearing,
+            pictures: if keep_earlier {
+                PictureMailbox::keeping_earlier()
+            } else {
+                PictureMailbox::default()
+            },
             ..Self::default()
         }
     }
@@ -208,10 +219,16 @@ impl Presentation {
         self.pictures.discard_native();
     }
 
-    /// The newest native picture, for the renderer to draw now.
+    /// The next native picture, for the renderer to draw now.
     pub fn take_gpu(&self) -> Option<DecodedFrame> {
         let frame = self.pictures.take_native()?;
         self.gpu_available().then_some(frame)
+    }
+
+    /// Another native picture waits for the next refresh (Smoothest pacing
+    /// kept an earlier one): the renderer should request another redraw.
+    pub fn gpu_waiting(&self) -> bool {
+        self.gpu_available() && self.pictures.native_waiting()
     }
 }
 

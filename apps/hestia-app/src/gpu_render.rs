@@ -665,6 +665,12 @@ impl Renderer {
         let Some(gl) = self.gl.as_mut() else { return };
         let Some(presentation) = self.gpu.active() else { return };
         let Some(frame) = presentation.take_gpu() else { return };
+        if presentation.gpu_waiting()
+            && let Some(ui) = self.weak.upgrade()
+        {
+            // Smoothest kept an earlier picture: the newer one takes the next refresh.
+            ui.window().request_redraw();
+        }
         let result = match &frame.buffer {
             FrameBuffer::Native(NativePicture::Android(picture)) => {
                 gl.draw(picture).and_then(|draw| Ok((draw, Some(gl.release_fence()?))))
