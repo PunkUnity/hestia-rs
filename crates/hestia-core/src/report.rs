@@ -493,11 +493,21 @@ impl StreamReport {
             let avg = |f: fn(&StatsSample) -> f64| steady.iter().map(|s| f(s)).sum::<f64>() / n;
             let min_fps = steady.iter().map(|s| s.fps).fold(f64::MAX, f64::min);
             out.push(format!(
-                "Video: {:.1} fps average (lowest {:.1}), {:.1} Mbps",
+                "Video: {:.1} fps forwarded on average (lowest {:.1}), {:.1} Mbps",
                 avg(|s| s.fps),
                 min_fps,
                 avg(|s| s.mbps)
             ));
+            let (direct_fps_sum, direct_samples) = steady
+                .iter()
+                .filter_map(|s| s.direct_release_fps)
+                .fold((0.0, 0), |(sum, count), fps| (sum + fps, count + 1));
+            if direct_samples > 0 {
+                out.push(format!(
+                    "Direct video: {:.1} fps released on average ({direct_samples} sampled windows)",
+                    direct_fps_sum / direct_samples as f64
+                ));
+            }
             out.push(format!(
                 "Network: RTT {:.0} ms average, max {} ms",
                 avg(|s| s.rtt_ms as f64),
@@ -795,6 +805,19 @@ mod tests {
     }
 
     #[test]
+    fn summary_counts_empty_direct_windows_but_omits_unavailable_samples() {
+        let mut report = StreamReport::new("Desktop", 0);
+        for direct_release_fps in [Some(48.0), None, Some(0.0)] {
+            let mut s = sample(60.0, 5, 0);
+            s.direct_release_fps = direct_release_fps;
+            report.sample(s);
+        }
+        let summary = report.summary_lines().join("\n");
+        assert!(summary.contains("Video: 60.0 fps forwarded on average"));
+        assert!(summary.contains("Direct video: 24.0 fps released on average (2 sampled windows)"));
+    }
+
+    #[test]
     fn renders_everything() {
         let mut r = StreamReport::new("Desktop on cachy", 0);
         r.field("Host", "name", "cachy");
@@ -818,7 +841,7 @@ mod tests {
             "First video frame ready for decoding after",
             "first video frame ready for decoding",
             "ended: the app was closed on the host",
-            "Video: 59.3 fps average (lowest 58.0), 20.0 Mbps",
+            "Video: 59.3 fps forwarded on average (lowest 58.0), 20.0 Mbps",
             "Network: RTT 4 ms average, max 5 ms",
             "Losses (last sample): 1 frames lost, 0 complete frames skipped waiting for IDR, 7 packets recovered by FEC",
             "Diagnosis: no per-window bottleneck flagged",
@@ -829,6 +852,7 @@ mod tests {
             assert!(text.contains(needle), "missing {needle:?} in\n{text}");
         }
         assert!(!text.contains("ignored"));
+        assert!(!text.contains("fps released on average"));
         assert!(r.summary_lines()[0].starts_with("Result: the app was closed"));
     }
 
