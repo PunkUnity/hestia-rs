@@ -241,6 +241,7 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         show_report: s.show_stream_report,
         show_menu_button: s.show_menu_button,
         hardware_decoding: s.hardware_decoding,
+        prefer_vulkan_decoder: s.prefer_vulkan_decoder,
         gpu_video: s.gpu_video,
         direct_video: s.direct_video,
         allow_tearing: s.allow_tearing,
@@ -316,6 +317,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         show_stream_report: form.show_report,
         show_menu_button: form.show_menu_button,
         hardware_decoding: form.hardware_decoding,
+        prefer_vulkan_decoder: form.prefer_vulkan_decoder,
         gpu_video: form.gpu_video,
         direct_video: form.direct_video,
         allow_tearing: form.allow_tearing,
@@ -399,6 +401,7 @@ mod mode_tests {
         s.video_range = VideoRange::Hdr10Plus;
         s.hdr_game_mapping = false;
         s.gpu_video = false;
+        s.prefer_vulkan_decoder = true;
         s.direct_video = false;
         s.allow_tearing = true;
         s.frame_pacing = hestia_core::FramePacing::Balanced;

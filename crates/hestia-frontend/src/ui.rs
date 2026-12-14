@@ -185,6 +185,7 @@ pub struct SettingsForm {
     pub show_report: bool,
     pub show_menu_button: bool,
     pub hardware_decoding: bool,
+    pub prefer_vulkan_decoder: bool,
     pub gpu_video: bool,
     pub direct_video: bool,
     pub allow_tearing: bool,

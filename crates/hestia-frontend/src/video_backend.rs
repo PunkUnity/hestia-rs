@@ -150,7 +150,7 @@ impl StreamVideo {
             settings.hardware_decoding,
             |colorimetry| {
                 #[cfg(all(feature = "vulkan-video", target_os = "linux"))]
-                if std::env::var_os("HESTIA_VULKAN_VIDEO").is_some_and(|value| value == "1")
+                if std::env::var_os("HESTIA_VULKAN_VIDEO").map_or(settings.prefer_vulkan_decoder, |value| value == "1")
                     && !settings.video_range.is_hdr()
                     && let Some(output) = &gpu
                 {

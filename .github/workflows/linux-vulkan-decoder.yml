@@ -2,7 +2,7 @@ name: Experimental Linux Vulkan decoder
 
 on:
   push:
-    branches: ['research/linux-vulkan-decoder', 'test/vulkan-linux']
+    branches: ['research/linux-vulkan-decoder', 'test/vulkan-linux', 'work/vulkan-gpu-pipeline']
   workflow_dispatch:
 
 permissions:

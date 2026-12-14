@@ -516,6 +516,7 @@ impl View for SlintView<'_> {
         w.set_cfg_show_report(form.show_report);
         w.set_cfg_show_menu_button(form.show_menu_button);
         w.set_cfg_hardware_decoding(form.hardware_decoding);
+        w.set_cfg_prefer_vulkan_decoder(form.prefer_vulkan_decoder);
         w.set_cfg_gpu_video(form.gpu_video);
         w.set_cfg_direct_video(form.direct_video);
         w.set_cfg_allow_tearing(form.allow_tearing);
@@ -554,6 +555,7 @@ impl View for SlintView<'_> {
             show_report: w.get_cfg_show_report(),
             show_menu_button: w.get_cfg_show_menu_button(),
             hardware_decoding: w.get_cfg_hardware_decoding(),
+            prefer_vulkan_decoder: w.get_cfg_prefer_vulkan_decoder(),
             gpu_video: w.get_cfg_gpu_video(),
             direct_video: w.get_cfg_direct_video(),
             allow_tearing: w.get_cfg_allow_tearing(),

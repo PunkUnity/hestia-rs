@@ -136,13 +136,17 @@ references; libva runs the GPU's decoder. 8-bit 4:2:0 H.264, HEVC and AV1.
 Build the GUI with Cargo feature `vulkan-video` and FFmpeg development
 packages for libavcodec and libavutil, plus Vulkan headers. FFmpeg needs
 Vulkan Video decode, libdrm, and a driver that can export a DRM-modifier
-NV12 decode target. Run the build with the opt-in environment variable.
+NV12 decode target.
 
 ```sh
-HESTIA_VULKAN_VIDEO=1 cargo run --release -p hestia-app --features vulkan-video
+cargo run --release -p hestia-app --features vulkan-video
 ```
 
-Enable hardware decoding and GPU video, and choose SDR. Hestia probes
+Choose SDR and turn on **Hardware decoding** and **Prefer Vulkan Video decoding**
+in the Decoding section. Keep GPU colour conversion enabled. The separate
+Hermes encoding preference controls the host. For command-line testing,
+`HESTIA_VULKAN_VIDEO=1` enables this decoder preference and
+`HESTIA_VULKAN_VIDEO=0` disables it for that launch. Hestia probes
 H.264, HEVC and AV1 on the renderer's DRM GPU. It checks the Vulkan
 profile's coded size limits against the requested stream, then decodes
 sample access units. Each sample must export luma and chroma with modifiers EGL
