@@ -1516,7 +1516,7 @@ export component SettingsPage inherits Page {
     property <[string]> preset-names: ["Custom", "Fast", "Balanced", "Quality", "Battery saver"];
     in property <[string]> codec-names;
     property <[string]> scale-names: ["Fit", "Fill", "Stretch"];
-    property <[string]> pacing-names: ["Prefer lowest latency", "Balanced"];
+    property <[string]> pacing-names: ["Prefer lowest latency", "Balanced", "Smoothest"];
     property <[string]> orientation-names: ["Landscape", "Portrait", "Follow the device"];
     property <[string]> speaker-names: ["Stereo", "5.1 surround", "7.1 surround"];
     property <[string]> launch-styles: ["Flame", "Pulse", "Orbit", "Still"];
@@ -1930,7 +1930,9 @@ export component SettingsPage inherits Page {
                         if root.android: ChoiceRow {
                             label: "Video frame pacing";
                             hint: !root.direct-frame-pacing ? "Uses Direct video with hardware decoding on a supported codec"
-                                : root.frame-pacing == 1 ? "Times output to the display refresh" : "Releases frames as soon as they are decoded";
+                                : root.frame-pacing == 1 ? "Times output to the display refresh"
+                                : root.frame-pacing == 2 ? "Times output to the display refresh and shows frames that arrive together one refresh apart (up to one refresh more latency)"
+                                : "Releases frames as soon as they are decoded";
                             options: root.pacing-names;
                             index <=> root.frame-pacing;
                             want-focus: root.at(35);

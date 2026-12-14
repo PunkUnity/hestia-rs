@@ -133,7 +133,11 @@ impl StreamVideo {
                     colorimetry,
                     candidates,
                     gpu.clone(),
-                    settings.frame_pacing == hestia_core::FramePacing::Balanced,
+                    match settings.frame_pacing {
+                        hestia_core::FramePacing::MinLatency => hestia_media::DirectPacing::Immediate,
+                        hestia_core::FramePacing::Balanced => hestia_media::DirectPacing::Balanced,
+                        hestia_core::FramePacing::Smoothest => hestia_media::DirectPacing::Smoothest,
+                    },
                     ten_bit,
                     dolby,
                 )
