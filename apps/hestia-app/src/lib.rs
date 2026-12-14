@@ -107,6 +107,10 @@ fn android_main(app: slint::android::AndroidApp) {
     i_slint_backend_android_activity::set_input_hook(|event| {
         android_pip::blocks_input() || hestia_frontend::platform::android_input_hook(event)
     });
+    i_slint_backend_android_activity::set_pre_ime_key_hook(|scan_code, source, device_id, pressed, repeat| {
+        !android_pip::blocks_input()
+            && hestia_frontend::platform::android_physical_key(scan_code, source, device_id, pressed, repeat)
+    });
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/hestia-rs"));
