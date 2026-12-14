@@ -32,34 +32,60 @@ for need in "$ANDROID_NDK_HOME" "$ANDROID_JAR" "$tools/aapt2" "$tools/apksigner"
 done
 
 export ANDROID_KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD:-${HESTIA_TEST_KEYSTORE_PASSWORD:-android}}
-export ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS:-${HESTIA_TEST_KEY_ALIAS:-androiddebugkey}}
-key_matches() {
-    local key=$1 certificate_hash
+export ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-${HESTIA_TEST_KEY_PASSWORD:-}}
+find_signing_alias() {
+    local key=$1
     [[ -r $key ]] || return 1
-    LC_ALL=C keytool -list -v -keystore "$key" -alias "$ANDROID_KEY_ALIAS" \
-        -storepass:env ANDROID_KEYSTORE_PASSWORD 2>/dev/null | grep -Fx 'Entry type: PrivateKeyEntry' >/dev/null || return 1
-    certificate_hash=$(keytool -exportcert -keystore "$key" -alias "$ANDROID_KEY_ALIAS" \
-        -storepass:env ANDROID_KEYSTORE_PASSWORD 2>/dev/null | sha256sum) || return 1
-    [[ ${certificate_hash%% *} == "$expected_signer" ]]
+    keytool -J-Duser.language=en -J-Duser.country=US -list -v -keystore "$key" \
+        -storepass:env ANDROID_KEYSTORE_PASSWORD 2>/dev/null |
+        awk -v expected="$expected_signer" '
+            /^Alias name: / { alias = substr($0, 13); private_key = 0; leaf = 0 }
+            /^Entry type: PrivateKeyEntry$/ { private_key = 1 }
+            /^Certificate\[1\]:$/ { leaf = 1 }
+            private_key && leaf && /^[[:space:]]*SHA256:/ {
+                leaf = 0
+                digest = tolower($2)
+                gsub(/:/, "", digest)
+                if (!found && digest == expected) { print alias; found = 1 }
+            }
+            END { if (!found) exit 1 }
+        '
+}
+
+use_matching_keystore() {
+    local alias
+    alias=$(find_signing_alias "$1") || return 1
+    [[ -n $alias ]] || return 1
+    ANDROID_KEYSTORE=$(realpath -- "$1") || return 1
+    ANDROID_KEY_ALIAS=$alias
 }
 
 shopt -s nullglob
 key_candidates=(
     "${ANDROID_KEYSTORE:-}"
     "${HESTIA_TEST_KEYSTORE:-}"
-    "${XDG_CONFIG_HOME:-$HOME/.config}"/hestia-rs/*.keystore
-    "$HOME"/hestia-rs*/tools/test-apk/*.keystore
-    "$HOME"/hestia-test-apk-backup.*/test.keystore
+    "$HOME/.android/debug.keystore"
+    "${XDG_CONFIG_HOME:-$HOME/.config}"/hestia-rs/*.{keystore,jks,p12}
+    "$HOME"/hestia-rs*/tools/test-apk/*.{keystore,jks,p12}
+    "$HOME"/hestia-test-apk-backup.*/*.{keystore,jks,p12}
 )
-export ANDROID_KEYSTORE=
+export ANDROID_KEYSTORE= ANDROID_KEY_ALIAS=
 for key in "${key_candidates[@]}"; do
-    if key_matches "$key"; then
-        ANDROID_KEYSTORE=$(realpath -- "$key")
+    if [[ -n $key ]] && use_matching_keystore "$key"; then
         break
     fi
 done
 if [[ -z $ANDROID_KEYSTORE ]]; then
-    printf '%s\n' 'The installed Vulkan signing key was not found. Set ANDROID_KEYSTORE to your existing Vulkan keystore and check its alias and password.' >&2
+    while IFS= read -r -d '' key; do
+        if use_matching_keystore "$key"; then
+            break
+        fi
+    done < <(find "$HOME" -maxdepth 6 \
+        \( -type d \( -name .git -o -name .cache -o -name .gradle -o -name .rustup -o -name node_modules -o -name target \) -prune \) -o \
+        \( -type f \( -iname '*.keystore' -o -iname '*.jks' -o -iname '*.p12' \) -print0 \) 2>/dev/null)
+fi
+if [[ -z $ANDROID_KEYSTORE ]]; then
+    printf '%s\n' 'No local keystore matched the installed Vulkan APK certificate. The Vulkan APK was not rebuilt.' >&2
     exit 1
 fi
 
