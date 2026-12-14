@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rayon::prelude::*;
+
 use crate::Colorimetry;
 
 /// The decoder transfers ownership to the renderer.
@@ -220,40 +222,61 @@ impl PlanarPicture {
     }
 }
 
+/// Rows per parallel task: enough work to outweigh scheduling.
+const ROWS_PER_TASK: usize = 64;
+
+/// Whether `src` holds `rows` rows of `width` bytes, `stride` apart.
+fn holds_rows(src: &[u8], stride: usize, width: usize, rows: usize) -> bool {
+    rows == 0
+        || (rows - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(width))
+            .is_some_and(|n| n <= src.len())
+}
+
 /// Copies `dst.len() / width` rows of `width` bytes from a strided plane.
+/// Rows are copied in parallel: a 4K picture is too much for one core to
+/// copy within a 120 Hz frame.
 fn copy_plane(src: &[u8], stride: usize, width: usize, dst: &mut [u8]) -> bool {
     if width == 0 {
         return true;
     }
-    for (row, out) in dst.chunks_exact_mut(width).enumerate() {
-        let Some(line) = src.get(row * stride..row * stride + width) else {
-            return false;
-        };
-        out.copy_from_slice(line);
+    if !holds_rows(src, stride, width, dst.len() / width) {
+        return false;
     }
+    dst.par_chunks_exact_mut(width)
+        .with_min_len(ROWS_PER_TASK)
+        .enumerate()
+        .for_each(|(row, out)| out.copy_from_slice(&src[row * stride..row * stride + width]));
     true
 }
 
 /// Splits rows of interleaved UV pairs into separate U and V planes of
-/// `width` samples per row.
+/// `width` samples per row, in parallel like [`copy_plane`].
 fn split_chroma(src: &[u8], stride: usize, width: usize, u: &mut [u8], v: &mut [u8]) -> bool {
     if width == 0 {
         return true;
     }
-    for (row, (u_row, v_row)) in u.chunks_exact_mut(width).zip(v.chunks_exact_mut(width)).enumerate() {
-        let Some(line) = src.get(row * stride..row * stride + 2 * width) else {
-            return false;
-        };
-        for (&[cb, cr], (u, v)) in line
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(u_row.iter_mut().zip(v_row.iter_mut()))
-        {
-            *u = cb;
-            *v = cr;
-        }
+    let rows = (u.len() / width).min(v.len() / width);
+    if !holds_rows(src, stride, 2 * width, rows) {
+        return false;
     }
+    u.par_chunks_exact_mut(width)
+        .zip(v.par_chunks_exact_mut(width))
+        .with_min_len(ROWS_PER_TASK)
+        .enumerate()
+        .for_each(|(row, (u_row, v_row))| {
+            let line = &src[row * stride..row * stride + 2 * width];
+            for (&[cb, cr], (u, v)) in line
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(u_row.iter_mut().zip(v_row.iter_mut()))
+            {
+                *u = cb;
+                *v = cr;
+            }
+        });
     true
 }
 
