@@ -981,11 +981,20 @@ impl Controller {
                     .launch_with_video(&id, app_id, &device, |info| {
                         use crate::video_backend::StreamVideo;
                         use hestia_core::CoreError;
+                        use hestia_core::nvhttp::codecs::{SCM_AV1_MAIN10, SCM_HEVC_MAIN10};
 
                         let mut effective = settings.clone();
-                        let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info.codec_mode_support)
+                        // Hermes can select a different encoder during launch.
+                        // Check what the device can decode until the host returns
+                        // the codec flags for the newly selected encoder.
+                        let host_modes = if effective.prefers_vulkan_encoder() {
+                            info.codec_mode_support | SCM_AV1_MAIN10 | SCM_HEVC_MAIN10
+                        } else {
+                            info.codec_mode_support
+                        };
+                        let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, host_modes)
                             .map_err(CoreError::Invalid)?;
-                        launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info.codec_mode_support);
+                        launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, host_modes);
                         if launch.hdr_fallback {
                             report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
                         }
@@ -1022,6 +1031,10 @@ impl Controller {
                             return;
                         }
                         report::launched(&session_report, &session);
+                        if let Some(reason) = &session.hdr_fallback {
+                            report::lock(&session_report).field("Launch", "HDR fallback", reason);
+                            c.toast(format!("Streaming in SDR. {reason}"));
+                        }
                         if let Some(why) = &session.prepare_error {
                             c.toast(format!(
                                 "Hermes declined to prepare this session ({why}); streaming in standard mode"

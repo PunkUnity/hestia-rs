@@ -72,6 +72,8 @@ struct HdrStatus {
     hdr10plus_negotiated: bool,
     host_hdr: Option<bool>,
     dynamic_metadata: bool,
+    sdr_notice_shown: bool,
+    host_sdr_reported: bool,
 }
 
 impl HdrStatus {
@@ -91,6 +93,26 @@ impl HdrStatus {
             }
             (_, Some(true)) => Some("Receiving HDR10 video."),
             _ => None,
+        }
+    }
+
+    fn take_notice(&mut self) -> Option<&'static str> {
+        let notice = self.notice()?;
+        if self.ten_bit == Some(false) || self.host_hdr == Some(false) {
+            if self.sdr_notice_shown {
+                return None;
+            }
+            self.sdr_notice_shown = true;
+        }
+        Some(notice)
+    }
+
+    fn take_host_sdr_fallback(&mut self) -> bool {
+        if self.requested.is_hdr() && self.host_hdr == Some(false) && !self.host_sdr_reported {
+            self.host_sdr_reported = true;
+            true
+        } else {
+            false
         }
     }
 }
@@ -353,18 +375,36 @@ struct Listener {
 
 impl Listener {
     fn update_hdr(&self, update: impl FnOnce(&mut HdrStatus)) {
-        let notice = {
+        let (notice, report_fallback) = {
             let mut status = self.hdr.lock().unwrap_or_else(|p| p.into_inner());
             let before = status.notice();
             update(&mut status);
-            status.notice().filter(|after| Some(*after) != before)
+            (
+                status.notice().filter(|after| Some(*after) != before),
+                status.take_host_sdr_fallback(),
+            )
         };
+        if report_fallback {
+            info!("HDR was requested; the host is sending SDR");
+            report::lock(&self.report).field("Launch", "HDR fallback", "host HDR mode off");
+        }
         if let Some(notice) = notice {
             let controller = self.controller.clone();
             let generation = self.generation;
+            let hdr = self.hdr.clone();
             self.controller.ui(move |ui| {
                 if ui.screen() == Screen::Stream && controller.stream_is(generation) {
-                    controller.toast(notice);
+                    let text = {
+                        let mut status = hdr.lock().unwrap_or_else(|p| p.into_inner());
+                        if status.notice() == Some(notice) {
+                            status.take_notice()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(text) = text {
+                        controller.toast(text);
+                    }
                 }
             });
         }
@@ -987,7 +1027,7 @@ impl Controller {
                 let stream_notice = if launch.hdr_fallback {
                     Some(super::launch::HDR_FALLBACK_NOTICE)
                 } else {
-                    hdr.lock().unwrap_or_else(|p| p.into_inner()).notice()
+                    hdr.lock().unwrap_or_else(|p| p.into_inner()).take_notice()
                 };
                 // The host's notices (why HDR is 8-bit, for one) first, then the
                 // stream's own, in one toast that stays a little longer.
@@ -1842,6 +1882,38 @@ mod tests {
         assert_eq!(status.notice(), Some("Receiving HDR10. Waiting for HDR10+ metadata."));
         status.dynamic_metadata = true;
         assert_eq!(status.notice(), Some("Receiving HDR10+ video and dynamic metadata."));
+    }
+
+    #[test]
+    fn host_sdr_fallback_is_reported_and_shown_once() {
+        let mut status = super::HdrStatus {
+            requested: VideoRange::Hdr,
+            ten_bit: Some(true),
+            ..Default::default()
+        };
+        assert!(!status.take_host_sdr_fallback());
+        assert_eq!(status.take_notice(), None);
+
+        status.host_hdr = Some(false);
+        assert!(status.take_host_sdr_fallback());
+        // The event can arrive before the stream screen appears.
+        assert!(status.notice().is_some());
+        assert_eq!(status.take_notice(), Some("The host is sending SDR for this session."));
+        assert!(!status.take_host_sdr_fallback());
+        assert_eq!(status.take_notice(), None);
+
+        status.host_hdr = Some(true);
+        assert_eq!(status.take_notice(), Some("Receiving HDR10 video."));
+        status.host_hdr = Some(false);
+        assert!(!status.take_host_sdr_fallback());
+        assert_eq!(status.take_notice(), None);
+
+        let mut requested_sdr = super::HdrStatus {
+            host_hdr: Some(false),
+            ..Default::default()
+        };
+        assert!(!requested_sdr.take_host_sdr_fallback());
+        assert_eq!(requested_sdr.take_notice(), None);
     }
 
     use super::*;

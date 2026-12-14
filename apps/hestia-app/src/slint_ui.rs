@@ -504,6 +504,7 @@ impl View for SlintView<'_> {
         w.set_cfg_video_range(form.video_range);
         w.set_cfg_hdr_game_mapping(form.hdr_game_mapping);
         w.set_cfg_virtual_display(form.virtual_display);
+        w.set_cfg_prefer_vulkan_video(form.prefer_vulkan_video);
         w.set_cfg_host_audio(form.host_audio);
         w.set_cfg_media_encryption(form.media_encryption);
         w.set_cfg_gamescope(form.gamescope);
@@ -515,6 +516,7 @@ impl View for SlintView<'_> {
         w.set_cfg_show_report(form.show_report);
         w.set_cfg_show_menu_button(form.show_menu_button);
         w.set_cfg_hardware_decoding(form.hardware_decoding);
+        w.set_cfg_prefer_vulkan_decoder(form.prefer_vulkan_decoder);
         w.set_cfg_gpu_video(form.gpu_video);
         w.set_cfg_direct_video(form.direct_video);
         w.set_cfg_allow_tearing(form.allow_tearing);
@@ -541,6 +543,7 @@ impl View for SlintView<'_> {
             video_range: w.get_cfg_video_range(),
             hdr_game_mapping: w.get_cfg_hdr_game_mapping(),
             virtual_display: w.get_cfg_virtual_display(),
+            prefer_vulkan_video: w.get_cfg_prefer_vulkan_video(),
             host_audio: w.get_cfg_host_audio(),
             media_encryption: w.get_cfg_media_encryption(),
             gamescope: w.get_cfg_gamescope(),
@@ -552,6 +555,7 @@ impl View for SlintView<'_> {
             show_report: w.get_cfg_show_report(),
             show_menu_button: w.get_cfg_show_menu_button(),
             hardware_decoding: w.get_cfg_hardware_decoding(),
+            prefer_vulkan_decoder: w.get_cfg_prefer_vulkan_decoder(),
             gpu_video: w.get_cfg_gpu_video(),
             direct_video: w.get_cfg_direct_video(),
             allow_tearing: w.get_cfg_allow_tearing(),

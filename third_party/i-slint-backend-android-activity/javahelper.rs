@@ -22,7 +22,7 @@ use i_slint_core::items::{CapitalizationMode, ColorScheme, InputType};
 use i_slint_core::lengths::{LogicalLength, PhysicalEdges};
 use i_slint_core::platform::{Key, WindowAdapter, WindowEvent, WindowEventDispatchResult};
 use jni::objects::{JClass, JClassLoader, JString, LoaderContext};
-use jni::sys::{jfloat, jint};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint};
 use jni::{Env, JavaVM, bind_java_type};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -136,6 +136,10 @@ bind_java_type! {
         pub static fn on_back_invoked {
             sig = () -> (),
             fn = callback_on_back_invoked,
+        },
+        pub static fn pre_ime_key {
+            sig = (scan_code: jint, source: jint, device_id: jint, pressed: jboolean, repeat: jboolean) -> jboolean,
+            fn = callback_pre_ime_key,
         },
         pub static fn popup_menu_action {
             sig = (id: jint) -> (),
@@ -913,6 +917,21 @@ fn callback_popup_menu_action<'local>(
     })
     .unwrap();
     Ok(())
+}
+
+fn callback_pre_ime_key<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    scan_code: jint,
+    source: jint,
+    device_id: jint,
+    pressed: jboolean,
+    repeat: jboolean,
+) -> Result<jboolean, jni::errors::Error> {
+    let handled = PRE_IME_KEY_HOOK.get().is_some_and(|hook| {
+        hook(scan_code, source as u32, device_id, pressed == JNI_TRUE, repeat == JNI_TRUE)
+    });
+    Ok(if handled { JNI_TRUE } else { JNI_FALSE })
 }
 
 fn callback_on_back_invoked<'local>(

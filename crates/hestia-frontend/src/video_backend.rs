@@ -149,6 +149,18 @@ impl StreamVideo {
             colorimetry,
             settings.hardware_decoding,
             |colorimetry| {
+                #[cfg(all(feature = "vulkan-video", target_os = "linux"))]
+                if std::env::var_os("HESTIA_VULKAN_VIDEO").map_or(settings.prefer_vulkan_decoder, |value| value == "1")
+                    && !settings.video_range.is_hdr()
+                    && let Some(output) = &gpu
+                {
+                    if let Some(decoder) =
+                        hestia_media::vulkan_video::probe(colorimetry, output.clone(), settings.width, settings.height)
+                    {
+                        return Some(decoder);
+                    }
+                    log::warn!("Vulkan Video unavailable for this Linux renderer or GPU; using the regular decoder");
+                }
                 #[cfg(all(feature = "vaapi", target_os = "linux"))]
                 {
                     hestia_media::vaapi::probe(colorimetry, gpu.clone())

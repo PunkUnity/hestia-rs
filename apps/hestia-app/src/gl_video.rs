@@ -17,12 +17,14 @@
 //! or an import failing), only that part goes: hardware-decoded pictures
 //! are copied into planes instead.
 
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
-use hestia_frontend::gl_dmabuf::DmabufImporter;
+use hestia_frontend::gl_dmabuf::{DmabufImporter, DmabufReadFence};
 #[cfg(target_os = "linux")]
 use hestia_frontend::gl_yuv::Nv12Images;
 use hestia_frontend::gl_yuv::YuvPass;
@@ -43,6 +45,10 @@ use crate::wl_surface::WindowSurface;
 /// failed (the rest of the GPU path still works).
 type Drawn = Result<((u32, u32), (u32, bool)), (String, bool)>;
 
+/// Limit retained decoder surfaces if rendering cannot keep up.
+#[cfg(target_os = "linux")]
+const MAX_PENDING_DMABUF_READS: usize = 3;
+
 struct Renderer {
     weak: slint::Weak<AppWindow>,
     gpu: Arc<GpuWindow>,
@@ -50,9 +56,9 @@ struct Renderer {
     /// Imports DMA-BUF pictures, when the window renders through EGL.
     #[cfg(target_os = "linux")]
     dmabuf: Option<DmabufImporter>,
-    /// The last DMA-BUF picture drawn, kept until the next draw: its buffer
-    /// goes back to the decoder only once the GPU has surely read it.
-    held: Option<DecodedFrame>,
+    /// Keep decoder surfaces leased until their reads have completed.
+    #[cfg(target_os = "linux")]
+    dmabuf_reads: VecDeque<(DmabufReadFence, DecodedFrame)>,
     /// The stream view shows our texture (for this stream, at this size).
     image_set: Option<(u64, (u32, u32))>,
     /// The window's Wayland surface: presentation times and the tearing hint.
@@ -102,7 +108,9 @@ impl Renderer {
                     Some(node) => info!("DMA-BUF video import ready (GPU {})", node.display()),
                     None => info!("DMA-BUF video import ready"),
                 }
-                self.gpu.status.set_dmabuf(importer.render_node.clone());
+                self.gpu
+                    .status
+                    .set_dmabuf(importer.render_node.clone(), importer.nv12_modifiers());
                 self.dmabuf = Some(importer);
             }
             Err(e) => info!("DMA-BUF video import unavailable ({e}): hardware-decoded pictures are copied"),
@@ -148,6 +156,34 @@ impl Renderer {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn finish_dmabuf_reads(&mut self) {
+        if let Some(pass) = &self.pass {
+            pass.finish();
+        }
+        self.dmabuf_reads.clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn disable_dmabuf(&mut self, error: String) {
+        self.finish_dmabuf_reads();
+        self.gpu.status.dmabuf_failed(error);
+        self.dmabuf = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retire_dmabuf_reads(&mut self) {
+        while let Some((fence, _)) = self.dmabuf_reads.front() {
+            match fence.signaled() {
+                Ok(true) => {
+                    self.dmabuf_reads.pop_front();
+                }
+                Ok(false) => break,
+                Err(error) => self.disable_dmabuf(error),
+            }
+        }
+    }
+
     fn before_rendering(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(glass) = &mut self.glass {
@@ -156,6 +192,16 @@ impl Renderer {
         }
         if self.pass.is_none() {
             return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.retire_dmabuf_reads();
+            if self.dmabuf_reads.len() == MAX_PENDING_DMABUF_READS {
+                if let Some(ui) = self.weak.upgrade() {
+                    ui.window().request_redraw();
+                }
+                return;
+            }
         }
         let Some(presentation) = self.gpu.active() else { return };
         let Some(frame) = presentation.take_gpu() else { return };
@@ -171,12 +217,14 @@ impl Renderer {
                 {
                     self.drawn = Some((presentation.clone(), frame.received_at, now));
                 }
-                if matches!(frame.buffer, FrameBuffer::Native(NativePicture::Planar(_))) {
-                    // The upload copied the planes: give them back to the decoder.
-                    drop(frame);
-                } else {
-                    // Sampled in place: the previous one is free now.
-                    self.held = Some(frame);
+                #[cfg(target_os = "linux")]
+                if matches!(frame.buffer, FrameBuffer::Native(NativePicture::Dmabuf(_)))
+                    && let Some(importer) = &self.dmabuf
+                {
+                    match importer.read_fence() {
+                        Ok(fence) => self.dmabuf_reads.push_back((fence, frame)),
+                        Err(error) => self.disable_dmabuf(error),
+                    }
                 }
                 if !presentation.gpu_available() || !self.gpu.is_active(presentation.generation) {
                     return;
@@ -197,18 +245,19 @@ impl Renderer {
             }
             #[cfg(target_os = "linux")]
             Err((e, true)) => {
-                // Only the import: decoders copy their pictures from now on.
-                self.gpu.status.dmabuf_failed(e);
-                self.dmabuf = None;
+                // The GPU may already have sampled part of the imported frame.
+                self.disable_dmabuf(e);
                 presentation.discard_gpu();
             }
             Err((e, _)) => {
+                #[cfg(target_os = "linux")]
+                self.finish_dmabuf_reads();
+                #[cfg(not(target_os = "linux"))]
                 if let Some(pass) = &self.pass {
                     pass.finish();
                 }
                 self.gpu.status.fail(e);
                 presentation.discard_gpu();
-                self.held = None;
                 self.clear_image();
                 if let Some(mut pass) = self.pass.take() {
                     pass.delete();
@@ -241,9 +290,11 @@ impl Renderer {
         if let Some(presentation) = self.gpu.active() {
             presentation.discard_gpu();
         }
-        self.held = None;
         #[cfg(target_os = "linux")]
         {
+            if !self.dmabuf_reads.is_empty() {
+                self.finish_dmabuf_reads();
+            }
             self.dmabuf = None;
             self.glass = None;
             self.drawn = None;
@@ -268,7 +319,8 @@ pub(crate) fn install(ui: &AppWindow, gpu: Arc<GpuWindow>) {
         pass: None,
         #[cfg(target_os = "linux")]
         dmabuf: None,
-        held: None,
+        #[cfg(target_os = "linux")]
+        dmabuf_reads: VecDeque::new(),
         image_set: None,
         #[cfg(target_os = "linux")]
         glass: None,

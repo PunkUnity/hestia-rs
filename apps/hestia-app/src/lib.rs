@@ -61,6 +61,7 @@ fn run_window(
     let picker = theme_file::Picker::new();
     appearance::install(&ui, data_dir.clone(), picker);
     ui.set_is_android(cfg!(target_os = "android"));
+    ui.set_vulkan_decoder_available(cfg!(all(target_os = "linux", feature = "vulkan-video")));
     #[cfg(target_os = "android")]
     ui.set_has_touch_input(!matches!(
         app.config().touchscreen(),
@@ -105,6 +106,10 @@ fn android_main(app: slint::android::AndroidApp) {
     // the host through the (patched) backend's hook.
     i_slint_backend_android_activity::set_input_hook(|event| {
         android_pip::blocks_input() || hestia_frontend::platform::android_input_hook(event)
+    });
+    i_slint_backend_android_activity::set_pre_ime_key_hook(|scan_code, source, device_id, pressed, repeat| {
+        !android_pip::blocks_input()
+            && hestia_frontend::platform::android_physical_key(scan_code, source, device_id, pressed, repeat)
     });
     let data_dir = app
         .internal_data_path()

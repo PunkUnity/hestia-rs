@@ -56,6 +56,8 @@ pub struct LaunchRequest {
     pub hdr: bool,
     /// Apollo/Hermes: stream from a virtual display sized to this client.
     pub virtual_display: bool,
+    /// Ask Hermes Auto to try Vulkan Video first for this stream.
+    pub prefer_vulkan_video: bool,
     /// Apollo/Hermes: desktop scale factor in percent.
     pub scale_factor: Option<u32>,
     pub remote_input_key: [u8; 16],
@@ -79,6 +81,7 @@ impl LaunchRequest {
             persist_gamepads_after_disconnect: false,
             hdr: false,
             virtual_display: false,
+            prefer_vulkan_video: false,
             scale_factor: None,
             remote_input_key: random_bytes::<16>(),
             remote_input_key_id: u32::from_be_bytes(random_bytes::<4>()),
@@ -119,6 +122,9 @@ impl LaunchRequest {
         if self.virtual_display {
             q.push(("virtualDisplay", "1".into()));
         }
+        if self.prefer_vulkan_video {
+            q.push(("preferVulkanVideo", "1".into()));
+        }
         if let Some(scale) = self.scale_factor {
             q.push(("scaleFactor", scale.to_string()));
         }
@@ -132,6 +138,8 @@ pub struct LaunchResponse {
     /// `rtsp://host:48010` or `rtspenc://host:48010`.
     pub session_url: String,
     pub resumed: bool,
+    /// Codec flags from the encoder selected for this launch, when supplied.
+    pub codec_mode_support: Option<u32>,
     /// Address that returned the launch response over pinned TLS.
     pub authenticated_peer: Option<std::net::SocketAddr>,
 }
@@ -159,5 +167,18 @@ mod tests {
         assert_eq!(get("localAudioPlayMode"), Some("0"));
         assert_eq!(get("corever"), Some("1"));
         assert_eq!(get("virtualDisplay"), None);
+        assert_eq!(get("preferVulkanVideo"), None);
+    }
+
+    #[test]
+    fn opts_into_vulkan_video_for_launch_and_resume() {
+        let mut request = LaunchRequest::new(1, 1920, 1080, 60);
+        request.prefer_vulkan_video = true;
+        let query = request.query_pairs();
+        assert!(
+            query
+                .iter()
+                .any(|(key, value)| *key == "preferVulkanVideo" && value == "1")
+        );
     }
 }

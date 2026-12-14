@@ -30,13 +30,24 @@ pub fn has_pointer_capture() -> bool {
     cfg!(not(target_os = "android"))
 }
 
+/// Forwards an Android hardware key from the native input queue or the
+/// toolkit editor's pre-IME hook.
 #[cfg(target_os = "android")]
-fn physical_key(code: u32, pressed: bool, repeat: bool) -> bool {
+pub fn android_physical_key(scan_code: i32, source: u32, device_id: i32, pressed: bool, repeat: bool) -> bool {
+    // KeyCharacterMap.VIRTUAL_KEYBOARD is the on-screen keyboard.
+    const VIRTUAL_KEYBOARD: i32 = -1;
+    if scan_code <= 0
+        || device_id == VIRTUAL_KEYBOARD
+        || crate::gamepad::is_controller_source(source)
+        || !super::gamepads::streaming()
+    {
+        return false;
+    }
     KEY_SINK
         .read()
         .unwrap()
         .as_ref()
-        .is_some_and(|sink| sink(code, pressed, repeat))
+        .is_some_and(|sink| sink(scan_code as u32, pressed, repeat))
 }
 
 #[cfg(target_os = "android")]
@@ -55,12 +66,9 @@ pub fn android_input_hook(event: &android_activity::input::InputEvent<'_>) -> bo
     if super::gamepads::android_gamepad_event(event) {
         return true;
     }
-    if !super::gamepads::streaming() {
-        return false;
-    }
     match event {
         InputEvent::KeyEvent(key) => android::key(key),
-        InputEvent::MotionEvent(motion) => android::motion(motion),
+        InputEvent::MotionEvent(motion) if super::gamepads::streaming() => android::motion(motion),
         _ => false,
     }
 }
@@ -74,8 +82,6 @@ mod android {
 
     use crate::input::{PointerPhase, PointerTool, RawPointer};
 
-    /// `KeyCharacterMap.VIRTUAL_KEYBOARD`: keys sent by on-screen keyboards.
-    const VIRTUAL_KEYBOARD: i32 = -1;
     const SOURCE_TOUCHSCREEN: u32 = 0x0000_1002;
     const SOURCE_STYLUS: u32 = 0x0000_4002;
 
@@ -83,19 +89,18 @@ mod android {
     /// On-screen keyboards have none: they type characters, which the
     /// toolkit's key events carry.
     pub(super) fn key(key: &KeyEvent<'_>) -> bool {
-        let code = key.scan_code();
-        if code <= 0
-            || key.device_id() == VIRTUAL_KEYBOARD
-            || crate::gamepad::is_controller_source(u32::from(key.source()))
-        {
-            return false;
-        }
         let pressed = match key.action() {
             KeyAction::Down => true,
             KeyAction::Up => false,
             _ => return false,
         };
-        super::physical_key(code as u32, pressed, key.repeat_count() > 0)
+        super::android_physical_key(
+            key.scan_code(),
+            u32::from(key.source()),
+            key.device_id(),
+            pressed,
+            key.repeat_count() > 0,
+        )
     }
 
     /// Fingers and pens on the touch screen (mice and touchpads are the

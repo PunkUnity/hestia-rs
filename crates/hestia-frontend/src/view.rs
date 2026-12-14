@@ -225,6 +225,7 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         video_range: index(VideoRange::ALL.iter().position(|&mode| mode == s.video_range)),
         hdr_game_mapping: s.hdr_game_mapping,
         virtual_display: s.virtual_display,
+        prefer_vulkan_video: s.prefer_vulkan_video,
         host_audio: s.play_audio_on_host,
         media_encryption: index(
             MediaEncryptionPolicy::ALL
@@ -240,6 +241,7 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         show_report: s.show_stream_report,
         show_menu_button: s.show_menu_button,
         hardware_decoding: s.hardware_decoding,
+        prefer_vulkan_decoder: s.prefer_vulkan_decoder,
         gpu_video: s.gpu_video,
         direct_video: s.direct_video,
         allow_tearing: s.allow_tearing,
@@ -290,6 +292,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
             .unwrap_or(base.video_range),
         hdr_game_mapping: form.hdr_game_mapping,
         virtual_display: form.virtual_display,
+        prefer_vulkan_video: form.prefer_vulkan_video,
         play_audio_on_host: form.host_audio,
         media_encryption: MediaEncryptionPolicy::ALL
             .get(form.media_encryption as usize)
@@ -314,6 +317,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         show_stream_report: form.show_report,
         show_menu_button: form.show_menu_button,
         hardware_decoding: form.hardware_decoding,
+        prefer_vulkan_decoder: form.prefer_vulkan_decoder,
         gpu_video: form.gpu_video,
         direct_video: form.direct_video,
         allow_tearing: form.allow_tearing,
@@ -397,6 +401,7 @@ mod mode_tests {
         s.video_range = VideoRange::Hdr10Plus;
         s.hdr_game_mapping = false;
         s.gpu_video = false;
+        s.prefer_vulkan_decoder = true;
         s.direct_video = false;
         s.allow_tearing = true;
         s.frame_pacing = hestia_core::FramePacing::Balanced;

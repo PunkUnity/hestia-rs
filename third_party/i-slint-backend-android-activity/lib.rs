@@ -42,6 +42,14 @@ pub(crate) fn run_input_hook(event: &android_activity::input::InputEvent<'_>) ->
     INPUT_HOOK.get().is_some_and(|hook| hook(event))
 }
 
+type PreImeKeyHook = Box<dyn Fn(i32, u32, i32, bool, bool) -> bool + Send + Sync>;
+static PRE_IME_KEY_HOOK: std::sync::OnceLock<PreImeKeyHook> = std::sync::OnceLock::new();
+
+/// Installs a handler for key events at the focused text editor before the IME.
+pub fn set_pre_ime_key_hook(hook: impl Fn(i32, u32, i32, bool, bool) -> bool + Send + Sync + 'static) {
+    let _ = PRE_IME_KEY_HOOK.set(Box::new(hook));
+}
+
 static DPAD_FOCUS_NAVIGATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// D-pad up/down as Shift+Tab/Tab (moving the focus between controls on

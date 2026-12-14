@@ -366,6 +366,8 @@ pub struct LaunchedSession {
     /// Why the capability check or session preparation failed. The app
     /// was launched in plain GameStream mode instead.
     pub prepare_error: Option<String>,
+    /// The host reason for retrying the launch in SDR.
+    pub hdr_fallback: Option<String>,
     /// Settings in effect when the app was launched.
     pub settings: StreamSettings,
 }
@@ -546,7 +548,7 @@ impl LaunchedSession {
         let mut session_url = SessionUrl::parse(&self.response.session_url, &self.host.address)
             .map_err(|e| CoreError::Invalid(format!("bad session URL {:?}: {e}", self.response.session_url)))?;
         if let Some(peer) = self.response.authenticated_peer {
-            session_url.use_authenticated_peer(&self.host.address, peer);
+            session_url.use_authenticated_peer(peer);
         }
         let remote_ip = session_url.host.parse::<std::net::IpAddr>().ok().or_else(|| {
             use std::net::ToSocketAddrs;
@@ -1480,7 +1482,7 @@ impl HestiaClient {
             return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
         }
         let mut client = self.nvhttp(&record);
-        let server_info = client.server_info()?;
+        let mut server_info = client.server_info()?;
         if !server_info.paired {
             return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
         }
@@ -1490,7 +1492,7 @@ impl HestiaClient {
             ));
         }
 
-        let (settings, video) = select(&server_info)?;
+        let (mut settings, video) = select(&server_info)?;
         if settings.codec == CodecPreference::PyroWave {
             if settings.video_range.is_hdr() {
                 return Err(CoreError::Invalid(
@@ -1512,30 +1514,46 @@ impl HestiaClient {
             AudioLayout::Surround51 => AudioConfig::Surround51,
             AudioLayout::Surround71 => AudioConfig::Surround71,
         };
-        request.hdr = settings.video_range.is_hdr();
         request.virtual_display = settings.virtual_display && server_info.virtual_display_capable;
+        request.prefer_vulkan_video = settings.prefers_vulkan_encoder();
         if settings.scale_factor != 100 {
             request.scale_factor = Some(settings.scale_factor);
         }
 
-        let (prepared, prepare_error) = match self.prepare_hermes_session(&client, &settings, device, app_id) {
-            Ok(prepared) => (prepared, None),
-            Err(why) => {
-                warn!("Hermes session not prepared, continuing with plain GameStream: {why}");
-                (None, Some(why))
+        let mut hdr_fallback = None;
+        let (response, prepared, prepare_error) = loop {
+            request.hdr = settings.video_range.is_hdr();
+            let (prepared, prepare_error) = match self.prepare_hermes_session(&client, &settings, device, app_id) {
+                Ok(prepared) => (prepared, None),
+                Err(why) => {
+                    warn!("Hermes session not prepared, continuing with plain GameStream: {why}");
+                    (None, Some(why))
+                }
+            };
+
+            let launch = if server_info.is_busy() {
+                client.resume(&request)
+            } else {
+                client.launch(&request)
+            }
+            .inspect_err(|_| {
+                if prepared.is_some() {
+                    release_hermes_session(&client);
+                }
+            });
+            match launch {
+                Ok(response) => break (response, prepared, prepare_error),
+                Err(hestia_nvhttp::NvHttpError::RetryWithSdr(reason)) if request.hdr => {
+                    warn!("Retrying launch in SDR: {reason}");
+                    settings.video_range = VideoRange::Sdr;
+                    hdr_fallback = Some(reason);
+                }
+                Err(error) => return Err(error.into()),
             }
         };
-
-        let response = if server_info.is_busy() {
-            client.resume(&request)
-        } else {
-            client.launch(&request)
+        if let Some(codec_mode_support) = response.codec_mode_support {
+            server_info.codec_mode_support = codec_mode_support;
         }
-        .inspect_err(|_| {
-            if prepared.is_some() {
-                release_hermes_session(&client);
-            }
-        })?;
         info!("session started on {}: {}", record.name, response.session_url);
 
         Ok((
@@ -1546,6 +1564,7 @@ impl HestiaClient {
                 server_info,
                 prepared,
                 prepare_error,
+                hdr_fallback,
                 settings,
             },
             video,
@@ -1676,7 +1695,23 @@ impl HestiaClient {
 
 /// Adds the stream parameters a session asked for to a report.
 pub fn add_stream_config_to_report(c: &hestia_stream::StreamConfig, decoder: &str, r: &mut report::StreamReport) {
-    r.field("Stream", "RTSP", &c.session_url.raw);
+    // The address actually dialed, then the host's URL, which can name its
+    // private address behind a port forward.
+    let url = &c.session_url;
+    let target = if url.host.contains(':') {
+        format!("[{}]:{}", url.host, url.port)
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    r.field(
+        "Stream",
+        "RTSP",
+        if url.raw.is_empty() {
+            target
+        } else {
+            format!("{target} (host sent {})", url.raw)
+        },
+    );
     r.field("Stream", "decoder", decoder);
     r.field("Stream", "offered formats", format!("{:?}", c.video_formats));
     r.field("Stream", "packet size", c.packet_size);
@@ -1778,6 +1813,7 @@ mod tests {
             response: LaunchResponse {
                 session_url: url.into(),
                 resumed: false,
+                codec_mode_support: None,
                 authenticated_peer: None,
             },
             server_info: ServerInfo {
@@ -1786,6 +1822,7 @@ mod tests {
             },
             prepared: None,
             prepare_error: None,
+            hdr_fallback: None,
             settings: StreamSettings {
                 bitrate_kbps: 15_000,
                 codec,
@@ -1924,6 +1961,29 @@ mod tests {
         );
 
         assert!(session("", CodecPreference::Auto).stream_config(&[HEVC10]).is_err());
+    }
+
+    #[test]
+    fn stream_through_a_port_forward_uses_the_address_that_answered() {
+        // Through a port forward, the host reports its private LAN address.
+        let mut s = session("rtspenc://192.168.1.20:48010", CodecPreference::Auto);
+        s.host.address = "203.0.113.9".into();
+        s.response.authenticated_peer = Some("203.0.113.9:47984".parse().unwrap());
+        let c = s.stream_config(&[H264]).unwrap();
+        assert_eq!(
+            (c.session_url.host.as_str(), c.session_url.port),
+            ("203.0.113.9", 48010)
+        );
+        assert!(c.session_url.encrypted);
+        assert!(c.streaming_remotely);
+        let mut r = report::StreamReport::new("Desktop", 0);
+        add_stream_config_to_report(&c, "test", &mut r);
+        assert!(
+            r.render()
+                .contains("203.0.113.9:48010 (host sent rtspenc://192.168.1.20:48010)"),
+            "{}",
+            r.render()
+        );
     }
 }
 

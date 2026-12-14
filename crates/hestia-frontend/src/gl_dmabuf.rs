@@ -16,10 +16,11 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
 
-use hestia_media::native_picture::{DmabufPicture, DmabufPlane};
+use hestia_media::native_picture::{DmabufPicture, DmabufPlane, Nv12Modifiers};
 
 type EglDisplay = *mut c_void;
 type EglImage = *mut c_void;
+type EglSync = *mut c_void;
 type EglInt = i32;
 type EglAttrib = isize;
 
@@ -29,6 +30,10 @@ const EGL_WIDTH: EglInt = 0x3057;
 const EGL_EXTENSIONS: EglInt = 0x3055;
 const EGL_DEVICE_EXT: EglInt = 0x322C;
 const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+const EGL_SYNC_FENCE_KHR: u32 = 0x30F9;
+const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: EglInt = 0x0001;
+const EGL_CONDITION_SATISFIED_KHR: EglInt = 0x30F6;
+const EGL_TIMEOUT_EXPIRED_KHR: EglInt = 0x30F5;
 const EGL_LINUX_DRM_FOURCC_EXT: EglInt = 0x3271;
 const EGL_DRM_RENDER_NODE_FILE_EXT: EglInt = 0x3377;
 
@@ -50,18 +55,27 @@ type GetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type GetError = unsafe extern "C" fn() -> EglInt;
 type CreateImage = unsafe extern "C" fn(EglDisplay, *mut c_void, u32, *mut c_void, *const EglInt) -> EglImage;
 type DestroyImage = unsafe extern "C" fn(EglDisplay, EglImage) -> u32;
+type CreateSync = unsafe extern "C" fn(EglDisplay, u32, *const EglInt) -> EglSync;
+type ClientWaitSync = unsafe extern "C" fn(EglDisplay, EglSync, EglInt, u64) -> EglInt;
+type DestroySync = unsafe extern "C" fn(EglDisplay, EglSync) -> u32;
 type QueryDisplayAttrib = unsafe extern "C" fn(EglDisplay, EglInt, *mut EglAttrib) -> u32;
 type QueryDeviceString = unsafe extern "C" fn(*mut c_void, EglInt) -> *const c_char;
+
+type QueryDmaBufModifiers = unsafe extern "C" fn(EglDisplay, EglInt, EglInt, *mut u64, *mut u32, *mut EglInt) -> u32;
 
 /// Imports DMA-BUF pictures on the EGL display current when it was made.
 pub struct DmabufImporter {
     display: EglDisplay,
     create_image: CreateImage,
     destroy_image: DestroyImage,
+    create_sync: CreateSync,
+    wait_sync: ClientWaitSync,
+    destroy_sync: DestroySync,
     get_error: GetError,
     /// `EGL_EXT_image_dma_buf_import_modifiers`: tiled and compressed
     /// buffers can be imported.
     modifiers: bool,
+    query_modifiers: Option<QueryDmaBufModifiers>,
     /// The display's GPU, for decoding on the same one.
     pub render_node: Option<PathBuf>,
 }
@@ -82,6 +96,54 @@ unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
     // SAFETY: `lib` is a dlopen handle; the caller names the right type.
     let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
     (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
+}
+
+fn texture_modifiers(query: QueryDmaBufModifiers, display: EglDisplay, format: u32) -> Option<Vec<u64>> {
+    let mut count = 0;
+    // SAFETY: a zero capacity query returns the number of modifiers.
+    let found = unsafe {
+        query(
+            display,
+            format as EglInt,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut count,
+        )
+    };
+    if found == 0 || count < 0 {
+        return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+
+    let mut modifiers = vec![0; count as usize];
+    let mut external_only = vec![0; count as usize];
+    // SAFETY: both arrays have room for count entries. EGLBool is an unsigned int.
+    let found = unsafe {
+        query(
+            display,
+            format as EglInt,
+            count,
+            modifiers.as_mut_ptr(),
+            external_only.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if found == 0 || count < 0 {
+        return None;
+    }
+    // The shader uses GL_TEXTURE_2D, so formats that require
+    // GL_TEXTURE_EXTERNAL_OES cannot carry these plane textures.
+    modifiers.truncate(count as usize);
+    Some(
+        modifiers
+            .into_iter()
+            .zip(external_only)
+            .filter_map(|(modifier, external)| (external == 0).then_some(modifier))
+            .collect(),
+    )
 }
 
 impl DmabufImporter {
@@ -110,6 +172,9 @@ impl DmabufImporter {
             if !has_extension(extensions, "EGL_EXT_image_dma_buf_import") {
                 return Err("EGL_EXT_image_dma_buf_import is missing".into());
             }
+            if !has_extension(extensions, "EGL_KHR_fence_sync") {
+                return Err("EGL_KHR_fence_sync is missing".into());
+            }
             let modifiers = has_extension(extensions, "EGL_EXT_image_dma_buf_import_modifiers");
             let proc_address = |name: &CStr| {
                 let p = get_proc_address(name.as_ptr());
@@ -117,16 +182,35 @@ impl DmabufImporter {
             };
             let create_image = proc_address(c"eglCreateImageKHR").ok_or_else(|| missing("eglCreateImageKHR"))?;
             let destroy_image = proc_address(c"eglDestroyImageKHR").ok_or_else(|| missing("eglDestroyImageKHR"))?;
+            let create_sync = proc_address(c"eglCreateSyncKHR").ok_or_else(|| missing("eglCreateSyncKHR"))?;
+            let wait_sync = proc_address(c"eglClientWaitSyncKHR").ok_or_else(|| missing("eglClientWaitSyncKHR"))?;
+            let destroy_sync = proc_address(c"eglDestroySyncKHR").ok_or_else(|| missing("eglDestroySyncKHR"))?;
+            let query_modifiers = modifiers
+                .then(|| proc_address(c"eglQueryDmaBufModifiersEXT"))
+                .flatten()
+                .map(|entry| std::mem::transmute::<*mut c_void, QueryDmaBufModifiers>(entry));
             let render_node = render_node(display, query_string, &proc_address);
             Ok(Self {
                 display,
                 create_image: std::mem::transmute::<*mut c_void, CreateImage>(create_image),
                 destroy_image: std::mem::transmute::<*mut c_void, DestroyImage>(destroy_image),
+                create_sync: std::mem::transmute::<*mut c_void, CreateSync>(create_sync),
+                wait_sync: std::mem::transmute::<*mut c_void, ClientWaitSync>(wait_sync),
+                destroy_sync: std::mem::transmute::<*mut c_void, DestroySync>(destroy_sync),
                 get_error,
                 modifiers,
+                query_modifiers,
                 render_node,
             })
         }
+    }
+
+    pub fn nv12_modifiers(&self) -> Option<Nv12Modifiers> {
+        let query = self.query_modifiers?;
+        Some(Nv12Modifiers {
+            luma: texture_modifiers(query, self.display, DRM_FORMAT_R8)?,
+            chroma: texture_modifiers(query, self.display, DRM_FORMAT_GR88)?,
+        })
     }
 
     /// The picture's luma and chroma as EGL images, for this frame's draw.
@@ -147,6 +231,21 @@ impl DmabufImporter {
         Ok(ImportedNv12 {
             importer: self,
             images: [luma, chroma],
+        })
+    }
+
+    /// Inserts a fence after the draw that sampled the imported video frame.
+    pub fn read_fence(&self) -> Result<DmabufReadFence, String> {
+        // SAFETY: the draw's EGL context is still current on this thread.
+        let sync = unsafe { (self.create_sync)(self.display, EGL_SYNC_FENCE_KHR, ptr::null()) };
+        if sync.is_null() {
+            return Err("eglCreateSyncKHR failed for the video read fence".into());
+        }
+        Ok(DmabufReadFence {
+            display: self.display,
+            sync,
+            wait: self.wait_sync,
+            destroy: self.destroy_sync,
         })
     }
 
@@ -246,6 +345,34 @@ unsafe fn render_node(
     }
 }
 
+/// Completion of an EGL context's reads from a decoded frame.
+pub struct DmabufReadFence {
+    display: EglDisplay,
+    sync: EglSync,
+    wait: ClientWaitSync,
+    destroy: DestroySync,
+}
+
+impl DmabufReadFence {
+    /// Flushes queued work if needed and polls the fence without waiting for it.
+    pub fn signaled(&self) -> Result<bool, String> {
+        // SAFETY: the sync belongs to this display and has not been destroyed.
+        let result = unsafe { (self.wait)(self.display, self.sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0) };
+        match result {
+            EGL_CONDITION_SATISFIED_KHR => Ok(true),
+            EGL_TIMEOUT_EXPIRED_KHR => Ok(false),
+            _ => Err("eglClientWaitSyncKHR failed for the video read fence".into()),
+        }
+    }
+}
+
+impl Drop for DmabufReadFence {
+    fn drop(&mut self) {
+        // SAFETY: created on this display and destroyed once.
+        unsafe { (self.destroy)(self.display, self.sync) };
+    }
+}
+
 /// A picture's two EGL images; destroyed when dropped (textures they were
 /// bound to keep the memory until they are respecified).
 pub struct ImportedNv12<'a> {
@@ -266,6 +393,36 @@ impl Drop for ImportedNv12<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" fn sample_modifiers(
+        _: EglDisplay,
+        _: EglInt,
+        capacity: EglInt,
+        modifiers: *mut u64,
+        external_only: *mut u32,
+        count: *mut EglInt,
+    ) -> u32 {
+        // SAFETY: texture_modifiers always passes count and allocates both
+        // output arrays at the capacity given by the first call.
+        unsafe {
+            *count = 3;
+            if capacity >= 3 {
+                for (index, (modifier, external)) in [(0, 0), (42, 1), (43, 0)].into_iter().enumerate() {
+                    *modifiers.add(index) = modifier;
+                    *external_only.add(index) = external;
+                }
+            }
+        }
+        1
+    }
+
+    #[test]
+    fn excludes_modifiers_that_require_external_textures() {
+        assert_eq!(
+            texture_modifiers(sample_modifiers, ptr::null_mut(), DRM_FORMAT_R8),
+            Some(vec![0, 43])
+        );
+    }
 
     #[test]
     fn drm_fourccs_match_the_kernel_codes() {

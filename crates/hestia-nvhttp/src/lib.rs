@@ -40,6 +40,8 @@ pub enum NvHttpError {
     Xml(#[from] xml::XmlError),
     #[error("host returned {code}: {message}")]
     Host { code: i64, message: String },
+    #[error("host cannot start HDR: {0}")]
+    RetryWithSdr(String),
     #[error("unexpected HTTP status {0}")]
     HttpStatus(u16),
     #[error("invalid response: {0}")]

@@ -284,6 +284,8 @@ pub struct StreamSettings {
     pub media_encryption: MediaEncryptionPolicy,
     /// Apollo/Hermes: stream from a virtual display matching this client.
     pub virtual_display: bool,
+    /// Prefer the Vulkan Video encoder when Hermes uses automatic selection.
+    pub prefer_vulkan_video: bool,
     /// Desktop scale in percent (Hermes `scale_factor` feature).
     pub scale_factor: u32,
     pub launch_mode: LaunchMode,
@@ -307,6 +309,8 @@ pub struct StreamSettings {
     pub show_menu_button: bool,
     /// Use the platform's hardware decoder when there is one.
     pub hardware_decoding: bool,
+    /// Prefer Vulkan Video decoding on Linux for the supported SDR formats.
+    pub prefer_vulkan_decoder: bool,
     /// The window's GPU renderer draws decoded pictures itself. Android:
     /// hardware-decoded pictures go straight to the GPU (no CPU copy or
     /// conversion). Desktop: the GPU converts the software decoder's YUV to
@@ -339,6 +343,14 @@ pub struct StreamSettings {
     pub shortcuts: crate::shortcuts::Shortcuts,
 }
 
+impl StreamSettings {
+    pub fn prefers_vulkan_encoder(&self) -> bool {
+        self.prefer_vulkan_video
+            && self.codec != CodecPreference::PyroWave
+            && matches!(self.video_range, VideoRange::Sdr | VideoRange::Hdr)
+    }
+}
+
 impl Default for StreamSettings {
     fn default() -> Self {
         Self {
@@ -354,6 +366,7 @@ impl Default for StreamSettings {
             play_audio_on_host: false,
             media_encryption: MediaEncryptionPolicy::default(),
             virtual_display: true,
+            prefer_vulkan_video: false,
             scale_factor: 100,
             launch_mode: LaunchMode::Normal,
             optimize_game_settings: true,
@@ -367,6 +380,7 @@ impl Default for StreamSettings {
             video_scale: VideoScale::Fit,
             show_menu_button: !cfg!(target_os = "android"),
             hardware_decoding: true,
+            prefer_vulkan_decoder: false,
             gpu_video: true,
             direct_video: true,
             allow_tearing: false,
@@ -415,6 +429,9 @@ impl StreamSettings {
         r.field("Settings", "audio", format!("{:?}", self.audio));
         r.field("Settings", "video range", self.video_range.label());
         r.field("Settings", "virtual display", self.virtual_display);
+        r.field("Settings", "prefer Vulkan Video encoding", self.prefer_vulkan_video);
+        #[cfg(target_os = "linux")]
+        r.field("Settings", "prefer Vulkan Video decoding", self.prefer_vulkan_decoder);
         r.field("Settings", "launch mode", format!("{:?}", self.launch_mode));
         r.field("Settings", "touch", self.touch().label());
         r.field("Settings", "orientation", self.orientation.label());
@@ -466,6 +483,36 @@ impl StreamSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulkan_encoder_preference_applies_to_sdr_and_hdr10() {
+        let mut settings = StreamSettings::default();
+        assert!(!settings.prefers_vulkan_encoder());
+        settings.prefer_vulkan_video = true;
+        assert!(settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::Hdr;
+        assert!(settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::Hdr10Plus;
+        assert!(!settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::DolbyVision;
+        assert!(!settings.prefers_vulkan_encoder());
+        settings.video_range = VideoRange::Sdr;
+        settings.codec = CodecPreference::PyroWave;
+        assert!(!settings.prefers_vulkan_encoder());
+    }
+
+    #[test]
+    fn vulkan_decoder_preference_is_independent_of_the_host() {
+        let existing: StreamSettings = serde_json::from_str(r#"{"prefer_vulkan_video":true}"#).unwrap();
+        assert!(existing.prefers_vulkan_encoder());
+        assert!(!existing.prefer_vulkan_decoder);
+
+        let current: StreamSettings = serde_json::from_str(r#"{"prefer_vulkan_decoder":true}"#).unwrap();
+        assert!(current.prefer_vulkan_decoder);
+        assert!(!current.prefers_vulkan_encoder());
+        let reloaded: StreamSettings = serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        assert_eq!(reloaded, current);
+    }
 
     #[test]
     fn defaults_roundtrip() {

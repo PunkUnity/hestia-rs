@@ -292,6 +292,9 @@ impl NvHttpClient {
         Ok(LaunchResponse {
             session_url,
             resumed: verb == "resume",
+            codec_mode_support: root
+                .child_text("ServerCodecModeSupport")
+                .and_then(|value| value.parse().ok()),
             authenticated_peer,
         })
     }
@@ -318,16 +321,35 @@ pub fn verify_status(root: &Element) -> Result<()> {
     if code == 200 {
         Ok(())
     } else {
-        Err(NvHttpError::Host {
-            code,
-            message: root.attribute("status_message").unwrap_or_default().to_owned(),
-        })
+        let message = root.attribute("status_message").unwrap_or_default().to_owned();
+        if code == 503 && root.attribute("hdr_fallback") == Some("sdr") {
+            return Err(NvHttpError::RetryWithSdr(message));
+        }
+        Err(NvHttpError::Host { code, message })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdr_retry_requires_a_specific_host_response() {
+        let fallback =
+            xml::parse(r#"<root status_code="503" hdr_fallback="sdr" status_message="Scanout is 8-bit"/>"#).unwrap();
+        assert!(
+            matches!(verify_status(&fallback), Err(NvHttpError::RetryWithSdr(message)) if message == "Scanout is 8-bit")
+        );
+        for response in [
+            r#"<root status_code="503" status_message="Scanout is 8-bit"/>"#,
+            r#"<root status_code="403" hdr_fallback="sdr"/>"#,
+        ] {
+            assert!(matches!(
+                verify_status(&xml::parse(response).unwrap()),
+                Err(NvHttpError::Host { .. })
+            ));
+        }
+    }
 
     #[test]
     fn status_codes() {
