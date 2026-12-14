@@ -139,3 +139,18 @@ pub fn default_audio_sink_with_stats() -> (Box<dyn AudioSink>, std::sync::Arc<Au
         (Box::new(null::NullAudioSink::default()), std::sync::Arc::default())
     }
 }
+
+/// How Direct video releases decoded pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirectPacing {
+    /// Release each picture as soon as it is decoded.
+    #[default]
+    Immediate,
+    /// At most one picture per display refresh; when several are ready,
+    /// show the newest.
+    Balanced,
+    /// Like Balanced, but when two pictures are ready the older is shown at
+    /// this refresh and the newer at the next one instead of being dropped.
+    /// Adds at most one refresh of latency after a burst.
+    Smoothest,
+}
