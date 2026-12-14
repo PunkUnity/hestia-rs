@@ -553,9 +553,13 @@ struct Session {
     allocation: Option<(Resolution, usize)>,
     visible: Resolution,
     nv12: Option<libva::VAImageFormat>,
+    /// The image pictures are read back into, kept between pictures: the
+    /// NVIDIA driver allocates a fresh buffer for every new image, so
+    /// creating one per picture costs an allocation and page faults each time.
+    read_image: Option<libva::ReusableImage>,
     ready: Vec<Output>,
-    /// How long the last read-back took: creating, reading and mapping the
-    /// image, then the CPU work on its planes (a plane copy, or colour
+    /// How long the last read-back took: reading the picture into the
+    /// read-back image and mapping it, then the CPU work on its planes (a plane copy, or colour
     /// conversion without the GPU renderer).
     last_read_back: Option<(Duration, Duration)>,
 }
@@ -599,6 +603,7 @@ impl Session {
             allocation: None,
             visible: Resolution::default(),
             nv12: None,
+            read_image: None,
             ready: Vec::new(),
             last_read_back: None,
         })
@@ -738,18 +743,35 @@ impl Session {
         let handle = output.handle.borrow();
         let surface = handle.surface();
         let visible = (frame.visible.width, frame.visible.height);
+        let coded = surface.size();
+        if coded.0 < visible.0 || coded.1 < visible.1 {
+            return Err(format!(
+                "picture {coded:?} is smaller than its visible area {visible:?}"
+            ));
+        }
         let started = Instant::now();
-        let image = libva::Image::create_from(surface, format, surface.size(), visible)
+        if self.read_image.as_ref().is_none_or(|image| image.size() != coded) {
+            self.read_image = None;
+            let image = libva::ReusableImage::new(&self.display, format, coded)
+                .map_err(|e| format!("creating the read-back image: {e}"))?;
+            self.read_image = Some(image);
+        }
+        let Some(image) = self.read_image.as_mut() else {
+            return Err("no read-back image".into());
+        };
+        let va = *image.image();
+        let mapped = image
+            .read_from(surface)
             .map_err(|e| format!("reading the picture back: {e}"))?;
         let read_back = started.elapsed();
-        let va = image.image();
-        let data: &[u8] = image.as_ref();
+        let data = mapped.as_ref();
         let (y_offset, uv_offset) = (va.offsets[0] as usize, va.offsets[1] as usize);
         let (Some(y), Some(uv)) = (data.get(y_offset..), data.get(uv_offset..)) else {
             return Err("read-back image is shorter than its planes".into());
         };
         let copy_started = Instant::now();
         let result = f(y, va.pitches[0] as usize, uv, va.pitches[1] as usize);
+        drop(mapped);
         self.last_read_back = Some((read_back, copy_started.elapsed()));
         Ok(result)
     }
