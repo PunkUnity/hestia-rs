@@ -29,3 +29,15 @@ decode fail after about 31 pictures (`VA_STATUS_ERROR_MAX_NUM_EXCEEDED`).
 `ExternalBufferDescriptor::destroy_on_drop`, both default true) lets a
 descriptor say that something else owns it. Hestia hands cros-codecs such
 handles on one shared surface per frame memory.
+
+## Reading surfaces into one image
+
+`Image::create_from` creates, reads, maps and destroys a `VAImage` for every
+read. The NVIDIA VA-API driver allocates a new host buffer for each image, so
+reading every 4K picture that way costs a 12 MB allocation and its page faults
+per picture.
+
+`ReusableImage` keeps one image: `ReusableImage::read_from` calls `vaGetImage`
+into it and maps it, and the returned mapping unmaps on drop. Hestia reads
+pictures back through it on drivers that can't share decoded pictures with the
+GPU.
