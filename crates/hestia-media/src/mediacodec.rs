@@ -12,7 +12,7 @@ use hestia_stream::sink::{HdrMetadataSource, HdrStaticMetadata, VideoCodec};
 use log::{info, warn};
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
 use ndk::media::media_codec::{
-    DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
+    DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection, OutputBuffer,
 };
 use ndk::media::media_format::MediaFormat;
 use ndk::native_window::NativeWindow;
@@ -22,11 +22,12 @@ use std::sync::atomic::Ordering;
 
 use ndk::hardware_buffer::HardwareBufferUsage;
 
+use crate::DirectPacing;
 use crate::color::{Colorimetry, Yuv420, yuv420_to_rgba};
 use crate::decode::{DecodeStats, DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming};
 use crate::gpu_video::{GpuOutput, GpuPicture, SharedReader};
 use crate::native_picture::NativePicture;
-use crate::pacing::{ReleaseSchedule, VsyncClock};
+use crate::pacing::{DisplaySlot, ReleaseSchedule, VsyncClock};
 use crate::{EncodedFrame, VideoFormat};
 
 /// Bound time spent feeding one frame when the codec is under pressure.
@@ -162,6 +163,9 @@ struct Running {
     direct: Option<(u64, Option<NativeWindow>)>,
     direct_measurement: Option<crate::direct_video::Measurement>,
     pacing: Option<(VsyncClock, ReleaseSchedule)>,
+    /// Smoothest pacing: a second picture ready in the same refresh goes
+    /// to the next one instead of being dropped.
+    spare_frame: bool,
     hdr_metadata: Option<HdrStaticMetadata>,
 }
 
@@ -211,7 +215,7 @@ pub struct MediaCodecDecoder {
     fatal: Option<String>,
     stats: Option<Arc<DecodeStats>>,
     gpu_output: Option<Arc<GpuOutput>>,
-    balanced_pacing: bool,
+    pacing: DirectPacing,
     /// Software decoder used when the hardware one can't be set up or its
     /// pictures can't be read (H.264).
     #[cfg(feature = "openh264")]
@@ -266,7 +270,7 @@ impl MediaCodecDecoder {
             fatal: None,
             stats: None,
             gpu_output,
-            balanced_pacing: false,
+            pacing: DirectPacing::Immediate,
             #[cfg(feature = "openh264")]
             fallback: None,
         })
@@ -291,8 +295,8 @@ impl MediaCodecDecoder {
         self.ten_bit.contains(&codec)
     }
 
-    pub(crate) fn with_balanced_pacing(mut self, enabled: bool) -> Self {
-        self.balanced_pacing = enabled;
+    pub(crate) fn with_pacing(mut self, pacing: DirectPacing) -> Self {
+        self.pacing = pacing;
         self
     }
 
@@ -439,9 +443,14 @@ impl MediaCodecDecoder {
             .filter(|_| direct.is_some())
             .map(|stats| crate::direct_video::measure(&codec, stats.clone(), fps));
         codec.start().map_err(|e| format!("start {mime}: {e:?}"))?;
-        let pacing =
-            (direct.is_some() && self.balanced_pacing).then(|| (VsyncClock::start(), ReleaseSchedule::default()));
-        let pacing_label = if pacing.is_some() { ", Balanced pacing" } else { "" };
+        let paced = direct.is_some() && self.pacing != DirectPacing::Immediate;
+        let pacing = paced.then(|| (VsyncClock::start(), ReleaseSchedule::default()));
+        let spare_frame = paced && self.pacing == DirectPacing::Smoothest;
+        let pacing_label = match (paced, spare_frame) {
+            (false, _) => "",
+            (true, false) => ", Balanced pacing",
+            (true, true) => ", Smoothest pacing",
+        };
         info!(
             "MediaCodec {} {w}x{h}@{fps} started ({output:?} output{pacing_label})",
             component.unwrap_or(mime)
@@ -461,6 +470,7 @@ impl MediaCodecDecoder {
             direct: direct.map(|(generation, window)| (generation, Some(window))),
             direct_measurement,
             pacing,
+            spare_frame,
             hdr_metadata: None,
         })
     }
@@ -828,7 +838,9 @@ impl Running {
     }
 
     /// Direct output: release the newest decoded picture. Balanced waits to
-    /// dequeue when the next display refresh already has a frame.
+    /// dequeue when the next display refresh already has a frame. Smoothest
+    /// shows the picture before the newest at this refresh and the newest at
+    /// the next one, so a pair that arrives together is not cut to one.
     fn drain_direct(
         &mut self,
         out: &mut DecodedFrame,
@@ -848,6 +860,9 @@ impl Running {
             };
             slot = Some(next);
         }
+        // Smoothest keeps the picture before the newest for this refresh.
+        let keep_spare = self.spare_frame && slot.is_some();
+        let mut spare = None;
         let mut newest = None;
         loop {
             match self.codec.dequeue_output_buffer(Duration::ZERO) {
@@ -866,7 +881,13 @@ impl Running {
                     if visible && let Some(measurement) = &self.direct_measurement {
                         measurement.output(timing.codec_output_at);
                     }
-                    if let Some((older, _)) = newest.replace((buffer, timing)) {
+                    let superseded = newest.replace((buffer, timing));
+                    let superseded = if keep_spare {
+                        superseded.and_then(|older| spare.replace(older))
+                    } else {
+                        superseded
+                    };
+                    if let Some((older, _)) = superseded {
                         record_superseded(stats, 1);
                         let release = self.codec.release_output_buffer(older, false);
                         if let Some(measurement) = &self.direct_measurement {
@@ -903,19 +924,49 @@ impl Running {
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
                 Err(e) => {
-                    if let Some((buffer, _)) = newest {
+                    for (buffer, _) in [spare, newest].into_iter().flatten() {
                         let _ = self.codec.release_output_buffer(buffer, false);
                     }
                     return Err(format!("output buffer: {e:?}"));
                 }
             }
         }
-        let Some((buffer, timing)) = newest else {
+        let Some(newest) = newest else {
             return Ok(None);
         };
+        // With a spare, the older picture takes this refresh and the newest
+        // the following one; the display shows each at its own refresh.
+        let (shown, later) = match spare {
+            Some(older) => (older, Some(newest)),
+            None => (newest, None),
+        };
+        let timing = shown.1;
+        if let Err(e) = self.release_direct(shown.0, visible, slot) {
+            if let Some((buffer, _)) = later {
+                let _ = self.codec.release_output_buffer(buffer, false);
+            }
+            return Err(e);
+        }
+        let spare_slot = slot.filter(|_| later.is_some()).map(DisplaySlot::following);
+        if let Some((buffer, _)) = later {
+            self.release_direct(buffer, visible, spare_slot)?;
+        }
+        // Later output waits for the refresh after the last one taken.
+        if let (Some(taken), Some((_, schedule))) = (spare_slot.or(slot), &mut self.pacing) {
+            schedule.released(taken);
+        }
+        out.width = self.width as u32;
+        out.height = self.height as u32;
+        out.buffer = FrameBuffer::Direct;
+        Ok(Some(timing))
+    }
+
+    /// Releases a Direct picture: to the display at `slot` (or now when
+    /// unpaced) while visible, otherwise unrendered.
+    fn release_direct(&self, buffer: OutputBuffer<'_>, visible: bool, slot: Option<DisplaySlot>) -> Result<(), String> {
         let pts = buffer.info().presentation_time_us();
         // Visible buffers need a timestamp on the display clock. Use the
-        // scheduled slot for Balanced, or the current time for immediate
+        // scheduled slot when paced, or the current time for immediate
         // presentation so that a burst does not queue stale pictures.
         let release = if visible {
             let target_ns = slot.map_or_else(monotonic_ns, |slot| slot.timestamp_ns);
@@ -929,14 +980,7 @@ impl Running {
         if let Some(measurement) = &self.direct_measurement {
             measurement.release_result(pts, visible, release.is_ok());
         }
-        release.map_err(|e| format!("release output: {e:?}"))?;
-        if let (Some(slot), Some((_, schedule))) = (slot, &mut self.pacing) {
-            schedule.released(slot);
-        }
-        out.width = self.width as u32;
-        out.height = self.height as u32;
-        out.buffer = FrameBuffer::Direct;
-        Ok(Some(timing))
+        release.map_err(|e| format!("release output: {e:?}"))
     }
 
     fn poll_picture(

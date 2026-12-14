@@ -98,14 +98,14 @@ pub fn probe_android_decoder(
     colorimetry: Colorimetry,
     candidates: Vec<(crate::VideoCodec, String)>,
     output: Option<Arc<GpuOutput>>,
-    balanced_pacing: bool,
+    pacing: crate::DirectPacing,
     ten_bit: Vec<crate::VideoCodec>,
     dolby_vision: Option<(String, u8)>,
 ) -> Option<DecoderChoice> {
     MediaCodecDecoder::with_components(colorimetry, candidates, output).map(|decoder| {
         mediacodec_choice(
             decoder
-                .with_balanced_pacing(balanced_pacing)
+                .with_pacing(pacing)
                 .with_ten_bit(ten_bit)
                 .with_dolby_vision(dolby_vision),
         )
@@ -119,7 +119,14 @@ pub fn decoder_with_android_capabilities(
     output: Option<Arc<GpuOutput>>,
 ) -> Result<DecoderChoice, String> {
     select_decoder(colorimetry, true, |colorimetry| {
-        probe_android_decoder(colorimetry, candidates, output, false, Vec::new(), None)
+        probe_android_decoder(
+            colorimetry,
+            candidates,
+            output,
+            crate::DirectPacing::Immediate,
+            Vec::new(),
+            None,
+        )
     })
 }
 

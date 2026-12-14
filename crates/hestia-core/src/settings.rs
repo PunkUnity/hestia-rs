@@ -146,15 +146,19 @@ pub enum FramePacing {
     #[serde(alias = "max_smoothness")]
     MinLatency,
     Balanced,
+    /// Balanced, but a second picture that arrives in the same refresh is
+    /// shown at the next one instead of being dropped.
+    Smoothest,
 }
 
 impl FramePacing {
-    pub const ALL: [Self; 2] = [Self::MinLatency, Self::Balanced];
+    pub const ALL: [Self; 3] = [Self::MinLatency, Self::Balanced, Self::Smoothest];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::MinLatency => "Prefer lowest latency",
             Self::Balanced => "Balanced",
+            Self::Smoothest => "Smoothest",
         }
     }
 }

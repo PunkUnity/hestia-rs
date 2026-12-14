@@ -35,6 +35,17 @@ impl ReleaseSchedule {
     }
 }
 
+impl DisplaySlot {
+    /// The refresh after this one.
+    pub(crate) fn following(self) -> Self {
+        Self {
+            refresh_ns: self.refresh_ns + self.period_ns,
+            period_ns: self.period_ns,
+            timestamp_ns: self.timestamp_ns + self.period_ns,
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 pub(crate) use clock::VsyncClock;
 
@@ -222,6 +233,20 @@ mod tests {
         assert!(schedule.next(START + 10_000, START + 10_000, PERIOD).is_none());
         let next = schedule.next(START + PERIOD, START, PERIOD).unwrap();
         assert_eq!(next.refresh_ns, first.refresh_ns + PERIOD);
+    }
+
+    #[test]
+    fn a_spare_picture_takes_the_following_refresh() {
+        let mut schedule = ReleaseSchedule::default();
+        let slot = schedule.next(START, START, PERIOD).unwrap();
+        let spare = slot.following();
+        assert_eq!(spare.refresh_ns, slot.refresh_ns + PERIOD);
+        assert_eq!(spare.timestamp_ns, slot.timestamp_ns + PERIOD);
+        schedule.released(spare);
+        // The spare's refresh is taken: output waits for the one after it.
+        assert!(schedule.next(START + PERIOD, START, PERIOD).is_none());
+        let next = schedule.next(START + 2 * PERIOD, START, PERIOD).unwrap();
+        assert_eq!(next.refresh_ns, spare.refresh_ns + PERIOD);
     }
 
     #[test]
