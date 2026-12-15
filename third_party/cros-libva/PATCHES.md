@@ -40,3 +40,15 @@ bindgen_gen.rs in sync when updating the wrappers.
 
 Debian 12's JPEG picture struct lacks the crop rectangle. Check the header
 before assigning it so both layouts build with the installed headers.
+
+## Reading surfaces into one image
+
+`Image::create_from` creates, reads, maps and destroys a `VAImage` for every
+read. The NVIDIA VA-API driver allocates a new host buffer for each image, so
+reading every 4K picture that way costs a 12 MB allocation and its page faults
+per picture.
+
+`ReusableImage` keeps one image: `ReusableImage::read_from` calls `vaGetImage`
+into it and maps it, and the returned mapping unmaps on drop. Hestia reads
+pictures back through it on drivers that can't share decoded pictures with the
+GPU.
