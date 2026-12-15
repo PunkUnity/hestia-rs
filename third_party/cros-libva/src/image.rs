@@ -233,3 +233,100 @@ impl<'a> Drop for Image<'a> {
         }
     }
 }
+
+/// A `VAImage` that surfaces are read into one after another with `vaGetImage`.
+///
+/// [`Image::create_from`] creates and destroys an image for every read. Some drivers (the NVIDIA
+/// VA-API driver) allocate a fresh host buffer for each new image, so reading every picture that
+/// way costs an allocation and page faults per picture. This keeps one image instead.
+pub struct ReusableImage {
+    display: Rc<Display>,
+    image: bindings::VAImage,
+    size: (u32, u32),
+}
+
+impl ReusableImage {
+    /// Creates an image of `format` and `size` on `display` using `vaCreateImage`.
+    pub fn new(
+        display: &Rc<Display>,
+        mut format: bindings::VAImageFormat,
+        size: (u32, u32),
+    ) -> Result<Self, VaError> {
+        let mut image: bindings::VAImage = Default::default();
+        // Safe because `display` is a valid display handle and `format` and `image` are valid
+        // for the call to read and write.
+        va_check(unsafe {
+            bindings::api().vaCreateImage(
+                display.handle(),
+                &mut format,
+                size.0 as i32,
+                size.1 as i32,
+                &mut image,
+            )
+        })?;
+        Ok(Self { display: Rc::clone(display), image, size })
+    }
+
+    /// The `VAImage` (format, pitches and offsets of the planes).
+    pub fn image(&self) -> &bindings::VAImage {
+        &self.image
+    }
+
+    /// The size the image was created with.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Reads the image's size from the top-left of `surface` with `vaGetImage` and maps the
+    /// image. The mapping lasts until the returned slice is dropped.
+    pub fn read_from<D: SurfaceMemoryDescriptor>(
+        &mut self,
+        surface: &Surface<D>,
+    ) -> Result<ReusableImageMapping<'_>, VaError> {
+        let dpy = self.display.handle();
+        let (width, height) = self.size;
+        // Safe because `dpy` is a valid display handle, `surface` is a valid VASurface and
+        // `self.image` is a valid `VAImage` that is not mapped (the mapping borrows `self`).
+        va_check(unsafe {
+            bindings::api().vaGetImage(dpy, surface.id(), 0, 0, width, height, self.image.image_id)
+        })?;
+        let mut addr = std::ptr::null_mut();
+        // Safe because `self.image.buf` is the image's buffer.
+        va_check(unsafe { bindings::api().vaMapBuffer(dpy, self.image.buf, &mut addr) })?;
+        // Safe since `vaMapBuffer` mapped `data_size` bytes at `addr`, valid until the unmap in
+        // `ReusableImageMapping::drop`, and the mapping borrows `self`.
+        let data =
+            unsafe { std::slice::from_raw_parts(addr as *const u8, self.image.data_size as usize) };
+        Ok(ReusableImageMapping { image: self, data })
+    }
+}
+
+impl Drop for ReusableImage {
+    fn drop(&mut self) {
+        // Safe because the image was created on this display and is not mapped.
+        unsafe {
+            bindings::api().vaDestroyImage(self.display.handle(), self.image.image_id);
+        }
+    }
+}
+
+/// The mapped data of a [`ReusableImage`]; unmapped on drop.
+pub struct ReusableImageMapping<'a> {
+    image: &'a ReusableImage,
+    data: &'a [u8],
+}
+
+impl AsRef<[u8]> for ReusableImageMapping<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl Drop for ReusableImageMapping<'_> {
+    fn drop(&mut self) {
+        // Safe because the buffer was mapped by `ReusableImage::read_from`.
+        unsafe {
+            bindings::api().vaUnmapBuffer(self.image.display.handle(), self.image.image.buf);
+        }
+    }
+}
