@@ -1187,12 +1187,33 @@ impl Controller {
                         "frames on screen without waiting for a refresh",
                         glass.without_vsync.load(Ordering::Relaxed),
                     );
+                    let refresh_ns = glass.refresh_ns.load(Ordering::Relaxed);
+                    if refresh_ns > 0 {
+                        r.field(
+                            "GPU video",
+                            "display refresh (as the compositor reports it)",
+                            format!("{:.2} ms ({:.1} Hz)", refresh_ns as f64 / 1e6, 1e9 / refresh_ns as f64),
+                        );
+                    }
+                    for (label, slots) in [
+                        ("refreshes between new pictures (1 / 2 / 3+)", &glass.refreshes_between),
+                        (
+                            "refreshes between new pictures, estimated from timing (1 / 2 / 3+)",
+                            &glass.refreshes_between_estimated,
+                        ),
+                    ] {
+                        let [one, two, more] = slots.each_ref().map(|n| n.load(Ordering::Relaxed));
+                        if one + two + more > 0 {
+                            r.field("GPU video", label, format!("{one} / {two} / {more}"));
+                        }
+                    }
                 }
                 for (stage, histogram) in [
                     ("GPU picture ready to draw submission", &gpu.ready_to_draw),
                     ("first packet to GPU draw submission", &gpu.receive_to_draw),
                     ("GPU draw submission to on screen", &glass.draw_to_glass),
                     ("first packet to on screen", &glass.receive_to_glass),
+                    ("between new pictures on screen", &glass.between_pictures),
                     ("IDR request to first GPU draw submission", &gpu.recovery.latency),
                     (
                         "assembly loss to first recovered GPU draw submission",

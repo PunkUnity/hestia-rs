@@ -52,23 +52,79 @@ pub struct GlassStats {
     pub without_vsync: AtomicU64,
     pub draw_to_glass: LatencyHistogram,
     pub receive_to_glass: LatencyHistogram,
+    /// Time between consecutive new pictures reaching the screen.
+    pub between_pictures: LatencyHistogram,
+    /// The output's refresh interval in nanoseconds, as the compositor last
+    /// reported it (0: unknown or variable).
+    pub refresh_ns: AtomicU64,
+    /// How many refreshes passed between consecutive new pictures on the same
+    /// output, by the output's refresh counter: one, two, and three or more.
+    /// Two or more at a stream rate that matches the display means a refresh
+    /// showed the previous picture again.
+    pub refreshes_between: [AtomicU64; 3],
+    /// The same, estimated from the time between pictures and the reported
+    /// refresh interval, for compositors without a refresh counter (KWin).
+    pub refreshes_between_estimated: [AtomicU64; 3],
+    previous: Mutex<Option<OnScreen>>,
+}
+
+/// What the compositor reported for a frame that reached the screen.
+#[derive(Clone, Copy, Debug)]
+pub struct OnScreen {
+    pub at: Instant,
+    /// Shown without the compositor copying it.
+    pub zero_copy: bool,
+    /// Shown without waiting for a refresh (tearing).
+    pub without_vsync: bool,
+    /// The output it was shown on (`sync_output`), when the compositor said.
+    pub output: Option<u32>,
+    /// The output's refresh counter for that frame. `None` when the
+    /// compositor has none: it reports zero or no hardware clock.
+    pub sequence: Option<u64>,
+    /// The output's refresh interval in nanoseconds; 0 when unknown.
+    pub refresh_ns: u32,
+}
+
+/// Slot for `refreshes` refreshes between two pictures: 1, 2, 3+.
+fn refresh_slot(refreshes: u64) -> usize {
+    refreshes.clamp(1, 3) as usize - 1
 }
 
 impl GlassStats {
-    /// A frame with a new picture reached the screen at `on_glass`.
-    pub fn record_presented(
-        &self,
-        received_at: Instant,
-        drawn_at: Instant,
-        on_glass: Instant,
-        zero_copy: bool,
-        without_vsync: bool,
-    ) {
+    /// A frame with a new picture reached the screen.
+    pub fn record_presented(&self, received_at: Instant, drawn_at: Instant, screen: OnScreen) {
+        let on_glass = screen.at;
         self.presented.fetch_add(1, Ordering::Relaxed);
-        if zero_copy {
+        self.refresh_ns.store(u64::from(screen.refresh_ns), Ordering::Relaxed);
+        let previous = self.previous.lock().unwrap_or_else(|p| p.into_inner()).replace(screen);
+        if let Some(previous) = previous {
+            let between = on_glass.saturating_duration_since(previous.at);
+            self.between_pictures.record(between);
+            // Refreshes are only comparable on one output that both frames
+            // named; a move to another output starts over.
+            let same_output = screen.output.is_some() && screen.output == previous.output;
+            if same_output {
+                if let (Some(now), Some(then)) = (screen.sequence, previous.sequence) {
+                    if now > then {
+                        self.refreshes_between[refresh_slot(now - then)].fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if screen.refresh_ns > 0 && screen.refresh_ns == previous.refresh_ns {
+                    // Count it only when the time is close to a whole number
+                    // of refreshes, so a variable rate is left out.
+                    let refresh = u128::from(screen.refresh_ns);
+                    let elapsed = between.as_nanos();
+                    let refreshes = (elapsed + refresh / 2) / refresh;
+                    if refreshes >= 1 && elapsed.abs_diff(refreshes * refresh) <= refresh / 4 {
+                        let refreshes = u64::try_from(refreshes).unwrap_or(u64::MAX);
+                        self.refreshes_between_estimated[refresh_slot(refreshes)].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if screen.zero_copy {
             self.zero_copy.fetch_add(1, Ordering::Relaxed);
         }
-        if without_vsync {
+        if screen.without_vsync {
             self.without_vsync.fetch_add(1, Ordering::Relaxed);
         }
         self.draw_to_glass.record(on_glass.saturating_duration_since(drawn_at));
@@ -318,6 +374,70 @@ impl FramePresenter for UiPresenter {
 mod tests {
     use super::*;
     use hestia_core::report::StreamReport;
+
+    fn counts(slots: &[AtomicU64; 3]) -> [u64; 3] {
+        slots.each_ref().map(|n| n.load(Ordering::Relaxed))
+    }
+
+    fn screen(start: Instant, ms: u64, output: Option<u32>, sequence: Option<u64>, refresh_ns: u32) -> OnScreen {
+        OnScreen {
+            at: start + std::time::Duration::from_millis(ms),
+            zero_copy: false,
+            without_vsync: false,
+            output,
+            sequence,
+            refresh_ns,
+        }
+    }
+
+    #[test]
+    fn glass_counts_refreshes_on_one_output_by_its_counter() {
+        let glass = GlassStats::default();
+        let start = Instant::now();
+        let present =
+            |ms, output, sequence| glass.record_presented(start, start, screen(start, ms, output, sequence, 8_333_333));
+        present(0, Some(1), Some(100));
+        present(8, Some(1), Some(101));
+        present(25, Some(1), Some(103));
+        // The same counter again, or an older one: not counted.
+        present(33, Some(1), Some(103));
+        present(41, Some(1), Some(102));
+        present(66, Some(1), Some(105));
+        // Another output with a much larger counter: starts over.
+        present(75, Some(2), Some(10_000));
+        present(83, Some(2), Some(10_001));
+        // No output named: not comparable.
+        present(91, None, Some(10_002));
+        assert_eq!(counts(&glass.refreshes_between), [2, 1, 1]);
+        assert_eq!(counts(&glass.refreshes_between_estimated), [0, 0, 0]);
+        assert_eq!(glass.presented.load(Ordering::Relaxed), 9);
+        assert_eq!(glass.refresh_ns.load(Ordering::Relaxed), 8_333_333);
+        assert!(glass.between_pictures.summary().is_some());
+    }
+
+    #[test]
+    fn glass_estimates_refreshes_without_a_counter() {
+        // KWin: hardware clock, but the counter is always zero (`None`).
+        let glass = GlassStats::default();
+        let start = Instant::now();
+        let refresh = 16_666_667;
+        let present =
+            |ms, output, refresh_ns| glass.record_presented(start, start, screen(start, ms, output, None, refresh_ns));
+        present(0, Some(1), refresh);
+        present(17, Some(1), refresh);
+        present(50, Some(1), refresh);
+        present(100, Some(1), refresh);
+        // Between two and three refreshes: a variable rate, not counted.
+        present(141, Some(1), refresh);
+        // A move to a 120 Hz output: starts over.
+        present(150, Some(2), 8_333_333);
+        present(158, Some(2), 8_333_333);
+        // Unknown refresh: not estimated.
+        present(166, Some(2), 0);
+        present(175, Some(2), 0);
+        assert_eq!(counts(&glass.refreshes_between_estimated), [2, 1, 1]);
+        assert_eq!(counts(&glass.refreshes_between), [0, 0, 0]);
+    }
 
     #[test]
     fn pip_only_counts_draws_after_the_latest_transition() {

@@ -26,7 +26,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hestia_frontend::presentation::Presentation;
+use hestia_frontend::presentation::{OnScreen, Presentation};
 use log::{debug, info};
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{
@@ -65,6 +65,8 @@ struct State {
     /// The clock the compositor's times are on (`clock_gettime` id).
     clock: Option<libc::clockid_t>,
     tearing_manager: Option<WpTearingControlManagerV1>,
+    /// The output a feedback named in `sync_output`, until its `presented`.
+    synced: Option<(ObjectId, u32)>,
 }
 
 /// One frame that carried a new picture, awaiting the compositor's answer.
@@ -275,20 +277,23 @@ impl Dispatch<WpPresentation, ()> for State {
 impl Dispatch<WpPresentationFeedback, Watched> for State {
     fn event(
         state: &mut Self,
-        _: &WpPresentationFeedback,
+        feedback: &WpPresentationFeedback,
         event: wp_presentation_feedback::Event,
         watched: &Watched,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         let glass = &watched.stream.gpu.glass;
+        let id = feedback.id();
         match event {
             wp_presentation_feedback::Event::Presented {
                 tv_sec_hi,
                 tv_sec_lo,
                 tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
                 flags,
-                ..
             } => {
                 let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
                 let Some(on_glass) = state
@@ -301,15 +306,36 @@ impl Dispatch<WpPresentationFeedback, Watched> for State {
                     WEnum::Value(kind) => kind,
                     WEnum::Unknown(bits) => Kind::from_bits_truncate(bits),
                 };
+                // The counter counts the output's refreshes only with a
+                // hardware clock, and zero means the compositor has none
+                // (KWin always sends zero).
+                let sequence = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+                let sequence = (kind.contains(Kind::HwClock) && sequence != 0).then_some(sequence);
+                let output = state
+                    .synced
+                    .take()
+                    .and_then(|(feedback, output)| (feedback == id).then_some(output));
                 glass.record_presented(
                     watched.received_at,
                     watched.drawn_at,
-                    on_glass,
-                    kind.contains(Kind::ZeroCopy),
-                    !kind.contains(Kind::Vsync),
+                    OnScreen {
+                        at: on_glass,
+                        zero_copy: kind.contains(Kind::ZeroCopy),
+                        without_vsync: !kind.contains(Kind::Vsync),
+                        output,
+                        sequence,
+                        refresh_ns: refresh,
+                    },
                 );
             }
-            wp_presentation_feedback::Event::Discarded => glass.record_discarded(),
+            wp_presentation_feedback::Event::SyncOutput { output } => {
+                // Sent just before this feedback's presented event.
+                state.synced = Some((id, output.id().protocol_id()));
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                state.synced = None;
+                glass.record_discarded();
+            }
             _ => {}
         }
     }
