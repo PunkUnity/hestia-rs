@@ -68,6 +68,15 @@ pub struct GlassStats {
     previous: Mutex<Option<OnScreen>>,
 }
 
+/// Identifies the output for comparing consecutive presentation feedback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresentationOutput {
+    /// The compositor named this output in presentation feedback.
+    Reported(u32),
+    /// The registry listed exactly one output throughout the feedback.
+    SoleOutput(u64),
+}
+
 /// What the compositor reported for a frame that reached the screen.
 #[derive(Clone, Copy, Debug)]
 pub struct OnScreen {
@@ -76,8 +85,8 @@ pub struct OnScreen {
     pub zero_copy: bool,
     /// Shown without waiting for a refresh (tearing).
     pub without_vsync: bool,
-    /// The output it was shown on (`sync_output`), when the compositor said.
-    pub output: Option<u32>,
+    /// The output it was shown on, when it can be identified.
+    pub output: Option<PresentationOutput>,
     /// The output's refresh counter for that frame. `None` when the
     /// compositor has none: it reports zero or no hardware clock.
     pub sequence: Option<u64>,
@@ -100,8 +109,8 @@ impl GlassStats {
         if let Some(previous) = previous {
             let between = on_glass.saturating_duration_since(previous.at);
             self.between_pictures.record(between);
-            // Refreshes are only comparable on one output that both frames
-            // named; a move to another output starts over.
+            // Refreshes are only comparable on the same known output. An
+            // output change or an ambiguous assignment starts over.
             let same_output = screen.output.is_some() && screen.output == previous.output;
             if same_output {
                 if let (Some(now), Some(then)) = (screen.sequence, previous.sequence) {
@@ -384,7 +393,7 @@ mod tests {
             at: start + std::time::Duration::from_millis(ms),
             zero_copy: false,
             without_vsync: false,
-            output,
+            output: output.map(PresentationOutput::Reported),
             sequence,
             refresh_ns,
         }
@@ -437,6 +446,24 @@ mod tests {
         present(175, Some(2), 0);
         assert_eq!(counts(&glass.refreshes_between_estimated), [2, 1, 1]);
         assert_eq!(counts(&glass.refreshes_between), [0, 0, 0]);
+    }
+
+    #[test]
+    fn glass_estimates_refreshes_on_an_unchanged_sole_output() {
+        let glass = GlassStats::default();
+        let start = Instant::now();
+        let present = |ms, revision| {
+            let mut frame = screen(start, ms, None, None, 8_333_333);
+            frame.output = Some(PresentationOutput::SoleOutput(revision));
+            glass.record_presented(start, start, frame);
+        };
+        present(0, 1);
+        present(8, 1);
+        present(25, 1);
+        // A topology change starts a new series, even at the same rate.
+        present(50, 3);
+        present(58, 3);
+        assert_eq!(counts(&glass.refreshes_between_estimated), [2, 1, 0]);
     }
 
     #[test]

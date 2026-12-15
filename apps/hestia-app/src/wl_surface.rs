@@ -21,18 +21,20 @@
 //! it at once, mid-refresh: the picture can tear, and it shows up to a
 //! refresh sooner. The hint is set only while a stream that allows it runs.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hestia_frontend::presentation::{OnScreen, Presentation};
+use hestia_frontend::presentation::{OnScreen, Presentation, PresentationOutput};
 use log::{debug, info};
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 use wayland_client::backend::{Backend, ObjectId};
+use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
@@ -67,6 +69,26 @@ struct State {
     tearing_manager: Option<WpTearingControlManagerV1>,
     /// The output a feedback named in `sync_output`, until its `presented`.
     synced: Option<(ObjectId, u32)>,
+    outputs: HashSet<u32>,
+    output_revision: u64,
+}
+
+impl State {
+    fn sole_output_revision(&self) -> Option<u64> {
+        (self.outputs.len() == 1).then_some(self.output_revision)
+    }
+
+    fn presentation_output(
+        &self,
+        reported: Option<u32>,
+        sole_output_at_commit: Option<u64>,
+    ) -> Option<PresentationOutput> {
+        reported.map(PresentationOutput::Reported).or_else(|| {
+            sole_output_at_commit
+                .filter(|revision| Some(*revision) == self.sole_output_revision())
+                .map(PresentationOutput::SoleOutput)
+        })
+    }
 }
 
 /// One frame that carried a new picture, awaiting the compositor's answer.
@@ -74,6 +96,7 @@ struct Watched {
     stream: Arc<Presentation>,
     received_at: Instant,
     drawn_at: Instant,
+    sole_output_at_commit: Option<u64>,
 }
 
 impl WindowSurface {
@@ -179,6 +202,7 @@ impl WindowSurface {
                     stream,
                     received_at,
                     drawn_at,
+                    sole_output_at_commit: self.state.sole_output_revision(),
                 },
             );
         }
@@ -219,18 +243,26 @@ impl Dispatch<WlRegistry, ()> for State {
         _: &Connection,
         handle: &QueueHandle<Self>,
     ) {
-        let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        else {
-            return;
-        };
-        if interface == WpPresentation::interface().name && state.presentation.is_none() {
-            state.presentation = Some(registry.bind(name, version.min(1), handle, ()));
-        } else if interface == WpTearingControlManagerV1::interface().name && state.tearing_manager.is_none() {
-            state.tearing_manager = Some(registry.bind(name, version.min(1), handle, ()));
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if interface == WpPresentation::interface().name && state.presentation.is_none() {
+                    state.presentation = Some(registry.bind(name, version.min(1), handle, ()));
+                } else if interface == WpTearingControlManagerV1::interface().name && state.tearing_manager.is_none() {
+                    state.tearing_manager = Some(registry.bind(name, version.min(1), handle, ()));
+                } else if interface == WlOutput::interface().name {
+                    state.outputs.insert(name);
+                    state.output_revision = state.output_revision.wrapping_add(1);
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                let removed = state.outputs.remove(&name);
+                state.output_revision = state.output_revision.wrapping_add(u64::from(removed));
+            }
+            _ => {}
         }
     }
 }
@@ -311,10 +343,13 @@ impl Dispatch<WpPresentationFeedback, Watched> for State {
                 // (KWin always sends zero).
                 let sequence = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
                 let sequence = (kind.contains(Kind::HwClock) && sequence != 0).then_some(sequence);
-                let output = state
+                let reported_output = state
                     .synced
                     .take()
                     .and_then(|(feedback, output)| (feedback == id).then_some(output));
+                // KWin can omit sync_output. An unchanged, single-output
+                // registry still gives these pictures a common output.
+                let output = state.presentation_output(reported_output, watched.sole_output_at_commit);
                 glass.record_presented(
                     watched.received_at,
                     watched.drawn_at,
@@ -344,6 +379,38 @@ impl Dispatch<WpPresentationFeedback, Watched> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_without_an_output_needs_one_unchanged_output() {
+        let mut state = State {
+            outputs: HashSet::from([7]),
+            output_revision: 1,
+            ..Default::default()
+        };
+        let commit = state.sole_output_revision();
+        assert_eq!(
+            state.presentation_output(None, commit),
+            Some(PresentationOutput::SoleOutput(1))
+        );
+        assert_eq!(
+            state.presentation_output(Some(42), commit),
+            Some(PresentationOutput::Reported(42))
+        );
+
+        state.outputs.insert(8);
+        state.output_revision += 1;
+        assert_eq!(state.sole_output_revision(), None);
+        assert_eq!(state.presentation_output(None, commit), None);
+
+        state.outputs.remove(&8);
+        state.output_revision += 1;
+        assert_eq!(state.presentation_output(None, commit), None);
+        assert_eq!(state.presentation_output(None, None), None);
+        assert_eq!(
+            state.presentation_output(None, state.sole_output_revision()),
+            Some(PresentationOutput::SoleOutput(3))
+        );
+    }
 
     #[test]
     fn a_time_on_the_monotonic_clock_becomes_that_instant() {
