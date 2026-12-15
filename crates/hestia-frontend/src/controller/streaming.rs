@@ -334,6 +334,8 @@ struct Listener {
     host_id: String,
     /// Hermes host: ask it how it serves the stream once frames flow.
     hermes: bool,
+    /// The stream asked Hermes to prefer its Vulkan Video encoder.
+    prefers_vulkan: bool,
     /// Hermes host, also when its Hestia API is out of reach (see
     /// [`types_ascii_as_keys`]).
     ascii_as_keys: bool,
@@ -401,6 +403,7 @@ impl Listener {
         let report = self.report.clone();
         let video = self.video.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let generation = self.generation;
+        let prefers_vulkan = self.prefers_vulkan;
         spawn("hestia-stream-info", move || {
             let Some(core) = c.core() else { return };
             let info = match core.with_api(&host_id, |api| api.stream_info()) {
@@ -419,7 +422,12 @@ impl Listener {
                     r.field("Hermes stream", "failure", &info.failure);
                 }
             }
-            let text = hostinfo::stream_banner(&info, &video, Some(rtt_ms).filter(|&r| r > 0));
+            let mut text = hostinfo::stream_banner(&info, &video, Some(rtt_ms).filter(|&r| r > 0));
+            if hostinfo::vulkan_preference_unused(&info, prefers_vulkan) {
+                let notice = format!("Vulkan Video not used: the host encodes with {}", info.encoder_name());
+                report::lock(&report).event(notice.clone());
+                text = format!("{notice} · {text}");
+            }
             info!("Hermes stream: {text}");
             c.show_stream_banner(generation, text);
         });
@@ -768,6 +776,7 @@ impl Controller {
             spikes: Mutex::new(SpikeHistory::default()),
             host_id: host_id.clone(),
             hermes,
+            prefers_vulkan: launched.settings.prefers_vulkan_encoder(),
             ascii_as_keys,
             video: Mutex::new(size.clone()),
             first_frame: AtomicBool::new(false),

@@ -243,6 +243,14 @@ pub fn stream_banner(r: &StreamReadiness, video: &str, rtt_ms: Option<u32>) -> S
     parts.join(" · ")
 }
 
+/// Whether a Vulkan Video preference was not used: the stream's capture
+/// check passed with another encoder. Hermes falls back to its regular
+/// encoders when Vulkan can't capture this stream, and a host with a fixed
+/// encoder ignores the preference.
+pub fn vulkan_preference_unused(r: &StreamReadiness, prefers_vulkan: bool) -> bool {
+    prefers_vulkan && r.ok && !r.encoder.is_empty() && !r.encoder.eq_ignore_ascii_case("vulkan")
+}
+
 /// What to check when talking to a host failed at the network level.
 pub fn network_hint(error: &str) -> Option<&'static str> {
     let e = error.to_ascii_lowercase();
@@ -357,6 +365,25 @@ mod tests {
             stream_banner(&failed, "", None),
             "Hermes capture check failed: no frames"
         );
+    }
+
+    #[test]
+    fn says_when_a_vulkan_preference_was_not_used() {
+        let nvenc = StreamReadiness {
+            ok: true,
+            encoder: "nvenc".into(),
+            ..Default::default()
+        };
+        assert!(vulkan_preference_unused(&nvenc, true));
+        assert!(!vulkan_preference_unused(&nvenc, false));
+        let vulkan = StreamReadiness {
+            ok: true,
+            encoder: "vulkan".into(),
+            ..Default::default()
+        };
+        assert!(!vulkan_preference_unused(&vulkan, true));
+        // A failed check or an older host that names no encoder says nothing.
+        assert!(!vulkan_preference_unused(&StreamReadiness::default(), true));
     }
 
     #[test]
