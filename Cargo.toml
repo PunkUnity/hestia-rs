@@ -1,5 +1,6 @@
 [workspace]
-resolver = "2"
+# Resolve dependencies that support the workspace Rust version.
+resolver = "3"
 # Vendored crates are used through [patch], not built as members.
 exclude = ["third_party"]
 members = [
