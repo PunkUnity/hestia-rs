@@ -54,6 +54,13 @@ fn run_window(
     // Slint). Must come before the window.
     #[cfg(not(target_os = "android"))]
     desktop_input::install();
+    // Wayland compositors find the window's icon and name through the
+    // desktop file named after its app id (packaging/linux/hestia-rs.desktop);
+    // without one, KDE shows a generic "W".
+    #[cfg(target_os = "linux")]
+    if let Err(e) = slint::set_xdg_app_id("hestia-rs") {
+        log::debug!("window app id not set: {e}");
+    }
     let ui = AppWindow::new()?;
     #[cfg(target_os = "android")]
     let picker = theme_file::Picker::new(app);
