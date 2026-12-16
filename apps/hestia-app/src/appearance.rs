@@ -548,12 +548,16 @@ mod tests {
         store.save_appearance(&catalogue.saved).unwrap();
         let first_pack = AppearanceTheme::ALL.len() as i32;
         let selected = HashSet::from([harbor.id.as_str()]);
-        let obstruction = dir.join(".appearance.json.tmp");
-        std::fs::create_dir(&obstruction).unwrap();
+        // A directory where the saved file goes makes the final rename fail.
+        let saved_file = dir.join("appearance.json");
+        let set_aside = dir.join("appearance.json.saved");
+        std::fs::rename(&saved_file, &set_aside).unwrap();
+        std::fs::create_dir(&saved_file).unwrap();
         assert!(catalogue.remove(&[], &selected, first_pack + 1, &store).is_err());
         assert_eq!(catalogue.active_index(), first_pack + 1);
         assert!(catalogue.preview.is_some());
-        std::fs::remove_dir(obstruction).unwrap();
+        std::fs::remove_dir(&saved_file).unwrap();
+        std::fs::rename(&set_aside, &saved_file).unwrap();
 
         assert_eq!(
             catalogue.remove(&[], &selected, first_pack + 1, &store).unwrap(),
