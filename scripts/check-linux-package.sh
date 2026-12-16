@@ -42,7 +42,10 @@ done
 # Look for a buffer on the application's own xdg_surface, excluding decorations.
 launch() {
     local mode=$1 surface
-    WAYLAND_DEBUG=1 RUST_LOG=hestia=info ./squashfs-root/AppRun >"$mode.log" 2>&1 &
+    # Create the log first: the loop below can read it before the
+    # background shell has opened it, and a missing file ends the script.
+    : >"$mode.log"
+    WAYLAND_DEBUG=1 RUST_LOG=hestia=info ./squashfs-root/AppRun >>"$mode.log" 2>&1 &
     app=$!
     for _ in {1..200}; do
         kill -0 "$app" 2>/dev/null || break
