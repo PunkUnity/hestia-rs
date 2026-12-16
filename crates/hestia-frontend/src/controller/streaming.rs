@@ -1210,8 +1210,18 @@ impl Controller {
                             "codec outputs replaced before presentation",
                             &decode.codec_output_superseded,
                         ),
+                        ("pictures queued for a later refresh", &decode.paced_later),
+                        ("pictures dropped to catch up", &decode.paced_catch_up),
                     ] {
                         r.field("MediaCodec", label, counter.load(Ordering::Relaxed));
+                    }
+                    let refresh_ns = decode.display_refresh_ns.load(Ordering::Relaxed);
+                    if refresh_ns > 0 {
+                        r.field(
+                            "MediaCodec",
+                            "display refresh seen by pacing",
+                            format!("{:.1} Hz", 1e9 / refresh_ns as f64),
+                        );
                     }
                 }
                 // Pictures the window's GPU renderer drew itself (Android

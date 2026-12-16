@@ -41,6 +41,10 @@ use crate::{EncodedFrame, VideoFormat};
 const INPUT_WAIT: Duration = Duration::from_millis(500);
 const INPUT_RETRY: Duration = Duration::from_millis(4);
 const OUTPUT_POLL: Duration = Duration::from_millis(2);
+/// How far past the next refresh paced pictures may queue: one refresh at
+/// 60 Hz for Balanced, three for Smoothest.
+const BALANCED_QUEUE_NS: i64 = 17_000_000;
+const SMOOTHEST_QUEUE_NS: i64 = 50_000_000;
 const SLOW_OUTPUT_POLL: Duration = Duration::from_millis(8);
 const FAST_POLL_WINDOW: Duration = Duration::from_millis(50);
 const MAX_PENDING_FRAMES: usize = 32;
@@ -163,9 +167,8 @@ struct Running {
     direct: Option<(u64, Option<NativeWindow>)>,
     direct_measurement: Option<crate::direct_video::Measurement>,
     pacing: Option<(VsyncClock, ReleaseSchedule)>,
-    /// Smoothest pacing: a second picture ready in the same refresh goes
-    /// to the next one instead of being dropped.
-    spare_frame: bool,
+    /// Paced output: how far past the next refresh pictures may queue.
+    queue_limit_ns: i64,
     hdr_metadata: Option<HdrStaticMetadata>,
 }
 
@@ -449,11 +452,10 @@ impl MediaCodecDecoder {
         codec.start().map_err(|e| format!("start {mime}: {e:?}"))?;
         let paced = direct.is_some() && self.pacing != DirectPacing::Immediate;
         let pacing = paced.then(|| (VsyncClock::start(), ReleaseSchedule::default()));
-        let spare_frame = paced && self.pacing == DirectPacing::Smoothest;
-        let pacing_label = match (paced, spare_frame) {
-            (false, _) => "",
-            (true, false) => ", Balanced pacing",
-            (true, true) => ", Smoothest pacing",
+        let (queue_limit_ns, pacing_label) = match self.pacing {
+            _ if !paced => (0, ""),
+            DirectPacing::Smoothest => (SMOOTHEST_QUEUE_NS, ", Smoothest pacing"),
+            _ => (BALANCED_QUEUE_NS, ", Balanced pacing"),
         };
         info!(
             "MediaCodec {} {w}x{h}@{fps} started ({output:?} output{pacing_label})",
@@ -474,7 +476,7 @@ impl MediaCodecDecoder {
             direct: direct.map(|(generation, window)| (generation, Some(window))),
             direct_measurement,
             pacing,
-            spare_frame,
+            queue_limit_ns,
             hdr_metadata: None,
         })
     }
@@ -855,10 +857,10 @@ impl Running {
         Ok(())
     }
 
-    /// Direct output: release the newest decoded picture. Balanced waits to
-    /// dequeue when the next display refresh already has a frame. Smoothest
-    /// shows the picture before the newest at this refresh and the newest at
-    /// the next one, so a pair that arrives together is not cut to one.
+    /// Direct output. Unpaced, release the newest decoded picture now.
+    /// Paced, give each ready picture its own refresh, oldest first, up to
+    /// the mode's queue limit; older pictures beyond it are dropped. When
+    /// the queue is full, output stays in the codec until a refresh passes.
     fn drain_direct(
         &mut self,
         out: &mut DecodedFrame,
@@ -868,20 +870,20 @@ impl Running {
             .direct
             .as_ref()
             .is_some_and(|(generation, window)| window.is_some() && crate::direct_video::is_current(*generation));
-        let mut slot = None;
+        let mut paced = None;
         if visible
             && let Some((clock, schedule)) = &self.pacing
             && let Some((now, vsync, period)) = clock.latest()
         {
-            let Some(next) = schedule.next(now, vsync, period) else {
+            if let Some(stats) = stats {
+                stats.display_refresh_ns.store(period as u64, Ordering::Relaxed);
+            }
+            if schedule.room(now, vsync, period, self.queue_limit_ns) == 0 {
                 return Ok(None);
-            };
-            slot = Some(next);
+            }
+            paced = Some((now, vsync, period));
         }
-        // Smoothest keeps the picture before the newest for this refresh.
-        let keep_spare = self.spare_frame && slot.is_some();
-        let mut spare = None;
-        let mut newest = None;
+        let mut ready = VecDeque::new();
         loop {
             match self.codec.dequeue_output_buffer(Duration::ZERO) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
@@ -899,23 +901,11 @@ impl Running {
                     if visible && let Some(measurement) = &self.direct_measurement {
                         measurement.output(timing.codec_output_at);
                     }
-                    let superseded = newest.replace((buffer, timing));
-                    let superseded = if keep_spare {
-                        superseded.and_then(|older| spare.replace(older))
-                    } else {
-                        superseded
-                    };
-                    if let Some((older, _)) = superseded {
-                        record_superseded(stats, 1);
-                        let release = self.codec.release_output_buffer(older, false);
-                        if let Some(measurement) = &self.direct_measurement {
-                            if release.is_ok() {
-                                measurement.discard_older(visible);
-                            } else {
-                                measurement.release_result(0, false, false);
-                            }
-                        }
-                        release.map_err(|e| format!("release output: {e:?}"))?;
+                    ready.push_back((buffer, timing));
+                    // Unpaced, only the newest picture is kept.
+                    if paced.is_none() && ready.len() > 1 {
+                        let (older, _) = ready.pop_front().expect("two pictures are ready");
+                        self.discard_older(older, visible, stats)?;
                     }
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
@@ -942,41 +932,74 @@ impl Running {
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
                 Err(e) => {
-                    for (buffer, _) in [spare, newest].into_iter().flatten() {
+                    for (buffer, _) in ready {
                         let _ = self.codec.release_output_buffer(buffer, false);
                     }
                     return Err(format!("output buffer: {e:?}"));
                 }
             }
         }
-        let Some(newest) = newest else {
+        if ready.is_empty() {
+            return Ok(None);
+        }
+        let mut slot = None;
+        if let Some((now, vsync, period)) = paced
+            && let Some((_, schedule)) = &mut self.pacing
+        {
+            let (batch, first) = schedule.plan(now, vsync, period, ready.len(), self.queue_limit_ns);
+            if let Some(stats) = stats {
+                stats.paced_later.fetch_add(batch.later as u64, Ordering::Relaxed);
+                stats
+                    .paced_catch_up
+                    .fetch_add(u64::from(batch.catch_up), Ordering::Relaxed);
+            }
+            for _ in 0..batch.discard {
+                let (older, _) = ready.pop_front().expect("planned within the ready pictures");
+                self.discard_older(older, visible, stats)?;
+            }
+            slot = Some(first);
+        }
+        let Some(&(_, timing)) = ready.front() else {
             return Ok(None);
         };
-        // With a spare, the older picture takes this refresh and the newest
-        // the following one; the display shows each at its own refresh.
-        let (shown, later) = match spare {
-            Some(older) => (older, Some(newest)),
-            None => (newest, None),
-        };
-        let timing = shown.1;
-        if let Err(e) = self.release_direct(shown.0, visible, slot) {
-            if let Some((buffer, _)) = later {
-                let _ = self.codec.release_output_buffer(buffer, false);
+        let mut last = None;
+        while let Some((buffer, _)) = ready.pop_front() {
+            if let Err(e) = self.release_direct(buffer, visible, slot) {
+                for (buffer, _) in ready {
+                    let _ = self.codec.release_output_buffer(buffer, false);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        let spare_slot = slot.filter(|_| later.is_some()).map(DisplaySlot::following);
-        if let Some((buffer, _)) = later {
-            self.release_direct(buffer, visible, spare_slot)?;
+            last = slot;
+            slot = slot.map(DisplaySlot::following);
         }
         // Later output waits for the refresh after the last one taken.
-        if let (Some(taken), Some((_, schedule))) = (spare_slot.or(slot), &mut self.pacing) {
+        if let (Some(taken), Some((_, schedule))) = (last, &mut self.pacing) {
             schedule.released(taken);
         }
         out.width = self.width as u32;
         out.height = self.height as u32;
         out.buffer = FrameBuffer::Direct;
         Ok(Some(timing))
+    }
+
+    /// Drops an older Direct picture without showing it.
+    fn discard_older(
+        &self,
+        buffer: OutputBuffer<'_>,
+        visible: bool,
+        stats: Option<&DecodeStats>,
+    ) -> Result<(), String> {
+        record_superseded(stats, 1);
+        let release = self.codec.release_output_buffer(buffer, false);
+        if let Some(measurement) = &self.direct_measurement {
+            if release.is_ok() {
+                measurement.discard_older(visible);
+            } else {
+                measurement.release_result(0, false, false);
+            }
+        }
+        release.map_err(|e| format!("release output: {e:?}"))
     }
 
     /// Releases a Direct picture: to the display at `slot` (or now when

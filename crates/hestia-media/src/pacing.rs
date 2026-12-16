@@ -1,6 +1,9 @@
-//! Balanced Direct video releases at most once per display refresh. When
-//! that refresh already has a frame, wait to drain output until the next
-//! slot so the newest available picture can take it.
+//! Paced Direct video releases at most one picture per display refresh.
+//! Pictures that are ready together take successive refreshes, oldest
+//! first, instead of all but the newest being dropped. A per-mode limit
+//! caps how far behind the next refresh a picture may be queued; beyond it
+//! the oldest pictures are dropped, and a queue that stays two or more
+//! refreshes behind drops one picture to catch up.
 
 #[derive(Clone, Copy)]
 pub(crate) struct DisplaySlot {
@@ -9,29 +12,120 @@ pub(crate) struct DisplaySlot {
     pub(crate) timestamp_ns: i64,
 }
 
+/// A queue at least this many refreshes behind for this long drops a picture.
+const CATCH_UP_BEHIND: i64 = 2;
+const CATCH_UP_AFTER_NS: i64 = 1_000_000_000;
+
+/// What to do with pictures that are ready together, oldest first.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Batch {
+    /// Oldest pictures to drop.
+    pub(crate) discard: usize,
+    /// Pictures to show, one per refresh from `first`.
+    pub(crate) keep: usize,
+    /// Kept pictures that go to a later refresh than the next one.
+    pub(crate) later: usize,
+    /// Of the dropped pictures, the one dropped to catch up.
+    pub(crate) catch_up: bool,
+}
+
 #[derive(Default)]
-pub(crate) struct ReleaseSchedule(Option<DisplaySlot>);
+pub(crate) struct ReleaseSchedule {
+    last: Option<DisplaySlot>,
+    behind_since: Option<i64>,
+}
 
 impl ReleaseSchedule {
-    pub(crate) fn next(&self, now: i64, vsync: i64, period: i64) -> Option<DisplaySlot> {
+    /// The next refresh a picture released now can make.
+    fn upcoming(now: i64, vsync: i64, period: i64) -> DisplaySlot {
         let earliest = now + period / 2;
         let offset = earliest - vsync;
         let refresh_ns = earliest + (period - offset.rem_euclid(period)).rem_euclid(period);
-        let timestamp_ns = refresh_ns - period / 2;
-        if self.0.is_some_and(|last| {
-            refresh_ns - last.refresh_ns < last.period_ns.min(period) / 2 || timestamp_ns <= last.timestamp_ns
-        }) {
-            return None;
-        }
-        Some(DisplaySlot {
+        DisplaySlot {
             refresh_ns,
             period_ns: period,
-            timestamp_ns,
+            timestamp_ns: refresh_ns - period / 2,
+        }
+    }
+
+    fn taken(&self, slot: DisplaySlot) -> bool {
+        self.last.is_some_and(|last| {
+            slot.refresh_ns - last.refresh_ns < last.period_ns.min(slot.period_ns) / 2
+                || slot.timestamp_ns <= last.timestamp_ns
         })
     }
 
+    /// The next refresh, unless a picture is already released for it.
+    #[cfg(test)]
+    pub(crate) fn next(&self, now: i64, vsync: i64, period: i64) -> Option<DisplaySlot> {
+        let slot = Self::upcoming(now, vsync, period);
+        (!self.taken(slot)).then_some(slot)
+    }
+
+    /// The first free refresh, and how many refreshes after the next one it is.
+    fn free(&self, now: i64, vsync: i64, period: i64) -> (DisplaySlot, i64) {
+        let upcoming = Self::upcoming(now, vsync, period);
+        match self.last {
+            Some(last) if self.taken(upcoming) => {
+                let free = DisplaySlot {
+                    refresh_ns: last.refresh_ns + period,
+                    period_ns: period,
+                    timestamp_ns: last.timestamp_ns + period,
+                };
+                let behind = (free.refresh_ns - upcoming.refresh_ns + period / 2).div_euclid(period);
+                (free, behind.max(0))
+            }
+            _ => (upcoming, 0),
+        }
+    }
+
+    /// Refreshes after the next one that `limit_ns` of queueing allows.
+    fn max_behind(limit_ns: i64, period: i64) -> i64 {
+        (limit_ns + period / 4) / period
+    }
+
+    /// How many pictures can be queued now. 0: leave output in the codec.
+    pub(crate) fn room(&self, now: i64, vsync: i64, period: i64, limit_ns: i64) -> usize {
+        let (_, behind) = self.free(now, vsync, period);
+        (Self::max_behind(limit_ns, period) - behind + 1).max(0) as usize
+    }
+
+    /// Plans `ready` pictures and returns where the first kept one goes;
+    /// each later one takes the refresh after it.
+    pub(crate) fn plan(
+        &mut self,
+        now: i64,
+        vsync: i64,
+        period: i64,
+        ready: usize,
+        limit_ns: i64,
+    ) -> (Batch, DisplaySlot) {
+        let (first, behind) = self.free(now, vsync, period);
+        let room = (Self::max_behind(limit_ns, period) - behind + 1).max(0) as usize;
+        let mut keep = ready.min(room);
+        let mut catch_up = false;
+        if behind >= CATCH_UP_BEHIND {
+            let since = *self.behind_since.get_or_insert(now);
+            if now - since >= CATCH_UP_AFTER_NS && keep > 0 {
+                keep -= 1;
+                catch_up = true;
+                self.behind_since = None;
+            }
+        } else {
+            self.behind_since = None;
+        }
+        let later = if behind > 0 { keep } else { keep.saturating_sub(1) };
+        let batch = Batch {
+            discard: ready - keep,
+            keep,
+            later,
+            catch_up,
+        };
+        (batch, first)
+    }
+
     pub(crate) fn released(&mut self, slot: DisplaySlot) {
-        self.0 = Some(slot);
+        self.last = Some(slot);
     }
 }
 
@@ -257,5 +351,121 @@ mod tests {
         let slow = 4 * PERIOD;
         let next = schedule.next(START + slow, START, slow).unwrap();
         assert!(next.timestamp_ns > first.timestamp_ns);
+    }
+    const BALANCED: i64 = 17_000_000;
+    const SMOOTHEST: i64 = 50_000_000;
+    const PERIOD_60: i64 = 16_666_667;
+
+    /// Plans a batch and releases what it keeps, like drain_direct.
+    fn take(schedule: &mut ReleaseSchedule, now: i64, period: i64, ready: usize, limit: i64) -> (Batch, Vec<i64>) {
+        if schedule.room(now, START, period, limit) == 0 {
+            return (
+                Batch {
+                    discard: 0,
+                    keep: 0,
+                    later: 0,
+                    catch_up: false,
+                },
+                Vec::new(),
+            );
+        }
+        let (batch, mut slot) = schedule.plan(now, START, period, ready, limit);
+        let mut refreshes = Vec::new();
+        for index in 0..batch.keep {
+            if index > 0 {
+                slot = slot.following();
+            }
+            refreshes.push(slot.refresh_ns);
+        }
+        if batch.keep > 0 {
+            schedule.released(slot);
+        }
+        (batch, refreshes)
+    }
+
+    #[test]
+    fn two_pictures_in_one_refresh_both_show_at_60_hz() {
+        for limit in [BALANCED, SMOOTHEST] {
+            let mut schedule = ReleaseSchedule::default();
+            let (batch, shown) = take(&mut schedule, START, PERIOD_60, 2, limit);
+            assert_eq!(batch.discard, 0);
+            assert_eq!(batch.later, 1);
+            assert_eq!(shown, vec![START + PERIOD_60, START + 2 * PERIOD_60]);
+        }
+    }
+
+    #[test]
+    fn a_late_picture_takes_the_refresh_after_the_taken_one() {
+        let mut schedule = ReleaseSchedule::default();
+        let (_, first) = take(&mut schedule, START, PERIOD_60, 1, BALANCED);
+        let (batch, second) = take(&mut schedule, START + 5_000_000, PERIOD_60, 1, BALANCED);
+        assert_eq!(batch.discard, 0);
+        assert_eq!(second, vec![first[0] + PERIOD_60]);
+        // Balanced allows one refresh of queueing at 60 Hz: a third waits.
+        assert_eq!(schedule.room(START + 8_000_000, START, PERIOD_60, BALANCED), 0);
+    }
+
+    #[test]
+    fn a_burst_keeps_only_what_fits_the_limit() {
+        let mut schedule = ReleaseSchedule::default();
+        let (batch, shown) = take(&mut schedule, START, PERIOD_60, 5, BALANCED);
+        assert_eq!((batch.discard, batch.keep), (3, 2));
+        assert_eq!(shown.len(), 2);
+        let mut schedule = ReleaseSchedule::default();
+        let (batch, shown) = take(&mut schedule, START, PERIOD_60, 6, SMOOTHEST);
+        assert_eq!((batch.discard, batch.keep), (2, 4));
+        assert_eq!(shown.last(), Some(&(START + 4 * PERIOD_60)));
+    }
+
+    #[test]
+    fn a_120_hz_screen_gives_more_refreshes_to_the_same_limit() {
+        let mut schedule = ReleaseSchedule::default();
+        let (batch, _) = take(&mut schedule, START, PERIOD, 5, BALANCED);
+        assert_eq!((batch.discard, batch.keep), (2, 3));
+    }
+
+    #[test]
+    fn steady_60_fps_with_jitter_drops_nothing() {
+        // Pictures every 16.7 ms on a 60 Hz screen, some 6 ms late, some
+        // arriving in pairs.
+        let mut schedule = ReleaseSchedule::default();
+        let mut shown = Vec::new();
+        let mut dropped = 0;
+        let mut waiting = 0;
+        for frame in 0..600i64 {
+            let jitter = match frame % 5 {
+                1 => 6_000_000,
+                3 => 12_000_000,
+                _ => 1_000_000,
+            };
+            waiting += 1;
+            let now = START + frame * PERIOD_60 + jitter;
+            let (batch, refreshes) = take(&mut schedule, now, PERIOD_60, waiting, BALANCED);
+            if batch.keep > 0 || batch.discard > 0 {
+                waiting = 0;
+            }
+            dropped += batch.discard;
+            shown.extend(refreshes);
+        }
+        assert_eq!(dropped, 0);
+        assert!(shown.windows(2).all(|pair| pair[1] > pair[0]));
+    }
+
+    #[test]
+    fn a_queue_stuck_behind_drops_one_picture_to_catch_up() {
+        let mut schedule = ReleaseSchedule::default();
+        take(&mut schedule, START, PERIOD_60, 3, SMOOTHEST);
+        // One picture per refresh from now on keeps the queue two behind.
+        let mut caught_up = None;
+        for frame in 1..200i64 {
+            let now = START + frame * PERIOD_60;
+            let (batch, _) = take(&mut schedule, now, PERIOD_60, 1, SMOOTHEST);
+            if batch.catch_up {
+                caught_up = Some(now - START);
+                break;
+            }
+        }
+        let after = caught_up.expect("the queue catches up");
+        assert!((CATCH_UP_AFTER_NS..CATCH_UP_AFTER_NS + 3 * PERIOD_60).contains(&after));
     }
 }

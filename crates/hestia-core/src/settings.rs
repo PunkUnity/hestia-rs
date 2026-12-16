@@ -146,8 +146,8 @@ pub enum FramePacing {
     #[serde(alias = "max_smoothness")]
     MinLatency,
     Balanced,
-    /// Balanced, but a second picture that arrives in the same refresh is
-    /// shown at the next one instead of being dropped.
+    /// Balanced with a longer queue (about 50 ms), so a burst of pictures
+    /// is shown one per refresh instead of being dropped.
     Smoothest,
 }
 

@@ -304,6 +304,12 @@ pub struct DecodeStats {
     pub codec_input_timeouts: AtomicU64,
     pub codec_image_reader_full: AtomicU64,
     pub codec_output_superseded: AtomicU64,
+    /// Paced Direct pictures queued for a later refresh than the next one.
+    pub paced_later: AtomicU64,
+    /// Paced Direct pictures dropped because the queue stayed behind.
+    pub paced_catch_up: AtomicU64,
+    /// The display refresh period paced output last saw, nanoseconds.
+    pub display_refresh_ns: AtomicU64,
     /// Pictures decoded but not copied out, because a newer frame was
     /// already waiting (see [`FrameDecoder::set_newer_frame_waiting`]).
     pub copies_skipped: AtomicU64,
