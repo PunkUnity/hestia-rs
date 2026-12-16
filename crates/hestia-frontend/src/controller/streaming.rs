@@ -35,8 +35,10 @@ use crate::{hostinfo, keymap, platform, typing};
 /// be typed and each attempt counts as a failed login. The Hestia API that
 /// fills `capabilities` is often unreachable from outside the home network,
 /// so the Hermes-only fields of the paired `/serverinfo` count as well.
-/// "yes" when no picture went through CPU memory, "no" otherwise, and "-"
-/// before any picture was decoded.
+/// "yes" when the decoder handed on no picture in CPU memory, "no"
+/// otherwise, and "-" before any picture was decoded. This measures the
+/// decoder's output only: the renderer's import and what reached the screen
+/// are not part of it.
 fn pixel_path_verdict(gpu_pictures: u64, cpu_pictures: u64) -> &'static str {
     match (gpu_pictures, cpu_pictures) {
         (0, 0) => "-",
@@ -1141,9 +1143,13 @@ impl Controller {
                     decode.gpu_pictures.load(Ordering::Relaxed),
                     decode.cpu_pictures.load(Ordering::Relaxed),
                 );
-                r.field("Pixel path", "pictures kept in GPU memory", gpu_pictures);
-                r.field("Pixel path", "pictures copied through CPU memory", cpu_pictures);
-                r.field("Pixel path", "GPU only", pixel_path_verdict(gpu_pictures, cpu_pictures));
+                r.field("Decoder output", "pictures in GPU memory", gpu_pictures);
+                r.field("Decoder output", "pictures copied to CPU memory", cpu_pictures);
+                r.field(
+                    "Decoder output",
+                    "no CPU copy at the decoder",
+                    pixel_path_verdict(gpu_pictures, cpu_pictures),
+                );
                 r.field(
                     "Video delivery",
                     "presenter handoffs (UI or direct)",

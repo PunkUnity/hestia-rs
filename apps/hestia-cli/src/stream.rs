@@ -358,13 +358,13 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
         report.field("Decoder totals", "dropped", d.dropped.load(Ordering::Relaxed));
         report.field("Decoder totals", "errors", d.errors.load(Ordering::Relaxed));
         report.field(
-            "Pixel path",
-            "pictures kept in GPU memory",
+            "Decoder output",
+            "pictures in GPU memory",
             d.gpu_pictures.load(Ordering::Relaxed),
         );
         report.field(
-            "Pixel path",
-            "pictures copied through CPU memory",
+            "Decoder output",
+            "pictures copied to CPU memory",
             d.cpu_pictures.load(Ordering::Relaxed),
         );
         report.field(
