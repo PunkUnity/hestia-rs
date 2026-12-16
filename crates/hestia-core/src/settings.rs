@@ -341,6 +341,10 @@ pub struct StreamSettings {
     /// VA-API driver) are refused before launch; a stream that would start
     /// copying ends with the reason.
     pub strict_gpu_only: bool,
+    /// Beta (Linux): decode with Vulkan Video on the window's GPU instead of
+    /// VA-API. The way to keep pictures on NVIDIA GPUs, whose VA-API driver
+    /// copies every one through CPU memory.
+    pub vulkan_decode: bool,
     /// Touch mode; unset in settings saved before it existed, which only
     /// had `touch_trackpad` (see [`StreamSettings::touch`]).
     pub touch_mode: Option<TouchMode>,
@@ -392,6 +396,7 @@ impl Default for StreamSettings {
             frame_pacing: FramePacing::default(),
             show_video_through_loss: false,
             strict_gpu_only: false,
+            vulkan_decode: false,
             touch_mode: None,
             onscreen_controller: false,
             orientation: StreamOrientation::Landscape,
@@ -461,6 +466,13 @@ impl StreamSettings {
             "strict GPU-only",
             if self.strict_gpu_only { "on" } else { "off" },
         );
+        if cfg!(target_os = "linux") {
+            r.field(
+                "Settings",
+                "Vulkan Video decoding",
+                if self.vulkan_decode { "on" } else { "off" },
+            );
+        }
         let on = if self.gpu_video { "on" } else { "off" };
         if cfg!(target_os = "android") {
             r.field("Settings", "zero-copy video", on);

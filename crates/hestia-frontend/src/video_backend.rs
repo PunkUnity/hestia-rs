@@ -161,7 +161,7 @@ impl StreamVideo {
             |colorimetry| {
                 #[cfg(target_os = "linux")]
                 {
-                    hestia_media::video_decoder::probe_linux_hardware(colorimetry, gpu.clone())
+                    hestia_media::video_decoder::probe_linux_decoders(colorimetry, gpu.clone(), settings.vulkan_decode)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {

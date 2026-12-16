@@ -18,11 +18,13 @@ name = "hestia-app"
 path = "src/main.rs"
 
 [features]
-default = ["openh264", "vaapi"]
+default = ["openh264", "vaapi", "vulkan-video"]
 # Software H.264 decoding (the fallback; Android decodes with MediaCodec).
 openh264 = ["hestia-frontend/openh264", "hestia-media/openh264"]
 # Hardware decoding through VA-API on Linux (nothing on Android).
 vaapi = ["hestia-frontend/vaapi", "hestia-media/vaapi"]
+# Builds a static FFmpeg (scripts/build-ffmpeg.sh) for Vulkan Video decoding.
+vulkan-video = ["hestia-frontend/vulkan-video", "hestia-media/vulkan-video"]
 
 [dependencies]
 # Everything but the UI toolkit: the controller, input, system services and

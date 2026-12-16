@@ -741,6 +741,7 @@ impl Controller {
         #[cfg(target_os = "android")]
         let config = platform::configure_stream_network(config);
         hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut report::lock(&session_report));
+        let decoder_notice = vulkan_decode_notice(launched.settings.vulkan_decode, decoder.name());
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,
@@ -923,7 +924,14 @@ impl Controller {
             audio,
             radio,
             hdr,
-            host_notices: launched.prepared.as_ref().map(|p| p.user_notices()).unwrap_or_default(),
+            host_notices: launched
+                .prepared
+                .as_ref()
+                .map(|p| p.user_notices())
+                .unwrap_or_default()
+                .into_iter()
+                .chain(decoder_notice)
+                .collect(),
         });
         drop(streams);
         if let Some(previous) = previous {
@@ -1887,8 +1895,26 @@ impl Controller {
     }
 }
 
+/// The short notice when Vulkan Video decoding was asked for but another
+/// decoder runs (the log says why).
+fn vulkan_decode_notice(requested: bool, decoder: &str) -> Option<String> {
+    (requested && cfg!(target_os = "linux") && !decoder.starts_with("Vulkan Video"))
+        .then(|| format!("Vulkan Video decoding is unavailable here, so {decoder} decodes this stream."))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_vulkan_decode_fallback_gets_a_notice() {
+        assert_eq!(super::vulkan_decode_notice(false, "VA-API (hardware)"), None);
+        assert_eq!(
+            super::vulkan_decode_notice(true, "Vulkan Video (FFmpeg, hardware)"),
+            None
+        );
+        let notice = super::vulkan_decode_notice(true, "VA-API (hardware)");
+        assert_eq!(notice.is_some(), cfg!(target_os = "linux"));
+    }
 
     #[test]
     fn the_pixel_path_is_gpu_only_without_a_cpu_copy() {

@@ -74,6 +74,18 @@ jobs:
         with:
           key: bookworm-${{ matrix.cache }}
 
+      # Vulkan Video decoding links a small static FFmpeg built from source.
+      # Build it once per script change rather than in every target dir.
+      - uses: actions/cache@v4
+        with:
+          path: .hestia-ffmpeg
+          key: ffmpeg-${{ matrix.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Bundled FFmpeg for Vulkan Video
+        run: |
+          scripts/build-ffmpeg.sh .hestia-ffmpeg
+          echo "HESTIA_FFMPEG_DIR=$PWD/.hestia-ffmpeg" >> "$GITHUB_ENV"
+
       - name: Format
         if: matrix.arch == 'x86_64'
         run: cargo fmt --all --check

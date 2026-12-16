@@ -65,6 +65,8 @@ pub mod software_h264;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi;
 pub mod video_decoder;
+#[cfg(all(feature = "vulkan-video", target_os = "linux"))]
+pub mod vulkan_video;
 
 pub use audio_stats::AudioStats;
 pub use color::Colorimetry;

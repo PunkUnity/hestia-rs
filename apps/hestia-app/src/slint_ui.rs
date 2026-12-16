@@ -524,6 +524,7 @@ impl View for SlintView<'_> {
         w.set_cfg_frame_pacing(form.frame_pacing);
         w.set_cfg_show_video_through_loss(form.show_video_through_loss);
         w.set_cfg_strict_gpu_only(form.strict_gpu_only);
+        w.set_cfg_vulkan_decode(form.vulkan_decode);
         w.set_cfg_orientation(form.orientation);
     }
     fn settings_form(&self) -> SettingsForm {
@@ -563,6 +564,7 @@ impl View for SlintView<'_> {
             frame_pacing: w.get_cfg_frame_pacing(),
             show_video_through_loss: w.get_cfg_show_video_through_loss(),
             strict_gpu_only: w.get_cfg_strict_gpu_only(),
+            vulkan_decode: w.get_cfg_vulkan_decode(),
             orientation: w.get_cfg_orientation(),
         }
     }

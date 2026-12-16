@@ -315,6 +315,7 @@ export component AppWindow inherits Window {
     in-out property <int> cfg-frame-pacing;
     in-out property <bool> cfg-show-video-through-loss: false;
     in-out property <bool> cfg-strict-gpu-only: false;
+    in-out property <bool> cfg-vulkan-decode: false;
     in property <[string]> cfg-profile-names;
     in-out property <int> cfg-profile-pick;
     callback settings-save-profile(string);
@@ -875,6 +876,7 @@ export component AppWindow inherits Window {
             theme-save-failed: root.theme-save-failed;
             show-video-through-loss <=> root.cfg-show-video-through-loss;
             strict-gpu-only <=> root.cfg-strict-gpu-only;
+            vulkan-decode <=> root.cfg-vulkan-decode;
             android: root.is-android;
             keyboard-overlap: root.keyboard-overlap;
             physical-keyboard: root.cfg-physical-keyboard;

@@ -17,6 +17,9 @@ audio = ["dep:opus", "dep:cpal", "dep:alsa"]
 # Hardware H.264/HEVC/AV1 decoding through VA-API (Linux only; builds
 # against libva's headers and opens libva-drm at run time).
 vaapi = ["dep:cros-codecs"]
+# Beta: Vulkan Video decoding (H.264, HEVC, AV1) through a static FFmpeg
+# that the build makes itself (scripts/build-ffmpeg.sh). Linux only.
+vulkan-video = ["dep:hestia-ffmpeg-sys"]
 
 [dependencies]
 hestia-stream.workspace = true
@@ -29,6 +32,7 @@ cpal = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa = { version = "0.10", optional = true }
 cros-codecs = { workspace = true, optional = true }
+hestia-ffmpeg-sys = { path = "../hestia-ffmpeg-sys", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # AMediaCodec + AImageReader (hardware video, Opus) and AAudio (playback).

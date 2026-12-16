@@ -1474,6 +1474,7 @@ export component SettingsPage inherits Page {
     in-out property <int> frame-pacing;
     in-out property <bool> show-video-through-loss;
     in-out property <bool> strict-gpu-only;
+    in-out property <bool> vulkan-decode;
     in property <bool> android;
     in property <length> keyboard-overlap;
     in property <bool> physical-keyboard;
@@ -1527,6 +1528,7 @@ export component SettingsPage inherits Page {
     property <int> stats-position-row: 46;
     property <int> vulkan-video-row: 47;
     property <int> strict-gpu-row: 48;
+    property <int> vulkan-decode-row: 49;
     property <[string]> stats-layout-names: ["Horizontal", "Vertical"];
     property <[string]> stats-position-names: ["Top left", "Top center", "Top right", "Middle left", "Center", "Middle right", "Bottom left", "Bottom center", "Bottom right"];
     property <int> hdr10plus-row: 41;
@@ -1545,7 +1547,7 @@ export component SettingsPage inherits Page {
     // Metered bitrate (24), Codec (5), HDR (6), HDR10+ (41), Dolby Vision (42),
     // HDR10 game tone mapping (43), Speakers (15),
     // 7, Direct video (19), 8, Allow tearing (34), Video through losses (28),
-    // Strict GPU-only (48), 9…14,
+    // Strict GPU-only (48), Vulkan Video decoding (49, desktop), 9…14,
     // Vulkan Video (47), Host audio (16), Media encryption (44), Optimize (17), 18,
     // saved profiles (100…), keyboard shortcuts (25…27), Report (20),
     // Statistics overlay (40, 45, 46), 21…23, then Debug (31…33) once unlocked.
@@ -1638,9 +1640,10 @@ export component SettingsPage inherits Page {
         // after 34 on the desktop.
         if (from == 34) { return dir > 0 ? 28 : root.valid(8) ? 8 : 7; }
         if (from == 28) { return dir > 0 ? root.strict-gpu-row : !root.android ? 34 : root.valid(8) ? 8 : 7; }
-        if (from == root.strict-gpu-row) { return dir > 0 ? 9 : 28; }
+        if (from == root.strict-gpu-row) { return dir > 0 ? (root.android ? 9 : root.vulkan-decode-row) : 28; }
+        if (from == root.vulkan-decode-row) { return dir > 0 ? 9 : root.strict-gpu-row; }
         if (dir > 0 && (from == 8 || (from == 7 && !root.valid(8)))) { return !root.android ? 34 : 28; }
-        if (from == 9 && dir < 0) { return root.strict-gpu-row; }
+        if (from == 9 && dir < 0) { return root.android ? root.strict-gpu-row : root.vulkan-decode-row; }
         if (root.mediacodec && ((from == 7 && dir > 0) || (from == 8 && dir < 0))) { return 19; }
         if (from == root.statistics-row) { return dir > 0 ? root.stats-layout-row : 20; }
         if (from == root.stats-layout-row) { return dir > 0 ? root.stats-position-row : root.statistics-row; }
@@ -2113,6 +2116,14 @@ export component SettingsPage inherits Page {
                             want-focus: root.at(root.strict-gpu-row);
                             nav(k) => { return root.move(root.strict-gpu-row, k); }
                             entered => { root.nav = root.strict-gpu-row; }
+                        }
+                        if !root.android: SwitchRow {
+                            label: "Vulkan Video decoding (beta)";
+                            hint: "Decode with Vulkan on this window's GPU, keeping every picture on the GPU, NVIDIA included. Falls back to the usual decoder, with a notice, when Vulkan Video is unavailable";
+                            checked <=> root.vulkan-decode;
+                            want-focus: root.at(root.vulkan-decode-row);
+                            nav(k) => { return root.move(root.vulkan-decode-row, k); }
+                            entered => { root.nav = root.vulkan-decode-row; }
                         }
                     }
 

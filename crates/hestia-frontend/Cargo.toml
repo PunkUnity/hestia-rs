@@ -15,6 +15,7 @@ default = ["openh264"]
 openh264 = ["hestia-media/openh264"]
 # Hardware decoding through VA-API on Linux (see hestia-media).
 vaapi = ["hestia-media/vaapi"]
+vulkan-video = ["hestia-media/vulkan-video"]
 
 [dependencies]
 hestia-core.workspace = true

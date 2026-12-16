@@ -112,6 +112,28 @@ pub fn decoder_with(colorimetry: Colorimetry, hardware: bool) -> Result<DecoderC
 /// `output`: the window's GPU renderer, when there is one.
 #[cfg(target_os = "linux")]
 pub fn probe_linux_hardware(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option<DecoderChoice> {
+    probe_linux_decoders(colorimetry, output, false)
+}
+
+/// Like [`probe_linux_hardware`]; `vulkan_video` tries Vulkan Video first
+/// (beta), on the renderer's GPU.
+#[cfg(target_os = "linux")]
+pub fn probe_linux_decoders(
+    colorimetry: Colorimetry,
+    output: Option<Arc<GpuOutput>>,
+    vulkan_video: bool,
+) -> Option<DecoderChoice> {
+    #[cfg(feature = "vulkan-video")]
+    if vulkan_video {
+        if let Some(choice) = crate::vulkan_video::probe(colorimetry, output.clone()) {
+            return Some(choice);
+        }
+        log::warn!("Vulkan Video decoding is unavailable here; using the usual decoder");
+    }
+    #[cfg(not(feature = "vulkan-video"))]
+    if vulkan_video {
+        log::warn!("this build has no Vulkan Video decoding; using the usual decoder");
+    }
     #[cfg(feature = "vaapi")]
     if let Some(choice) = crate::vaapi::probe(colorimetry, output.clone()) {
         return Some(choice);

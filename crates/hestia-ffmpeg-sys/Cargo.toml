@@ -1,0 +1,12 @@
+[package]
+name = "hestia-ffmpeg-sys"
+description = "Bindings to the static FFmpeg Hestia builds for Vulkan Video decoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+links = "avcodec"
+build = "build.rs"
+
+[build-dependencies]
+bindgen = "0.72"

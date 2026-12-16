@@ -12,6 +12,7 @@ members = [
     "crates/hestia-stream",
     "crates/hestia-media",
     "crates/hestia-frontend",
+    "crates/hestia-ffmpeg-sys",
     "apps/hestia-cli",
     "apps/hestia-app",
 ]
