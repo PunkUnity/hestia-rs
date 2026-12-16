@@ -802,6 +802,9 @@ pub struct VaapiDecoder {
     /// Pictures are always read back, never handed over as DMA-BUFs (see
     /// [`copies_only`]).
     copy_only: bool,
+    /// Strict GPU-only: never read a picture back (see
+    /// [`FrameDecoder::require_gpu_output`]).
+    strict: bool,
     /// A newer frame is already queued (see
     /// [`FrameDecoder::set_newer_frame_waiting`]).
     newer_waiting: bool,
@@ -852,6 +855,7 @@ impl VaapiDecoder {
         }
         Self {
             copy_only,
+            strict: false,
             newer_waiting: false,
             last_copy: None,
             stats: None,
@@ -1068,6 +1072,20 @@ impl FrameDecoder for VaapiDecoder {
         self.newer_waiting = waiting;
     }
 
+    fn require_gpu_output(&mut self) -> Result<(), String> {
+        if self.copy_only {
+            return Err(format!(
+                "Strict GPU-only is on, and the {} VA-API driver copies every picture through CPU memory",
+                self.vendor
+            ));
+        }
+        if self.output.is_none() {
+            return Err("Strict GPU-only needs GPU video. Turn on GPU video in stream settings.".into());
+        }
+        self.strict = true;
+        Ok(())
+    }
+
     fn decode_timed(
         &mut self,
         frame: &EncodedFrame,
@@ -1092,6 +1110,20 @@ impl FrameDecoder for VaapiDecoder {
             return Ok(None);
         };
         timing.codec_output_at = Instant::now();
+        if self.strict && self.copies() {
+            // Never read back. Until the window's renderer is up there is
+            // nowhere to show a picture; after that, a renderer that cannot
+            // import DMA-BUFs (or has stopped) means a copy, so stop.
+            drop(picture);
+            if self.output.as_ref().is_some_and(|gpu| gpu.available()) {
+                self.fail(
+                    "Strict GPU-only is on, and the window cannot show VA-API pictures from GPU memory \
+                     (DMA-BUF import is unavailable or failed)"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        }
         if self.copies() && skip_copy(self.newer_waiting, self.last_copy, timing.codec_output_at) {
             // The next frame's picture would replace this one before it was
             // shown. The copy costs more than decoding at high resolutions,

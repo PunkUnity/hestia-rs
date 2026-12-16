@@ -296,6 +296,7 @@ impl NvHttpClient {
                 .child_text("ServerCodecModeSupport")
                 .and_then(|value| value.parse().ok()),
             authenticated_peer,
+            strict_gpu_only: root.child_text("strictGpuOnly") == Some("1"),
         })
     }
 

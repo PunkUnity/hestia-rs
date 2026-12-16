@@ -190,6 +190,7 @@ pub struct SettingsForm {
     pub allow_tearing: bool,
     pub frame_pacing: i32,
     pub show_video_through_loss: bool,
+    pub strict_gpu_only: bool,
     pub orientation: i32,
 }
 

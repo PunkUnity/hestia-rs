@@ -87,6 +87,10 @@ impl StreamVideo {
                 settings.hardware_decoding,
                 gpu.clone(),
             )?;
+            let mut decoder = decoder;
+            if settings.strict_gpu_only {
+                decoder.0.require_gpu_output()?;
+            }
             return Ok(Self {
                 decoder,
                 gpu,
@@ -145,6 +149,7 @@ impl StreamVideo {
             // Android's renderer draws hardware buffers only: OpenH264
             // (the fallback) converts on the CPU.
             None,
+            settings.strict_gpu_only,
         )?;
         // VA-API on Linux (on the renderer's GPU when it knows it), or on
         // ARM boards GStreamer's hardware decoders, else OpenH264 with GPU
@@ -165,6 +170,7 @@ impl StreamVideo {
                 }
             },
             gpu.clone(),
+            settings.strict_gpu_only,
         )?;
         Ok(Self {
             decoder,

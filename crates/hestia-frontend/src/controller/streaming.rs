@@ -756,6 +756,7 @@ impl Controller {
                 presentation: present.clone(),
             }),
         );
+        sink.set_strict_gpu_only(launched.settings.strict_gpu_only);
         let decode = sink.stats();
         let (audio_sink, audio) = hestia_media::default_audio_sink_with_stats();
         let radio = Arc::new(Mutex::new(RadioWatch::default()));

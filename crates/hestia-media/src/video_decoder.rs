@@ -46,18 +46,34 @@ pub fn select_decoder(
     hardware: bool,
     probe_hardware: impl FnOnce(Colorimetry) -> Option<DecoderChoice>,
 ) -> Result<DecoderChoice, String> {
-    select_decoder_for_renderer(colorimetry, hardware, probe_hardware, None)
+    select_decoder_for_renderer(colorimetry, hardware, probe_hardware, None, false)
 }
 
 /// Like [`select_decoder`]; the software decoder hands its pictures to
 /// `software_output` as 4:2:0 planes while that renderer is available
 /// (the desktop's GL renderer converts them to RGB itself).
+///
+/// `strict_gpu_only`: only a hardware decoder that promises to keep its
+/// pictures in GPU memory, with no software fallback; otherwise an error
+/// before the stream starts.
 pub fn select_decoder_for_renderer(
     colorimetry: Colorimetry,
     hardware: bool,
     probe_hardware: impl FnOnce(Colorimetry) -> Option<DecoderChoice>,
     software_output: Option<Arc<GpuOutput>>,
+    strict_gpu_only: bool,
 ) -> Result<DecoderChoice, String> {
+    if strict_gpu_only {
+        if !hardware {
+            return Err(
+                "Strict GPU-only needs hardware decoding. Turn on hardware decoding in stream settings.".into(),
+            );
+        }
+        let (mut decoder, formats) = probe_hardware(colorimetry)
+            .ok_or_else(|| "Strict GPU-only is on, and no hardware video decoder is available".to_owned())?;
+        decoder.require_gpu_output()?;
+        return Ok((decoder, formats));
+    }
     if hardware && let Some(decoder) = probe_hardware(colorimetry) {
         #[cfg(all(target_os = "linux", feature = "openh264"))]
         let decoder = crate::linux_decoder::with_fallback(decoder, colorimetry, software_output);
@@ -193,5 +209,58 @@ mod tests {
         assert_eq!(advertised[0], format);
         #[cfg(target_os = "linux")]
         assert_eq!(&advertised[1..], crate::software_h264::OpenH264Decoder::formats());
+    }
+
+    /// A hardware decoder that keeps its pictures in GPU memory.
+    struct GpuOnly(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl FrameDecoder for GpuOnly {
+        fn name(&self) -> &'static str {
+            "test GPU decoder"
+        }
+        fn supports(&self, _format: VideoFormat) -> bool {
+            true
+        }
+        fn decode(&mut self, _frame: &crate::EncodedFrame, _out: &mut crate::DecodedFrame) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn require_gpu_output(&mut self) -> Result<(), String> {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn select_strict(
+        hardware: bool,
+        probe: impl FnOnce(Colorimetry) -> Option<DecoderChoice>,
+    ) -> Result<DecoderChoice, String> {
+        select_decoder_for_renderer(Colorimetry::default(), hardware, probe, None, true)
+    }
+
+    #[test]
+    fn strict_gpu_only_keeps_a_gpu_decoder_without_a_software_fallback() {
+        let format = VideoFormat {
+            codec: crate::VideoCodec::Hevc,
+            ten_bit: false,
+            yuv444: false,
+        };
+        let promised = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (decoder, advertised) =
+            select_strict(true, |_| Some((Box::new(GpuOnly(promised.clone())), vec![format]))).unwrap();
+        assert_eq!(decoder.name(), "test GPU decoder");
+        assert!(promised.load(std::sync::atomic::Ordering::Relaxed));
+        // Only what the hardware decodes: no software H.264 offered.
+        assert_eq!(advertised, vec![format]);
+    }
+
+    #[test]
+    fn strict_gpu_only_refuses_every_route_through_cpu_memory() {
+        // Hardware decoding off, or none found: never the software decoder.
+        assert!(select_strict(false, |_| panic!("unexpected hardware probe")).is_err());
+        assert!(select_strict(true, |_| None).is_err());
+        // A decoder that cannot promise GPU output (the default) is refused.
+        let (software, formats) = software_decoder(Colorimetry::default(), None).unwrap();
+        let refused = select_strict(true, |_| Some((software, formats))).err().unwrap();
+        assert!(refused.contains("copies pictures through CPU memory"), "{refused}");
     }
 }

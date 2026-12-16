@@ -170,6 +170,17 @@ pub trait FrameDecoder: Send {
 
     fn attach_stats(&mut self, _stats: Arc<DecodeStats>) {}
 
+    /// Strict GPU-only: from now on hand pictures over only in GPU memory,
+    /// and stop rather than copy one through the CPU. Called before the
+    /// stream starts; a decoder that cannot promise this refuses, which the
+    /// default does.
+    fn require_gpu_output(&mut self) -> Result<(), String> {
+        Err(format!(
+            "Strict GPU-only is on, and the {} decoder copies pictures through CPU memory",
+            self.name()
+        ))
+    }
+
     /// Called before each `decode_timed` with whether a newer frame is
     /// already waiting in the queue. A decoder that copies its pictures out
     /// may then decode this frame without copying its picture, which the
@@ -404,6 +415,8 @@ struct Shared {
     queue: Mutex<Queue>,
     ready: Condvar,
     stats: Arc<DecodeStats>,
+    /// End the stream at the first picture copied through CPU memory.
+    strict_gpu_only: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -447,12 +460,19 @@ impl DecodingSink {
                 }),
                 ready: Condvar::new(),
                 stats: Arc::new(DecodeStats::default()),
+                strict_gpu_only: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
 
     pub fn stats(&self) -> Arc<DecodeStats> {
         self.shared.stats.clone()
+    }
+
+    /// Strict GPU-only: the first picture copied through CPU memory ends
+    /// decoding, reported through the failure handler with the reason.
+    pub fn set_strict_gpu_only(&self, on: bool) {
+        self.shared.strict_gpu_only.store(on, Ordering::Relaxed);
     }
 
     fn configure_decoder(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
@@ -733,6 +753,24 @@ fn decode_loop(
                     stats.gpu_pictures.fetch_add(1, Ordering::Relaxed);
                 } else {
                     stats.cpu_pictures.fetch_add(1, Ordering::Relaxed);
+                    if shared.strict_gpu_only.load(Ordering::Relaxed) {
+                        let reason = format!(
+                            "Strict GPU-only is on, and the {} decoder copied a picture through CPU memory",
+                            decoder.name()
+                        );
+                        let mut queue = shared.queue();
+                        let dropped = queue.invalidate();
+                        queue.closed = true;
+                        drop(queue);
+                        stats.dropped.fetch_add(dropped, Ordering::Relaxed);
+                        picture.discard_native();
+                        if let Some(report) = &failure_handler {
+                            report(reason);
+                        } else {
+                            warn!("video decoder stopped: {reason}");
+                        }
+                        return;
+                    }
                 }
                 if (picture.width, picture.height) != logged_size {
                     logged_size = (picture.width, picture.height);
@@ -1061,6 +1099,27 @@ mod tests {
         sink.cleanup();
         assert!(errors.try_recv().is_err());
         assert!(idrs.try_recv().is_err());
+    }
+
+    #[test]
+    fn strict_gpu_only_ends_decoding_at_a_picture_in_cpu_memory() {
+        let (send_error, errors) = mpsc::channel();
+        let (presented, pictures) = mpsc::channel();
+        let sink_presenter = move |frame: &DecodedFrame| presented.send(frame.frame_number).unwrap();
+        let mut sink = DecodingSink::new(Box::new(Fake { fail: vec![] }), Box::new(sink_presenter));
+        sink.set_strict_gpu_only(true);
+        let stats = sink.stats();
+        sink.attach_failure_handler(Box::new(move |reason| send_error.send(reason).unwrap()));
+        sink.setup(H264, 2, 1, 60).unwrap();
+        sink.submit(frame(1, true));
+        let reason = errors.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            reason.contains("fake decoder copied a picture through CPU memory"),
+            "{reason}"
+        );
+        sink.cleanup();
+        assert!(pictures.try_recv().is_err(), "the CPU picture must not be shown");
+        assert_eq!(stats.cpu_pictures.load(Ordering::Relaxed), 1);
     }
 
     #[test]

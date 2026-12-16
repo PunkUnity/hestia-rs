@@ -1515,6 +1515,7 @@ impl HestiaClient {
         request.hdr = settings.video_range.is_hdr();
         request.virtual_display = settings.virtual_display && server_info.virtual_display_capable;
         request.prefer_vulkan_video = settings.prefers_vulkan_encoder();
+        request.strict_gpu_only = settings.strict_gpu_only;
         if settings.scale_factor != 100 {
             request.scale_factor = Some(settings.scale_factor);
         }
@@ -1537,6 +1538,12 @@ impl HestiaClient {
                 release_hermes_session(&client);
             }
         })?;
+        if let Err(why) = strict_gpu_only_confirmed(request.strict_gpu_only, response.strict_gpu_only) {
+            if prepared.is_some() {
+                release_hermes_session(&client);
+            }
+            return Err(why);
+        }
         if let Some(codec_mode_support) = response.codec_mode_support {
             server_info.codec_mode_support = codec_mode_support;
         }
@@ -1741,9 +1748,31 @@ fn add_negotiated_to_report(n: &hestia_stream::rtsp::Negotiated, r: &mut report:
     r.field("Negotiated", "packet size", n.packet_size);
 }
 
+/// Strict GPU-only asks the host too; a host that does not confirm it (an
+/// older one ignores the request) cannot be trusted to keep the capture in
+/// GPU memory, so the stream is refused rather than started.
+fn strict_gpu_only_confirmed(requested: bool, confirmed: bool) -> Result<(), CoreError> {
+    if requested && !confirmed {
+        return Err(CoreError::Invalid(
+            "Strict GPU-only is on, and this host did not confirm it keeps the stream in GPU memory. \
+             Update Hermes, or turn off Strict GPU-only."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_gpu_only_needs_the_host_to_confirm_it() {
+        assert!(strict_gpu_only_confirmed(false, false).is_ok());
+        assert!(strict_gpu_only_confirmed(true, true).is_ok());
+        // An older host ignores the request and never confirms it.
+        assert!(strict_gpu_only_confirmed(true, false).is_err());
+    }
 
     #[test]
     fn hermes_prepare_validation() {
@@ -1784,6 +1813,7 @@ mod tests {
                 resumed: false,
                 codec_mode_support: None,
                 authenticated_peer: None,
+                strict_gpu_only: false,
             },
             server_info: ServerInfo {
                 codec_mode_support: 0x0101,

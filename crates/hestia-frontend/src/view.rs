@@ -246,6 +246,7 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         allow_tearing: s.allow_tearing,
         frame_pacing: index(hestia_core::FramePacing::ALL.iter().position(|&p| p == s.frame_pacing)),
         show_video_through_loss: s.show_video_through_loss,
+        strict_gpu_only: s.strict_gpu_only,
         orientation: index(
             hestia_core::StreamOrientation::ALL
                 .iter()
@@ -324,6 +325,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
             .copied()
             .unwrap_or_default(),
         show_video_through_loss: form.show_video_through_loss,
+        strict_gpu_only: form.strict_gpu_only,
         orientation: hestia_core::StreamOrientation::ALL
             [pick(form.orientation, hestia_core::StreamOrientation::ALL.len())],
         ..base.clone()
@@ -403,6 +405,7 @@ mod mode_tests {
         s.allow_tearing = true;
         s.frame_pacing = hestia_core::FramePacing::Balanced;
         s.show_video_through_loss = true;
+        s.strict_gpu_only = true;
         s.show_stats_overlay = false;
         s.stats_layout = hestia_core::StatsLayout::Vertical;
         s.stats_position = hestia_core::StatsPosition::BottomCenter;

@@ -335,6 +335,12 @@ pub struct StreamSettings {
     /// instead of freezing (lossy Wi-Fi, hosts without reference frame
     /// invalidation).
     pub show_video_through_loss: bool,
+    /// Beta: stream only while every picture stays in GPU memory, from the
+    /// host's capture to this screen. The host is asked to enforce it and
+    /// must confirm; decoders that would copy (software, readback, NVIDIA's
+    /// VA-API driver) are refused before launch; a stream that would start
+    /// copying ends with the reason.
+    pub strict_gpu_only: bool,
     /// Touch mode; unset in settings saved before it existed, which only
     /// had `touch_trackpad` (see [`StreamSettings::touch`]).
     pub touch_mode: Option<TouchMode>,
@@ -385,6 +391,7 @@ impl Default for StreamSettings {
             allow_tearing: false,
             frame_pacing: FramePacing::default(),
             show_video_through_loss: false,
+            strict_gpu_only: false,
             touch_mode: None,
             onscreen_controller: false,
             orientation: StreamOrientation::Landscape,
@@ -448,6 +455,11 @@ impl StreamSettings {
             "Settings",
             "video through losses",
             if self.show_video_through_loss { "on" } else { "off" },
+        );
+        r.field(
+            "Settings",
+            "strict GPU-only",
+            if self.strict_gpu_only { "on" } else { "off" },
         );
         let on = if self.gpu_video { "on" } else { "off" };
         if cfg!(target_os = "android") {

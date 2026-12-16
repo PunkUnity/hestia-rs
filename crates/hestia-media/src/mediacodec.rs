@@ -216,6 +216,9 @@ pub struct MediaCodecDecoder {
     stats: Option<Arc<DecodeStats>>,
     gpu_output: Option<Arc<GpuOutput>>,
     pacing: DirectPacing,
+    /// Strict GPU-only: only outputs that stay in GPU memory, no software
+    /// decoder (see [`FrameDecoder::require_gpu_output`]).
+    strict: bool,
     /// Software decoder used when the hardware one can't be set up or its
     /// pictures can't be read (H.264).
     #[cfg(feature = "openh264")]
@@ -271,6 +274,7 @@ impl MediaCodecDecoder {
             stats: None,
             gpu_output,
             pacing: DirectPacing::Immediate,
+            strict: false,
             #[cfg(feature = "openh264")]
             fallback: None,
         })
@@ -493,6 +497,20 @@ impl MediaCodecDecoder {
         self.failures = 0;
         self.input_stalls.clear();
         let mut error = reason.to_owned();
+        let kept: Vec<Output>;
+        let outputs = if self.strict {
+            kept = outputs
+                .iter()
+                .copied()
+                .filter(|output| matches!(output, Output::Direct | Output::Gpu))
+                .collect();
+            if kept.is_empty() {
+                error = format!("{reason}; Strict GPU-only allows no output that copies pictures");
+            }
+            &kept[..]
+        } else {
+            outputs
+        };
         if let Some((_, component)) = self.components.iter().find(|(codec, _)| *codec == format.codec) {
             for &output in outputs {
                 let component = component.as_deref();
@@ -525,7 +543,7 @@ impl MediaCodecDecoder {
             }
         }
         #[cfg(feature = "openh264")]
-        if format.codec == VideoCodec::H264 {
+        if format.codec == VideoCodec::H264 && !self.strict {
             match crate::software_h264::OpenH264Decoder::new(self.colorimetry) {
                 Ok(decoder) => {
                     warn!("MediaCodec unavailable ({error}); decoding H.264 in software");
@@ -1103,6 +1121,14 @@ impl FrameDecoder for MediaCodecDecoder {
         self.dolby_pending = enabled && self.dolby_decoder.is_some();
     }
 
+    fn require_gpu_output(&mut self) -> Result<(), String> {
+        if self.gpu_output.is_none() && !crate::direct_video::wanted() {
+            return Err("Strict GPU-only needs GPU video or direct video. Turn one on in stream settings.".into());
+        }
+        self.strict = true;
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         if self.dolby_parameter_sets.is_some() && self.running.is_some() {
             return "MediaCodec (Dolby Vision Profile 8.1, direct to the display)";
@@ -1123,7 +1149,7 @@ impl FrameDecoder for MediaCodecDecoder {
         (!format.ten_bit || self.decodes_ten_bit(format.codec))
             && !format.yuv444
             && (self.components.iter().any(|(codec, _)| *codec == format.codec)
-                || (cfg!(feature = "openh264") && format.codec == VideoCodec::H264))
+                || (cfg!(feature = "openh264") && !self.strict && format.codec == VideoCodec::H264))
     }
 
     fn configure(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {

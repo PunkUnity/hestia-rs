@@ -58,6 +58,10 @@ pub struct LaunchRequest {
     pub virtual_display: bool,
     /// Ask Hermes Auto to try Vulkan Video first for this stream.
     pub prefer_vulkan_video: bool,
+    /// Hermes: refuse the stream unless every frame stays in GPU memory on
+    /// the host. Hermes confirms it in the reply
+    /// ([`LaunchResponse::strict_gpu_only`]).
+    pub strict_gpu_only: bool,
     /// Apollo/Hermes: desktop scale factor in percent.
     pub scale_factor: Option<u32>,
     pub remote_input_key: [u8; 16],
@@ -82,6 +86,7 @@ impl LaunchRequest {
             hdr: false,
             virtual_display: false,
             prefer_vulkan_video: false,
+            strict_gpu_only: false,
             scale_factor: None,
             remote_input_key: random_bytes::<16>(),
             remote_input_key_id: u32::from_be_bytes(random_bytes::<4>()),
@@ -125,6 +130,9 @@ impl LaunchRequest {
         if self.prefer_vulkan_video {
             q.push(("preferVulkanVideo", "1".into()));
         }
+        if self.strict_gpu_only {
+            q.push(("strictGpuOnly", "1".into()));
+        }
         if let Some(scale) = self.scale_factor {
             q.push(("scaleFactor", scale.to_string()));
         }
@@ -142,6 +150,8 @@ pub struct LaunchResponse {
     pub codec_mode_support: Option<u32>,
     /// Address that returned the launch response over pinned TLS.
     pub authenticated_peer: Option<std::net::SocketAddr>,
+    /// The host confirmed it enforces a strict GPU-only request.
+    pub strict_gpu_only: bool,
 }
 
 #[cfg(test)]
@@ -168,6 +178,19 @@ mod tests {
         assert_eq!(get("corever"), Some("1"));
         assert_eq!(get("virtualDisplay"), None);
         assert_eq!(get("preferVulkanVideo"), None);
+        assert_eq!(get("strictGpuOnly"), None);
+    }
+
+    #[test]
+    fn asks_for_strict_gpu_only() {
+        let mut request = LaunchRequest::new(1, 1920, 1080, 60);
+        request.strict_gpu_only = true;
+        assert!(
+            request
+                .query_pairs()
+                .iter()
+                .any(|(key, value)| *key == "strictGpuOnly" && value == "1")
+        );
     }
 
     #[test]
