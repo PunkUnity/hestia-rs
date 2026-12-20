@@ -26,7 +26,7 @@ mod keyframe;
 
 pub use keyframe::KeyframeRequests;
 
-use crate::encoded::{ACTIVE_AUTH_INTERVAL, EncodedSender, LIVE_VIDEO_MAX_AGE};
+use crate::encoded::{ACTIVE_AUTH_INTERVAL, EncodedSender, LIVE_DATAGRAM_DEADLINES};
 use crate::offer::MediaOffers;
 use crate::{DENIED, MEDIA_KEYFRAME, MediaTicket, READY, STATUS, UNSUPPORTED, media_claim, read_message, send_message};
 
@@ -361,7 +361,7 @@ pub(crate) async fn send_authorized_media(
             native.close(1, b"media authorization ended");
             Ok(())
         }
-        result = sender.send_checked(native, repair, Some(LIVE_VIDEO_MAX_AGE), || check(false)) => {
+        result = sender.send_checked(native, repair, Some(LIVE_DATAGRAM_DEADLINES), || check(false)) => {
             match result {
                 Err(crate::Error::Message(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     native.close(1, b"media authorization ended");

@@ -19,7 +19,19 @@ use crate::media::{
 // Bound audio and video independently so a queue of large video frames
 // cannot prevent the producer from handing off an audio packet.
 pub(crate) const ACTIVE_AUTH_INTERVAL: Duration = Duration::from_millis(250);
-pub(crate) const LIVE_VIDEO_MAX_AGE: Duration = Duration::from_millis(100);
+const LIVE_VIDEO_MAX_AGE: Duration = Duration::from_millis(100);
+const LIVE_OPUS_MAX_AGE: Duration = Duration::from_millis(60);
+
+#[derive(Clone, Copy)]
+pub(crate) struct DatagramDeadlines {
+    video: Duration,
+    opus: Duration,
+}
+
+pub(crate) const LIVE_DATAGRAM_DEADLINES: DatagramDeadlines = DatagramDeadlines {
+    video: LIVE_VIDEO_MAX_AGE,
+    opus: LIVE_OPUS_MAX_AGE,
+};
 const RELIABLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const EXPIRY_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 const VIDEO_QUEUE_CAPACITY: usize = 4;
@@ -94,6 +106,7 @@ impl TrackCounters {
 #[derive(Default)]
 struct MediaCounters {
     expired_video_units: AtomicU64,
+    expired_opus_units: AtomicU64,
     video: TrackCounters,
     opus: TrackCounters,
 }
@@ -176,6 +189,11 @@ impl EncodedSource {
     /// Count accepted video units abandoned at their queue deadline.
     pub fn expired_video_units(&self) -> u64 {
         self.counters.expired_video_units.load(Ordering::Relaxed)
+    }
+
+    /// Count live Opus packets abandoned before admission to the transport.
+    pub fn expired_opus_units(&self) -> u64 {
+        self.counters.expired_opus_units.load(Ordering::Relaxed)
     }
 
     /// Consume the pending request once on the encoder side.
@@ -328,7 +346,7 @@ impl EncodedSender {
         mut self,
         session: &Session,
         repair: bool,
-        video_max_age: Option<Duration>,
+        deadlines: Option<DatagramDeadlines>,
         allowed: impl Fn() -> bool,
     ) -> crate::Result<()> {
         if session.max_datagram_size() < MAX_DATAGRAM_BYTES {
@@ -343,7 +361,7 @@ impl EncodedSender {
             while let Some(packet) = self.video.recv().await {
                 let start = Instant::now();
                 let queued_at = packet.queued_at;
-                let deadline = video_max_age.map(|age| queued_at + age);
+                let deadline = deadlines.map(|limits| queued_at + limits.video);
                 let allowed = &allowed;
                 let counters = &self.counters.video;
                 let submit = async move {
@@ -365,17 +383,7 @@ impl EncodedSender {
                     }
                     Ok(true)
                 };
-                let submitted = if let Some(deadline) = deadline {
-                    start < deadline
-                        && tokio::select! {
-                            biased;
-                            _ = tokio::time::sleep_until(deadline.into()) => false,
-                            result = submit => result?,
-                        }
-                } else {
-                    submit.await?
-                };
-                if submitted {
+                if submit_before_deadline(deadline, submit).await? == Some(true) {
                     self.counters
                         .video
                         .record_submission(start - queued_at, start.elapsed());
@@ -395,10 +403,15 @@ impl EncodedSender {
             while let Some(packet) = self.opus.recv().await {
                 let start = Instant::now();
                 let datagram = opus_datagram(packet.sequence, packet.timestamp_us, packet.payload.as_ref().as_ref())?;
-                send_checked_datagram(session, datagram, false, &allowed, &self.counters.opus).await?;
-                self.counters
-                    .opus
-                    .record_submission(start - packet.queued_at, start.elapsed());
+                let deadline = deadlines.map(|limits| packet.queued_at + limits.opus);
+                let sent = send_checked_datagram(session, datagram, false, &allowed, &self.counters.opus);
+                if submit_before_deadline(deadline, sent).await?.is_some() {
+                    self.counters
+                        .opus
+                        .record_submission(start - packet.queued_at, start.elapsed());
+                } else {
+                    self.counters.expired_opus_units.fetch_add(1, Ordering::Relaxed);
+                }
             }
             crate::Result::Ok(())
         };
@@ -468,6 +481,23 @@ async fn send_reliable_track(
     Ok(())
 }
 
+async fn submit_before_deadline<T>(
+    deadline: Option<Instant>,
+    submit: impl Future<Output = crate::Result<T>>,
+) -> crate::Result<Option<T>> {
+    let Some(deadline) = deadline else {
+        return submit.await.map(Some);
+    };
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline.into()) => Ok(None),
+        result = submit => result.map(Some),
+    }
+}
+
 async fn send_checked_datagram(
     session: &Session,
     data: Vec<u8>,
@@ -502,6 +532,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[tokio::test]
+    async fn datagram_deadline_skips_expired_work_and_cancels_a_blocked_send() {
+        let expired = Some(Instant::now() - Duration::from_millis(1));
+        let never_send = async { panic!("an expired datagram must not be submitted") };
+        assert_eq!(submit_before_deadline::<()>(expired, never_send).await.unwrap(), None);
+
+        let deadline = Some(Instant::now() + LIVE_OPUS_MAX_AGE);
+        let blocked = std::future::pending::<crate::Result<()>>();
+        assert_eq!(submit_before_deadline(deadline, blocked).await.unwrap(), None);
+        let next_deadline = Some(Instant::now() + Duration::from_secs(1));
+        assert_eq!(
+            submit_before_deadline(next_deadline, async { Ok(42) }).await.unwrap(),
+            Some(42)
+        );
+    }
 
     struct TrackedPayload {
         bytes: Vec<u8>,
