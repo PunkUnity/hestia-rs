@@ -137,8 +137,8 @@ Neither decoder reported an error or a backlog drop in those samples. The
 live fallback observed eight seconds of the headless app. Its GameStream
 codec latency was 19.25 ms at p50 and 61.75 ms at p95. These runs verify
 live decoding on the fallback and decoding over both transports on the
-simulated link. Sustained 1080p60 gameplay, enabled-host native decoding,
-audible playback, and physical presentation need separate validation.
+simulated link. Sustained gameplay, audible playback, and physical presentation require
+separate measurements.
 [Paired native probe](https://github.com/PunkUnity/hestia-rs/pull/7) ·
 [Hermes live fixture](https://github.com/Open-Pantheon/Hermes/pull/278)
 
@@ -160,6 +160,13 @@ live host capture over GameStream. The comparison used a disposable
 host and a headless client, so audible playback on an output device
 still needs its own measurement.
 [Native decoder probe](https://github.com/PunkUnity/hestia-rs/pull/7)
+
+The full Hermes Arch fixture subsequently passed live H.264 decoding and
+nonquiet Opus verification on both native paths with WebTransport enabled.
+With it disabled, GameStream decoded both tracks. The same host run also
+passed paired Chromium decoding over QUIC and WSS after the video sender
+began keeping its timestamps strictly increasing.
+[Full-host acceptance run](https://github.com/Open-Pantheon/Hermes/actions/runs/50625618650/job/156212835945)
 
 #### Interruption after both native transports attach
 
