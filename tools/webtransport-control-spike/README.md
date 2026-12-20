@@ -435,6 +435,13 @@ render misses. It also records trimmed sample frames and signal onset
 measured in the worklet. Without the flag the probe uses Web Audio
 buffer sources.
 
+Use `--expect-transport quic` or `--expect-transport websocket` to require
+an authenticated browser media session on that transport and both encoded
+tracks. With `--playout` the check requires decoded video and audio as well.
+Use `--expect-transport gamestream` to require a host with no browser offer
+and a GameStream session that receives both tracks. On failure the JSON keeps
+the observed metrics and includes a `validation_error`.
+
 ## Sample a browser controller
 
 Add `--gamepad --headed` to the paired Chromium sample command to request
