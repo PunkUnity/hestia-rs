@@ -4,8 +4,28 @@ import { drawVideoFrame } from "./realtime-video.mjs";
 import { createWorkerPlayout } from "./worker-playout.mjs";
 
 const SAMPLE_RATE = 48_000;
-// A legal Opus packet cannot span more than 120 ms.
-const MAX_OPUS_PACKET_MS = 120;
+const MAX_OPUS_PACKET_US = 120_000;
+const SILK_FRAME_DURATIONS_US = [10_000, 20_000, 40_000, 60_000];
+
+// RFC 6716 table of contents. WebCodecs still validates the encoded frames.
+export function opusPacketDurationUs(packet) {
+    const toc = packet[0];
+    if (toc === undefined) return undefined;
+    const config = toc >>> 3;
+    const code = toc & 3;
+    if (code >= 2 && packet.length < 2) return undefined;
+    const frames = code === 3 ? packet[1] & 63 : code === 0 ? 1 : 2;
+    let frameUs;
+    if (config < 12) {
+        frameUs = SILK_FRAME_DURATIONS_US[config & 3];
+    } else if (config < 16) {
+        frameUs = 10_000 << (config & 1);
+    } else {
+        frameUs = 2500 << (config & 3);
+    }
+    const durationUs = frames * frameUs;
+    return durationUs > 0 && durationUs <= MAX_OPUS_PACKET_US ? durationUs : undefined;
+}
 // Raw stereo GameStream Opus carries no container pre-skip or gain.
 const OPUS_HEAD = Uint8Array.of(
     79, 112, 117, 115, 72, 101, 97, 100, 1, 2, 0, 0, 128, 187, 0, 0, 0, 0, 0,
@@ -91,9 +111,12 @@ export async function createPairedPlayout(canvas, videoWorker, audioWorklet) {
         audio(timestampUs, payload) {
             if (audioError) throw audioError;
             start(timestampUs);
-            if (audioWorklet && timestampUs / 1000 + MAX_OPUS_PACKET_MS <= realtime.playbackMs()) {
-                audioExpiredBeforeDecode++;
-                return;
+            if (audioWorklet) {
+                const durationUs = opusPacketDurationUs(payload) ?? MAX_OPUS_PACKET_US;
+                if ((timestampUs + durationUs) / 1000 <= realtime.playbackMs()) {
+                    audioExpiredBeforeDecode++;
+                    return;
+                }
             }
             if (audio.decodeQueueSize >= 32) {
                 audioDecodeDrops++;

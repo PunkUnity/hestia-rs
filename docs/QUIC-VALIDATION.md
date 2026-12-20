@@ -298,6 +298,35 @@ Both tracks share one ordered TCP connection on WSS. The fixture collects
 headless browser draw calls and offline audio decode. Matched physical
 GameStream and QUIC runs and live audio playout remain open.
 
+### Browser audio expiry before decoding
+
+The browser's AudioWorklet probe now uses the duration encoded in the
+Opus table of contents to discard packets whose entire sample interval
+has passed. The 120 ms fallback budget is still used if a duration
+cannot be read. The test uses 400 stereo 5 ms Opus packets over WSS
+at roughly 100 ms simulated RTT.
+
+| Receiver profile | Duration check | Expired before decode | Decoder queue drops | Played PCM frames |
+| --- | --- | --- | --- | --- |
+| Ordinary delivery | 120 ms maximum | 0, 0 | 0, 0 | 96,000, 96,000 |
+| Ordinary delivery | Packet duration | 0, 0 | 0, 0 | 96,000, 96,000 |
+| Receiver holds audio for 360 ms | 120 ms maximum | 0, 0, 0 | 44, 34, 39 | 61,790, 43,521, 29,231 |
+| Receiver holds audio for 360 ms | Packet duration | 11, 24, 32 | 26, 25, 7 | 66,732, 43,865, 63,472 |
+
+The receiver retained 55–72 audio packets during its scripted hold. The
+decoder reached its existing 32-packet queue limit in both groups.
+With the packet duration check, fewer packets were rejected for a
+full decoder queue. The packet-duration group received 399, 395, and
+400 Opus packets during its three receiver holds.
+
+A separate 350 ms TCP payload outage delivered 83–88 Opus packets before
+the fixture ended. In both two-run groups, 27–29 packets had already
+expired before decoding. Queue expiry on the sender discarded no Opus
+packets in one similar outage trial and eight in another. This points to
+different limits at the sender queue, TCP delivery, and browser decoding.
+The browser change covers its AudioWorklet probe. Physical audio
+playout and game capture remain to be measured.
+
 ## Hermes C++ buffer ownership on WSS
 
 The WSS fixture links the staged Hermes C++ submit method and release
