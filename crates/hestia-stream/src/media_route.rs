@@ -38,7 +38,8 @@ impl VideoRoute {
 
     pub fn select(&mut self, route: Route, keyframe: bool, now: Instant) -> VideoAction {
         match (*self, route) {
-            (Self::Starting(_), Route::WebTransport) if keyframe => {
+            // The mirror can resume until a GameStream keyframe commits the handoff.
+            (Self::Starting(_) | Self::WaitingForGameStreamKeyframe, Route::WebTransport) if keyframe => {
                 *self = Self::WebTransport(now);
                 VideoAction::Decode
             }
@@ -149,10 +150,32 @@ mod tests {
             VideoAction::RequestKeyframe
         );
         assert_eq!(choice.select(Route::GameStream, false, silent), VideoAction::Skip);
-        assert_eq!(choice.select(Route::WebTransport, true, silent), VideoAction::Skip);
+        assert_eq!(choice.select(Route::WebTransport, false, silent), VideoAction::Skip);
         assert_eq!(choice.select(Route::GameStream, true, silent), VideoAction::Decode);
         assert_eq!(choice.select(Route::WebTransport, true, silent), VideoAction::Skip);
         assert_eq!(choice.select(Route::GameStream, false, silent), VideoAction::Decode);
+    }
+
+    #[test]
+    fn a_recovered_mirror_keyframe_can_resume_before_gamestream_decodes() {
+        let start = Instant::now();
+        let mut choice = VideoRoute::WebTransport(start);
+        let silent = start + VIDEO_TIMEOUT;
+        assert_eq!(
+            choice.select(Route::GameStream, false, silent),
+            VideoAction::RequestKeyframe
+        );
+        assert_eq!(choice.select(Route::WebTransport, false, silent), VideoAction::Skip);
+        assert_eq!(choice.select(Route::WebTransport, true, silent), VideoAction::Decode);
+        assert_eq!(choice.select(Route::GameStream, true, silent), VideoAction::Skip);
+        assert_eq!(
+            choice.select(Route::GameStream, true, silent + VIDEO_TIMEOUT),
+            VideoAction::Decode
+        );
+        assert_eq!(
+            choice.select(Route::WebTransport, true, silent + VIDEO_TIMEOUT),
+            VideoAction::Skip
+        );
     }
 
     #[test]
@@ -209,6 +232,9 @@ mod tests {
         assert!(audio.start_game_stream(now));
         assert_eq!(audio.gap, Some(OPUS_STALL_TIMEOUT));
         assert!(!audio.accepts(video, true, Route::WebTransport, now));
+        let recovered = VideoRoute::WebTransport(now);
+        assert!(audio.accepts(recovered, true, Route::GameStream, now));
+        assert!(!audio.accepts(recovered, true, Route::WebTransport, now));
         assert!(!audio.start_game_stream(now + Duration::from_millis(5)));
         assert_eq!(audio.first_game_packet, Some(now));
     }

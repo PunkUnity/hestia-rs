@@ -399,8 +399,10 @@ decoder work disabled.
 Add `--failover` to the native software-decode invocation. Once WebTransport
 delivers a keyframe, the probe feeds its H.264 and stereo Opus into one decoder
 pair. During an unavailable offer or a 250 ms video stall, it takes the next
-GameStream keyframe. Once mirrored video has played and fallback begins,
-healthy WebTransport Opus can continue while video waits. If mirror Opus has
+GameStream keyframe. A recovered WebTransport keyframe can resume video
+while GameStream is still waiting for its keyframe. Once mirrored video
+has played and fallback begins, healthy WebTransport Opus can continue
+while video waits. If mirror Opus has
 been silent for at least 120 ms, the next GameStream Opus packet switches
 audio early and resets the decoder. Each track keeps GameStream once it
 switches.
