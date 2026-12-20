@@ -386,8 +386,17 @@ data fragment and verified byte-for-byte reconstruction at the receiver.
 Library tests cover reordering, a short final fragment and two erasures
 in one group. A separate legacy fixture accepted the fallback claim.
 The opt-in CLI replay decoded 115 pictures from WebTransport with zero
-decode errors and no injected packet loss. Repair bandwidth and playback
-benefit on shaped and physical networks remain to be measured.
+decode errors and no injected packet loss.
+
+A paired Chromium replay dropped the first fragment of the opening H.264
+keyframe before the WASM assembler. The browser recovered the missing
+bytes, delivered the opening keyframe and decoded all 120 pictures and
+400 Opus packets. In a second run the fixture also withheld the repair
+shards. The assertion failed and WebCodecs started at the next keyframe,
+decoding 90 pictures. The capture used prerecorded media on loopback.
+The repair run drew 98 of 120 pictures and missed 298 audio scheduling
+deadlines. Presentation, audio continuity and the cost of repair on
+shaped and physical networks remain to be measured.
 
 ### Browser delivery on a shaped 1080p60 link
 

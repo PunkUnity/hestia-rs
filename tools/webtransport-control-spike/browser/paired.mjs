@@ -49,6 +49,45 @@ function bytes(hex, length) {
     return Uint8Array.from(hex.match(/../g), octet => parseInt(octet, 16));
 }
 
+function installVideoRepairCheck() {
+    const report = { erased_sequence: null, recovered: false };
+    const prototype = WebTransportDatagramDuplexStream.prototype;
+    const readable = Object.getOwnPropertyDescriptor(prototype, "readable");
+    const videoHeaderBytes = 21;
+    let erased;
+    Object.defineProperty(prototype, "readable", {
+        ...readable,
+        get() {
+            return readable.get.call(this).pipeThrough(new TransformStream({
+                transform(packet, stream) {
+                    if (!erased && packet[0] === 1 && packet.length > videoHeaderBytes) {
+                        const header = new DataView(packet.buffer, packet.byteOffset, videoHeaderBytes);
+                        const first = header.getUint32(5, true) === 0;
+                        const fragmented = header.getUint32(9, true) > packet.length - videoHeaderBytes;
+                        if (first && fragmented) {
+                            report.erased_sequence = header.getUint32(1, true);
+                            erased = packet.slice(videoHeaderBytes);
+                            return;
+                        }
+                    }
+                    stream.enqueue(packet);
+                },
+            }));
+        },
+    });
+    return {
+        report,
+        video(sequence, payload) {
+            if (sequence === report.erased_sequence && erased) {
+                report.recovered = erased.every((byte, index) => byte === payload[index]);
+            }
+        },
+        close() {
+            Object.defineProperty(prototype, "readable", readable);
+        },
+    };
+}
+
 async function run() {
     if (!capability) throw new Error("Open this page through the paired browser probe");
     const config = await post("/config", "probe");
@@ -102,6 +141,8 @@ async function run() {
             stats.playout_error = String(error);
         }
     }
+    const repair = config.verifyVideoRepair ? installVideoRepairCheck() : null;
+    if (repair) stats.video_repair = repair.report;
     const started = performance.now();
     const stop = Promise.withResolvers();
     const timeout = setTimeout(stop.resolve, config.seconds * 1000 + 4000);
@@ -119,6 +160,7 @@ async function run() {
             },
             (sequence, timestamp, payload, keyframe) => {
                 record(stats.video, sequence, timestamp, payload);
+                repair?.video(sequence, payload);
                 schedule("video", sequence, timestamp, payload, keyframe);
             },
             (sequence, timestamp, payload) => {
@@ -137,6 +179,7 @@ async function run() {
         stats.browser_media_error = String(error);
     } finally {
         clearTimeout(timeout);
+        repair?.close();
         gamepad?.close();
     }
     if (playout) {

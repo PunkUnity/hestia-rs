@@ -488,6 +488,12 @@ audio onset relative to the first canvas draw. The timing ends at the
 canvas and silent Web Audio sink. Encoded-arrival counters remain available
 alongside the playback report.
 
+Add `--verify-video-repair` to a Chromium sample against a repair-capable
+host with fragmented video. The fixture drops the first data fragment of
+one video unit after Chromium receives it. It succeeds when the shared WASM
+receiver emits that same video unit with the missing bytes restored.
+Combine this with `--playout` to exercise WebCodecs in the same sample.
+
 Add `--video-worker` with `--playout` to decode video and draw to an
 OffscreenCanvas in a dedicated worker. The main thread receives
 WebTransport media, submits Opus to WebCodecs and samples the Web Audio
