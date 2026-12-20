@@ -112,6 +112,10 @@ enum Command {
         #[cfg(feature = "webtransport-video")]
         #[arg(long)]
         webtransport_video: bool,
+        /// Opt in to H.264 SDR video and stereo Opus over paired WebTransport.
+        #[cfg(feature = "webtransport-video")]
+        #[arg(long, conflicts_with = "webtransport_video")]
+        webtransport_media: bool,
     },
     /// Decode a bundled reference clip without pairing or opening a stream.
     CheckDecode {
@@ -430,6 +434,8 @@ fn run(cli: Cli) -> Result<()> {
             audio,
             #[cfg(feature = "webtransport-video")]
             webtransport_video,
+            #[cfg(feature = "webtransport-video")]
+            webtransport_media,
         } => {
             let id = resolve(&client, &host)?.id;
             let mut settings = client.settings();
@@ -458,6 +464,8 @@ fn run(cli: Cli) -> Result<()> {
                     play_audio: audio,
                     #[cfg(feature = "webtransport-video")]
                     webtransport_video,
+                    #[cfg(feature = "webtransport-video")]
+                    webtransport_media,
                 },
             )?;
         }

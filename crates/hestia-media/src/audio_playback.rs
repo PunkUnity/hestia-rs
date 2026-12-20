@@ -24,6 +24,10 @@ pub trait AudioDecoder: Send {
     /// An empty packet signals a loss. The decoder supplies concealment, or
     /// reports the lost frames as [`DecodedAudio::gap_frames`].
     fn decode(&mut self, packet: &[u8]) -> Result<DecodedAudio<'_>, String>;
+    /// Reset codec history while preserving the configured playback device.
+    fn reset(&mut self, format: &AudioFormat) -> Result<(), String> {
+        self.configure(format)
+    }
     /// Release decoder resources so the backend can be configured again.
     fn cleanup(&mut self);
     /// Where to count decoder-specific trouble (a busy hardware decoder).
@@ -121,6 +125,7 @@ pub struct PlaybackSink<D: AudioDecoder, O: PcmOutput> {
     decoder: D,
     output: O,
     fifo: Option<Arc<Mutex<Fifo>>>,
+    format: Option<AudioFormat>,
     stats: Arc<AudioStats>,
     /// Underruns already logged (they happen in the output callback, which
     /// must not log; this thread reports them, with their time).
@@ -137,6 +142,7 @@ impl<D: AudioDecoder, O: PcmOutput> PlaybackSink<D, O> {
             decoder,
             output,
             fifo: None,
+            format: None,
             stats,
             underruns_seen: 0,
             underrun_logs: 0,
@@ -190,6 +196,7 @@ impl<D: AudioDecoder, O: PcmOutput> AudioSink for PlaybackSink<D, O> {
             return Err(e);
         }
         self.fifo = Some(fifo);
+        self.format = Some(*format);
         Ok(())
     }
 
@@ -226,7 +233,13 @@ impl<D: AudioDecoder, O: PcmOutput> AudioSink for PlaybackSink<D, O> {
         self.log_underruns();
     }
 
+    fn reset_decoder(&mut self) -> Result<(), String> {
+        let format = self.format.as_ref().ok_or("audio decoder is not configured")?;
+        self.decoder.reset(format)
+    }
+
     fn cleanup(&mut self) {
+        self.format = None;
         self.fifo = None;
         self.output.stop();
         self.decoder.cleanup();
@@ -293,10 +306,12 @@ mod tests {
     struct Output {
         reader: Option<PcmReader>,
         fail_start: bool,
+        starts: u32,
     }
 
     impl PcmOutput for Output {
         fn start(&mut self, reader: PcmReader) -> Result<(), String> {
+            self.starts += 1;
             self.reader = Some(reader);
             if self.fail_start {
                 Err("mock output failed".into())
@@ -324,6 +339,22 @@ mod tests {
         sink.setup(&AudioFormat::stereo()).unwrap();
         sink.output.reader.as_ref().unwrap().read(&mut out, 2, |s| s, 0.0);
         assert_eq!(out, [0.0; 4], "no leftovers from the previous stream");
+    }
+
+    #[test]
+    fn resetting_codec_history_keeps_the_output_and_queued_pcm() {
+        let mut sink = PlaybackSink::new(Decoder::default(), Output::default());
+        assert!(sink.reset_decoder().is_err());
+        sink.setup(&AudioFormat::stereo()).unwrap();
+        sink.submit(&[1]);
+        let fifo = sink.fifo.as_ref().unwrap().clone();
+        sink.reset_decoder().unwrap();
+        assert!(sink.decoder.configured);
+        assert_eq!(sink.output.starts, 1);
+        assert!(Arc::ptr_eq(&fifo, sink.fifo.as_ref().unwrap()));
+        let mut out = [0.0; 4];
+        sink.output.reader.as_ref().unwrap().read(&mut out, 2, |s| s, 0.0);
+        assert_eq!(out, [0.25; 4]);
     }
 
     /// A decoder that can't conceal: a lost packet is a gap.

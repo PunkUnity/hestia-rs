@@ -131,5 +131,9 @@ pub trait AudioSink: Send {
     /// One Opus packet (already decrypted). An empty slice marks a lost
     /// packet so the decoder can run packet-loss concealment.
     fn submit(&mut self, opus_packet: &[u8]);
+    /// Reset codec history after changing the source of the encoded audio.
+    fn reset_decoder(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn cleanup(&mut self) {}
 }
