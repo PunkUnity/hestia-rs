@@ -102,8 +102,59 @@ struct Media {
     mirror_opus_units: u64,
     last_mirror_picture: Option<Instant>,
     last_mirror_opus: Option<Instant>,
-    switched_video: Option<Duration>,
+    fallback_started: Option<Instant>,
+    video_handoff: Option<VideoHandoff>,
     switched_opus: Option<Duration>,
+}
+
+struct VideoHandoff {
+    gap: Duration,
+    mirror_to_fallback: Duration,
+    fallback_to_submission: Duration,
+    fallback_to_request: Option<Duration>,
+    request_to_packet: Option<Duration>,
+    packet_to_submission: Option<Duration>,
+}
+
+impl VideoHandoff {
+    fn observe(last_mirror: Instant, fallback: Instant, submission: Instant, frame: &EncodedFrame) -> Self {
+        let request = frame
+            .idr_requested_at
+            .filter(|request| *request >= fallback && *request <= submission);
+        Self {
+            gap: submission.duration_since(last_mirror),
+            mirror_to_fallback: fallback.duration_since(last_mirror),
+            fallback_to_submission: submission.duration_since(fallback),
+            fallback_to_request: request.map(|request| request.duration_since(fallback)),
+            request_to_packet: request.and_then(|request| frame.received_at.checked_duration_since(request)),
+            packet_to_submission: submission.checked_duration_since(frame.received_at),
+        }
+    }
+
+    fn print(sample: Option<&Self>) {
+        for (name, duration) in [
+            ("switch_gap", sample.map(|sample| sample.gap)),
+            ("mirror_to_fallback", sample.map(|sample| sample.mirror_to_fallback)),
+            (
+                "fallback_to_keyframe_submit",
+                sample.map(|sample| sample.fallback_to_submission),
+            ),
+            (
+                "fallback_to_idr_request",
+                sample.and_then(|sample| sample.fallback_to_request),
+            ),
+            (
+                "idr_request_to_first_packet",
+                sample.and_then(|sample| sample.request_to_packet),
+            ),
+            (
+                "keyframe_first_packet_to_submit",
+                sample.and_then(|sample| sample.packet_to_submission),
+            ),
+        ] {
+            println!("playback_video_{name}_ms={}", elapsed_ms(duration));
+        }
+    }
 }
 
 impl Playback {
@@ -138,7 +189,8 @@ impl Playback {
                 mirror_opus_units: 0,
                 last_mirror_picture: None,
                 last_mirror_opus: None,
-                switched_video: None,
+                fallback_started: None,
+                video_handoff: None,
                 switched_opus: None,
             })),
             requester,
@@ -159,7 +211,11 @@ impl Playback {
     }
 
     pub(super) fn mirror_ended(&self) {
-        self.lock().state.mirror_ended();
+        let mut media = self.lock();
+        if matches!(media.state, Selection::WebTransport(_)) {
+            media.fallback_started = Some(Instant::now());
+        }
+        media.state.mirror_ended();
     }
 
     pub(super) fn video(&self, route: Route, mut frame: EncodedFrame) -> SubmitResult {
@@ -167,7 +223,10 @@ impl Playback {
         let now = Instant::now();
         match media.state.select(route, frame.keyframe, now) {
             FrameAction::Skip => return SubmitResult::Ok,
-            FrameAction::RequestKeyframe => return SubmitResult::NeedKeyframe,
+            FrameAction::RequestKeyframe => {
+                media.fallback_started.get_or_insert(now);
+                return SubmitResult::NeedKeyframe;
+            }
             FrameAction::Decode => {}
         }
         match route {
@@ -175,8 +234,9 @@ impl Playback {
                 media.mirror_video_units += 1;
                 media.last_mirror_picture = Some(now);
             }
-            Route::GameStream if media.switched_video.is_none() => {
-                media.switched_video = media.last_mirror_picture.map(|previous| now - previous);
+            Route::GameStream if let Some(last_mirror) = media.last_mirror_picture.take() => {
+                let fallback = media.fallback_started.take().unwrap_or(now);
+                media.video_handoff = Some(VideoHandoff::observe(last_mirror, fallback, now, &frame));
             }
             Route::GameStream => {}
         }
@@ -224,7 +284,7 @@ impl Playback {
             "playback_gamestream_opus_units={}",
             media.opus_units - media.mirror_opus_units
         );
-        println!("playback_video_switch_gap_ms={}", elapsed_ms(media.switched_video));
+        VideoHandoff::print(media.video_handoff.as_ref());
         println!("playback_opus_switch_gap_ms={}", elapsed_ms(media.switched_opus));
         if let Some(metrics) = media.opus.metrics() {
             metrics.print("playback_opus");
@@ -235,6 +295,38 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_timing_uses_only_feedback_from_this_fallback() {
+        let last = Instant::now();
+        let at = |ms| last + Duration::from_millis(ms);
+        let mut frame = EncodedFrame {
+            frame_number: 10,
+            keyframe: true,
+            data: vec![],
+            received_at: at(310),
+            idr_requested_at: Some(at(270)),
+            loss_detected_at: None,
+            host_latency: None,
+        };
+        let timing = VideoHandoff::observe(last, at(250), at(315), &frame);
+        assert_eq!(timing.gap, Duration::from_millis(315));
+        assert_eq!(timing.mirror_to_fallback, Duration::from_millis(250));
+        assert_eq!(timing.fallback_to_submission, Duration::from_millis(65));
+        assert_eq!(timing.fallback_to_request, Some(Duration::from_millis(20)));
+        assert_eq!(timing.request_to_packet, Some(Duration::from_millis(40)));
+        assert_eq!(timing.packet_to_submission, Some(Duration::from_millis(5)));
+
+        frame.idr_requested_at = Some(at(200));
+        let timing = VideoHandoff::observe(last, at(250), at(315), &frame);
+        assert_eq!(timing.fallback_to_request, None);
+        assert_eq!(timing.request_to_packet, None);
+
+        frame.idr_requested_at = Some(at(312));
+        let timing = VideoHandoff::observe(last, at(250), at(315), &frame);
+        assert_eq!(timing.fallback_to_request, Some(Duration::from_millis(62)));
+        assert_eq!(timing.request_to_packet, None);
+    }
 
     #[test]
     fn a_mirror_silence_switches_at_a_fresh_gamestream_keyframe() {

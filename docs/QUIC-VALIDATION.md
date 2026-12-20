@@ -234,6 +234,25 @@ and reports decoded output for the selected stream. Physical playback and
 display timing, alternative codecs, and the effect of carrying both routes
 need separate validation.
 
+#### Native video switch timing
+
+Two additional replays instrumented the same 500 ms keyframe cadence. The
+first interrupted the probe's loopback relay for 1.2 seconds. The second
+interrupted the WebTransport route for 350 ms over the shaped link at
+101.8 ms measured RTT. Both decoded 90 pictures with zero decode errors or
+video backlog drops.
+
+| Profile | Last mirror submit to fallback decision | Fallback decision to receiver IDR request | Receiver IDR request to first keyframe packet | First packet to keyframe submission | Total switch gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Loopback | 251.802 ms | 0.006 ms | 248.992 ms | 1.299 ms | 502.098 ms |
+| Shaped link | 261.562 ms | 0.005 ms | 250.012 ms | 5.895 ms | 517.475 ms |
+
+The selected GameStream keyframes in these replays came from the fixed clip.
+The receiver scheduled a request immediately when fallback began, and the
+replay reached its next scheduled keyframe roughly 250 ms later. This
+breakdown gives the live-encoder fixture separate measurements for the
+fallback decision and the subsequent keyframe wait.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and

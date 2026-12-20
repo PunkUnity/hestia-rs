@@ -396,6 +396,15 @@ submission for each track. The gap excludes decode and presentation. An
 unavailable gap means the probe did not submit units on both routes. This mode
 uses a headless presenter and keeps the regular Hestia stream settings intact.
 
+Video switch timing reports the interval from the last mirror submission to
+the fallback decision, followed by the wait for the first GameStream
+keyframe submission. When the selected keyframe carries an IDR request
+timestamp from that fallback, the report also includes the wait to schedule
+the request and the time until the first packet of the keyframe. The
+timestamp comes from the receiver before the control thread sends the request. The
+first-packet-to-submission measure is available even when a keyframe was
+already in flight.
+
 For a paired loopback fixture, add `--interrupt-webtransport-ms 1200` to
 `--failover`. An unprivileged UDP relay starts dropping packets in both
 directions 500 ms after the probe starts decoding both mirror tracks. The
