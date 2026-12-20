@@ -462,6 +462,27 @@ every run. A repeat with the probe's `--no-video-repair` flag assembled
 runs decoded 20 pictures after including GameStream fallback.
 End-to-end playback latency and cadence remain open on physical hosts.
 
+### Controller arrival during live WebTransport media
+
+An approved-key loopback test sent 120 controller states every 8.33 ms.
+The host polled every 4 ms, matching the Hermes controller task cadence.
+Each of three trials used a fresh idle session and a fresh session with
+synthetic fragmented video and Opus on the same transport. Timing starts
+before the controller write and ends when the host polls the state.
+All states arrived in order.
+
+| Session | Median per-run p50 | Median per-run p95 | Largest observed delay |
+| --- | ---: | ---: | ---: |
+| Idle | 4.04 ms | 8.35 ms | 67.78 ms |
+| Video and Opus | 4.42 ms | 14.65 ms | 193.39 ms |
+
+The loaded case used 48,000-byte video units at 60 fps and 320-byte
+audio packets every 5 ms. It received 3,000 to 3,122 video data
+datagrams and 189 to 215 audio datagrams per run. The fixture uses
+the Rust WebTransport client and measures through the controller
+queue. Platform injection and input-to-presentation latency still
+need device measurements.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
