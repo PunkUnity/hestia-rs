@@ -6,6 +6,9 @@ mod failover;
 #[path = "paired-media/opus_probe.rs"]
 mod opus_probe;
 
+#[path = "paired-media/udp_interruption.rs"]
+mod udp_interruption;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
@@ -35,6 +38,7 @@ use webtransport_control_spike::paired_endpoint::{Result, connect};
 
 use failover::{Playback, Route};
 use opus_probe::OpusProbe;
+use udp_interruption::Interruption;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -347,6 +351,7 @@ struct Mirror {
     decoder_keyframe_pending: Arc<AtomicBool>,
     opus_decoder: OpusProbe,
     playback: Option<Playback>,
+    interruption: Option<udp_interruption::Stats>,
 }
 
 impl Mirror {
@@ -367,6 +372,9 @@ impl Mirror {
         self.opus.print("webtransport_opus", steady);
         if let Some(metrics) = self.opus_decoder.metrics() {
             metrics.print("webtransport_opus");
+        }
+        if let Some(interruption) = &self.interruption {
+            interruption.print();
         }
     }
 
@@ -451,6 +459,7 @@ async fn observe_mirror(
     mut stop: oneshot::Receiver<()>,
     mut decoder: Option<Box<dyn VideoSink>>,
     playback: Option<Playback>,
+    interruption: Option<Duration>,
 ) -> (&'static str, Mirror) {
     let mut stats = Mirror {
         opus_decoder: OpusProbe::new(decoder.is_some()),
@@ -460,8 +469,22 @@ async fn observe_mirror(
     let Some(offer) = offer else {
         return ("no offer", stats);
     };
+    let relay = if let Some(duration) = interruption
+        && let Some(playback) = &stats.playback
+    {
+        match Interruption::start(offer.endpoint, playback.mirror_ready(), duration).await {
+            Ok(relay) => Some(relay),
+            Err(error) => {
+                eprintln!("WebTransport interruption relay: {error}");
+                return ("interruption relay setup failed", stats);
+            }
+        }
+    } else {
+        None
+    };
+    let endpoint = relay.as_ref().map_or(offer.endpoint, Interruption::endpoint);
     let attach = async {
-        let session = connect(&client, offer.endpoint).await?;
+        let session = connect(&client, endpoint).await?;
         let accepted = attach_media(&session, MediaTicket::from_bytes(offer.ticket)).await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(accepted.then_some(session))
     };
@@ -525,10 +548,19 @@ async fn observe_mirror(
         decoder.cleanup();
     }
     session.close(0, "media probe complete");
+    if let Some(relay) = relay {
+        match relay.finish().await {
+            Ok(result) => stats.interruption = Some(result),
+            Err(error) => {
+                eprintln!("WebTransport interruption relay: {error}");
+                return ("interruption relay failed", stats);
+            }
+        }
+    }
     ("attached", stats)
 }
 
-type ProbeOptions = (u64, MediaMirrorRequest, Option<NonZeroU32>, bool);
+type ProbeOptions = (u64, MediaMirrorRequest, Option<NonZeroU32>, bool, Option<Duration>);
 
 fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOptions> {
     let mut args = args.peekable();
@@ -543,9 +575,18 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOpti
     let mut mirror = MediaMirrorRequest::Native;
     let mut bitrate = None;
     let mut failover = false;
+    let mut interruption = None;
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--failover") if !failover => failover = true,
+            Some("--interrupt-webtransport-ms") if interruption.is_none() => {
+                let value = args.next().ok_or("missing WebTransport interruption duration")?;
+                let milliseconds: NonZeroU32 = value
+                    .to_str()
+                    .ok_or("invalid WebTransport interruption duration")?
+                    .parse()?;
+                interruption = Some(Duration::from_millis(milliseconds.get().into()));
+            }
             Some("--bitrate-kbps") if bitrate.is_none() => {
                 let value = args.next().ok_or("missing bitrate in kbps")?;
                 bitrate = Some(value.to_str().ok_or("invalid bitrate in kbps")?.parse()?);
@@ -569,7 +610,10 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOpti
     if failover && mirror != MediaMirrorRequest::Native {
         return Err("--failover requires the native media probe".into());
     }
-    Ok((seconds, mirror, bitrate, failover))
+    if interruption.is_some() && !failover {
+        return Err("--interrupt-webtransport-ms requires --failover".into());
+    }
+    Ok((seconds, mirror, bitrate, failover, interruption))
 }
 
 fn write_browser_offer(mut output: impl Write, offer: Option<&BrowserMediaOffer>) -> io::Result<()> {
@@ -592,11 +636,11 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let (Some(data_dir), Some(host_id), Some(app_id)) = (args.next(), args.next(), args.next()) else {
         return Err(
-            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--failover] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
+            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--failover [--interrupt-webtransport-ms MS]] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
                 .into(),
         );
     };
-    let (seconds, mirror, bitrate, failover) = parse_probe_options(args)?;
+    let (seconds, mirror, bitrate, failover, interruption) = parse_probe_options(args)?;
     if failover && !cfg!(feature = "software-decode") {
         return Err("--failover requires a build with the software-decode feature".into());
     }
@@ -660,6 +704,9 @@ fn main() -> Result<()> {
     println!("stream_bitrate_kbps={}", config.bitrate_kbps);
     let control = client.nvhttp(&launched.host);
     let offer = launched.response.webtransport_media;
+    if interruption.is_some() && !offer.as_ref().is_some_and(|offer| offer.endpoint.ip().is_loopback()) {
+        return Err("--interrupt-webtransport-ms requires a loopback WebTransport offer".into());
+    }
     let playback = if failover {
         let decoder = game_decode.sink.take().ok_or("no native software decoder")?;
         Some(Playback::new(decoder, offer.is_some())?)
@@ -711,6 +758,7 @@ fn main() -> Result<()> {
                         stopping,
                         mirror_decode.sink,
                         playback.clone(),
+                        interruption,
                     )
                     .await;
                     if let Some(playback) = playback {
@@ -793,21 +841,24 @@ mod tests {
     fn browser_probe_accepts_an_enrolled_key_with_or_without_a_duration() {
         let key = format!("04{}", "12".repeat(64));
         let sample = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
-        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native, None, false));
-        assert_eq!(sample(&["7"]).unwrap(), (7, MediaMirrorRequest::Native, None, false));
+        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native, None, false, None));
+        assert_eq!(
+            sample(&["7"]).unwrap(),
+            (7, MediaMirrorRequest::Native, None, false, None)
+        );
         let mut expected = [0x12; PUBLIC_KEY_LEN];
         expected[0] = 4;
         assert_eq!(
             sample(&["--browser", &key]).unwrap(),
-            (5, MediaMirrorRequest::Browser(expected), None, false)
+            (5, MediaMirrorRequest::Browser(expected), None, false, None)
         );
         assert_eq!(
             sample(&["7", "--browser", &key]).unwrap(),
-            (7, MediaMirrorRequest::Browser(expected), None, false)
+            (7, MediaMirrorRequest::Browser(expected), None, false, None)
         );
         assert_eq!(
             sample(&["--browser-gamepad", &key]).unwrap(),
-            (5, MediaMirrorRequest::BrowserGamepad(expected), None, false)
+            (5, MediaMirrorRequest::BrowserGamepad(expected), None, false, None)
         );
         assert!(sample(&["--browser"]).is_err());
         assert!(sample(&["--browser", "04"]).is_err());
@@ -823,13 +874,19 @@ mod tests {
         let parse = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
         assert_eq!(
             parse(&["--bitrate-kbps", "6000"]).unwrap(),
-            (5, MediaMirrorRequest::Native, NonZeroU32::new(6000), false)
+            (5, MediaMirrorRequest::Native, NonZeroU32::new(6000), false, None)
         );
         let mut browser = [0x12; PUBLIC_KEY_LEN];
         browser[0] = 4;
         assert_eq!(
             parse(&["15", "--bitrate-kbps", "16000", "--browser", &key]).unwrap(),
-            (15, MediaMirrorRequest::Browser(browser), NonZeroU32::new(16000), false)
+            (
+                15,
+                MediaMirrorRequest::Browser(browser),
+                NonZeroU32::new(16000),
+                false,
+                None
+            )
         );
         assert!(parse(&["--bitrate-kbps", "0"]).is_err());
         assert!(parse(&["--bitrate-kbps", "-1"]).is_err());
@@ -843,11 +900,39 @@ mod tests {
         let key = format!("04{}", "12".repeat(64));
         assert_eq!(
             parse(&["--failover"]).unwrap(),
-            (5, MediaMirrorRequest::Native, None, true)
+            (5, MediaMirrorRequest::Native, None, true, None)
         );
         assert!(parse(&["--failover", "--failover"]).is_err());
         assert!(parse(&["--failover", "--browser", &key]).is_err());
         assert!(parse(&["--browser", &key, "--failover"]).is_err());
+    }
+
+    #[test]
+    fn interruption_requires_failover_and_a_positive_duration() {
+        let parse = |options: &[&str]| parse_probe_options(options.iter().map(OsString::from));
+        assert_eq!(
+            parse(&["--failover", "--interrupt-webtransport-ms", "350"]).unwrap(),
+            (
+                5,
+                MediaMirrorRequest::Native,
+                None,
+                true,
+                Some(Duration::from_millis(350))
+            )
+        );
+        assert!(parse(&["--interrupt-webtransport-ms", "350"]).is_err());
+        assert!(parse(&["--failover", "--interrupt-webtransport-ms", "0"]).is_err());
+        assert!(parse(&["--failover", "--interrupt-webtransport-ms"]).is_err());
+        assert!(
+            parse(&[
+                "--failover",
+                "--interrupt-webtransport-ms",
+                "350",
+                "--interrupt-webtransport-ms",
+                "500"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

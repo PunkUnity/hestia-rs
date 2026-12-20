@@ -396,6 +396,13 @@ submission for each track. The gap excludes decode and presentation. An
 unavailable gap means the probe did not submit units on both routes. This mode
 uses a headless presenter and keeps the regular Hestia stream settings intact.
 
+For a paired loopback fixture, add `--interrupt-webtransport-ms 1200` to
+`--failover`. An unprivileged UDP relay starts dropping packets in both
+directions 500 ms after the probe starts decoding both mirror tracks. The
+existing GameStream session continues directly to the host. The report
+includes relayed packets dropped during the interruption and packets
+forwarded after the interval. The option requires a loopback media offer.
+
 ## Receive a browser-owned media offer
 
 The WASM export `browser_receive_media` accepts the browser endpoint, certificate
