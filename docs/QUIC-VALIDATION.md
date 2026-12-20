@@ -1074,3 +1074,29 @@ trials neither variant scheduled audio after the injected pause. The
 video-decoding trials also varied and only one of three runs in each arm
 passed the combined tone and canvas check. The overload recovery and
 physical audio timing remain open.
+
+#### Preserve source time across missing browser Opus packets
+
+A WSS loopback trace omitted the twenty 5 ms Opus packets from 500 ms
+through 595 ms. The input timestamps jumped from 495 ms to 600 ms.
+Chromium's decoded timestamps continued from 495 ms to 500 ms. Scheduling
+those timestamps would move every subsequent block 100 ms earlier on the
+shared audio and video timeline.
+
+The paired browser keeps each submitted Opus timestamp until its PCM
+block is returned. The queue is bounded at 32 pending packets and the
+sample checks that the decoder returned one block per submission.
+A regression test supplies contiguous decoder timestamps for packets
+with a source gap and verifies scheduling at the original sample positions.
+
+The worklet now counts uncovered audio frames between rendered blocks, and
+both canvas renderers report the longest monotonic interval between draws.
+A repeat with 160×90 video received all 400 Opus packets and omitted the
+same twenty packets before decode. Chromium reported a longest audio gap
+of exactly 4,800 frames, or 100 ms at 48 kHz. The worker canvas reported
+a 163.3 ms longest draw interval after a deliberate 150 ms pause.
+In a second run, ten of the twenty packets were already missing on
+arrival. Suppressing the other ten produced a single 4,800-frame audio gap.
+The Chromium QUIC repeat with the same twenty-packet omission also
+reported a 4,800-frame longest audio gap. The larger intervals between
+canvas draws in that headless run include rendering and scheduling delay.

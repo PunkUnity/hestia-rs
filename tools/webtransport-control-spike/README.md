@@ -500,11 +500,16 @@ sampling window.
 Add `--playout` to the sample command to decode the arriving H.264 and
 stereo Opus with WebCodecs. The probe draws video to a canvas and schedules
 audio on a silent Web Audio sink. Both tracks use the source timestamps
-and the same Web Audio clock. The report includes decoder output counts
+and the same Web Audio clock. Each Opus output uses the corresponding
+submitted packet's timestamp so gaps remain on the source timeline.
+The raw stereo Opus probe expects one decoded PCM block per submitted packet.
+The report includes decoder output counts
 and timing, canvas draws and drops, audio blocks scheduled or missed, and
 audio onset relative to the first canvas draw. The timing ends at the
-canvas and silent Web Audio sink. Encoded-arrival counters remain available
-alongside the playback report.
+canvas and silent Web Audio sink. The report's `videoDrawGapMaxMs` measures
+the longest interval between completed canvas draws on a monotonic clock.
+The measurement spans the first through the last completed draw. Encoded-arrival
+counters remain available alongside the playback report.
 
 Add `--verify-video-repair` to a Chromium sample against a repair-capable
 host with fragmented video. The fixture drops the first data fragment of
@@ -530,6 +535,10 @@ render misses. It also records trimmed sample frames and signal onset
 measured in the worklet. Without the flag the probe uses Web Audio
 buffer sources and skips encoded packets whose scheduled start has passed.
 A packet that was on time when queued can still miss its start during decode.
+The worklet also reports `audioGapCount`, `audioGapFrames`, and `audioGapMaxFrames`.
+They count uncovered sample frames from the first rendered PCM block
+through the last. Quiet PCM still counts as coverage.
+Divide frame counts by 48 for milliseconds at the probe's 48 kHz sample rate.
 
 Use `--expect-transport quic` or `--expect-transport websocket` to require
 an authenticated browser media session on that transport and both encoded
