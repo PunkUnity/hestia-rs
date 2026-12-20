@@ -61,6 +61,38 @@ fell back to GameStream.
 | Chromium, Firefox, and Safari | Pairing, certificate rotation, successful media playback through WebCodecs, and fallback behavior |
 | Android on battery | APK size, thread count, CPU and power during matched sustained streams |
 
+### Matched native GameStream and WebTransport receives
+
+A paired native Hestia probe launched through a simulated host and ran the
+GameStream and WebTransport receive paths concurrently. Both senders used the
+same prerecorded 320×180 H.264 clip at 60 fps and the same 5 ms stereo Opus
+packets. The GameStream fixture used protected video and control and plain RTP
+audio. Both senders shared a capture start time and source cadence. The probe
+observed a four-second window containing the two-second clip.
+
+Each profile ran three times over a Linux TUN link with symmetric delay. RTT is
+the median of each run's mean unloaded ping. First picture is measured from the
+probe's pre-launch clock to receipt of an assembled access unit. The gap
+columns give the median of each run's p95 inter-arrival time.
+
+| Profile | RTT | Receiver | Video / Opus per run | First picture | p95 video gap | p95 Opus gap |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| LAN delay | 2.8 ms | GameStream | 120 / 400 | 211 ms | 28 ms | 11 ms |
+| LAN delay | 2.8 ms | WebTransport | 120 / 400 | 234 ms | 30 ms | 12 ms |
+| WAN delay | 101.8 ms | GameStream | 120 / 400 | 2397 ms | 25 ms | 9 ms |
+| WAN delay | 101.8 ms | WebTransport | 120 / 400 | 2395 ms | 22 ms | 10 ms |
+| WAN delay, endpoint unreachable | 101.4 ms | GameStream | 120 / 400 | 2361 ms | 30 ms | 10 ms |
+
+WebTransport attached in every paired run with an available endpoint. With the
+endpoint unreachable, the optional attachment timed out in all three runs and
+the concurrent GameStream path received every unit. On the WAN profile,
+median launch readiness was 655 ms, WebTransport attachment was 1153 ms, and
+RTSP readiness was 2222 ms. These are timestamps on the same pre-launch clock.
+The shared fixture starts capture after both receivers are armed, so the two
+first-picture values describe delivery from a shared start. Independent
+startup measurements, deployed Hermes capture, and playback on real LAN and
+internet paths remain open.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
