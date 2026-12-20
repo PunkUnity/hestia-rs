@@ -665,6 +665,7 @@ dependencies = [
  "hestia-nvhttp",
  "qmux",
  "quinn",
+ "rind-rustls",
  "ring",
  "rustls",
  "socket2",

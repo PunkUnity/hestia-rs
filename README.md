@@ -475,6 +475,22 @@ hestia web mypc                 # the web UI's address
 
 The CLI and the GUI share the same data directory (`~/.local/share/hestia-rs`,
 overridable with `HESTIA_DATA_DIR`), so pairing in one shows up in the other.
+To try native WebTransport video in the headless CLI, build with
+`webtransport-video` and opt in for the session.
+
+~~~sh
+cargo run -p hestia-cli --no-default-features --features openh264,webtransport-video -- \
+  stream mypc Desktop --webtransport-video --seconds 10
+~~~
+
+The option requests H.264 SDR video for that launch. The video decoder uses
+the paired WebTransport offer when it becomes ready, and switches to
+GameStream at a fresh keyframe if the mirror stalls. GameStream carries
+audio and control. The report records the first picture submitted to the
+video sink and the number submitted from each route. The transport time
+series describes GameStream. The experimental session receives both video
+paths until fallback.
+
 Overrides given to `launch`/`stream` (`--width`, `--height`, `--fps`, and
 `--bitrate` for `stream`) apply to that session only; the saved settings are
 not changed.

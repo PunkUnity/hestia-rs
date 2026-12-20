@@ -283,6 +283,33 @@ runs. The clip's fixed keyframe cadence and the observed receive variation
 limit comparisons of video timing. These measurements describe headless
 decoder input. Audible gap and A/V sync still need device playback tests.
 
+#### Opt-in video in the native CLI
+
+The regular `hestia stream` command can request a paired H.264 SDR
+WebTransport video offer with `--webtransport-video`. It routes one configured
+video sink across WebTransport and GameStream. Audio and control stay on
+GameStream.
+
+In the isolated paired replay, the feature submitted and decoded all 120
+pictures through WebTransport on the intact link. In a second launch at
+102.8 ms mean measured RTT, the link dropped 33 QUIC packets during a
+700 ms interruption while GameStream traffic continued. The same decoder
+produced all 83 submitted pictures, with 23 inputs from WebTransport and
+60 from GameStream. Both runs recorded zero decoder errors or backlog
+drops. The final build repeated the interrupted run at 108.2 ms mean RTT
+with the same 23 and 60 inputs and decoded all 83 pictures. These were
+software H.264 runs with a two-second prerecorded clip.
+
+Two repeats without relay-injected loss switched to GameStream after intervals
+without usable mirror video. They submitted 42 and 59 WebTransport
+pictures, then 40 and 30 GameStream pictures. The first repeat recorded
+23 video backlog drops. The relay reported zero dropped UDP packets in both
+runs. Stable-route behavior needs longer runs on physical hosts.
+
+A packaged Hermes host with its listener disabled also completed the
+ordinary CLI launch. The paired session reported no WebTransport offer and
+counted 39 GameStream video frames.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
