@@ -386,15 +386,19 @@ decoder work disabled.
 Add `--failover` to the native software-decode invocation. Once WebTransport
 delivers a keyframe, the probe feeds its H.264 and stereo Opus into one decoder
 pair. During an unavailable offer or a 250 ms video stall, it takes the next
-GameStream keyframe and resets the Opus decoder when changing sources.
-GameStream continues for the rest of that launch even if WebTransport recovers.
+GameStream keyframe. Once mirrored video has played and fallback begins,
+healthy WebTransport Opus can continue while video waits. If mirror Opus has
+been silent for at least 120 ms, the next GameStream Opus packet switches
+audio early and resets the decoder. Each track keeps GameStream once it
+switches.
 
 Both receivers stay active, so the fixture consumes bandwidth on both routes.
 The report counts units submitted from each route, decoded H.264 pictures and
 Opus packets, and the gap between the last WebTransport and first GameStream
-submission for each track. The gap excludes decode and presentation. An
-unavailable gap means the probe did not submit units on both routes. This mode
-uses a headless presenter and keeps the regular Hestia stream settings intact.
+submission for each track. The gap measures decoder input timing. The probe
+also reports how early the first GameStream Opus submission was relative to
+the video keyframe. The mode uses a headless presenter. An unavailable gap
+means the probe submitted units on only one route or received no usable units.
 
 Video switch timing reports the interval from the last mirror submission to
 the fallback decision, followed by the wait for the first GameStream
