@@ -61,6 +61,38 @@ fell back to GameStream.
 | Chromium, Firefox, and Safari | Pairing, certificate rotation, successful media playback through WebCodecs, and fallback behavior |
 | Android on battery | APK size, thread count, CPU and power during matched sustained streams |
 
+### Browser delivery on a shaped 1080p60 link
+
+A paired Chromium fixture compared Quinn's default CUBIC controller and
+BBR with WebSocket fallback. The same 120 H.264 access units and 100 Opus
+packets went through the Hermes C++ submission path to each sender. The
+two-second H.264 clip averaged 17.61 Mbps and opened with a 615,178-byte
+IDR. One direction of the isolated link was shaped to the listed capacity
+with a 40 ms queue and roughly 100 ms unloaded round-trip time. UDP was
+filtered for the WebSocket trials.
+
+| Downlink | Transport | H.264 units delivered | Opus packets delivered | Median trial p95 video / audio arrival gap |
+| ---: | --- | --- | --- | --- |
+| 24 Mbps | QUIC CUBIC | 54, 52 | 87, 94 | 43 / 62 ms |
+| 24 Mbps | QUIC BBR | 87, 34 | 82, 94 | 76 / 110 ms |
+| 24 Mbps | WebSocket | 91, 91 | 95, 97 | 63 / 83 ms |
+| 10 Mbps | QUIC CUBIC | 0, 0 | 63, 54 | unavailable / 54 ms |
+| 10 Mbps | QUIC BBR | 0, 0 | 56, 80 | unavailable / 96 ms |
+| 10 Mbps | WebSocket | 50, 64 | 96, 93 | 137 / 140 ms |
+
+The table counts units delivered by the browser receiver before decode.
+At 10 Mbps, CUBIC expired 31 and 38 video units at the sender. BBR expired
+none, while the constrained relay dropped 1,950 and 1,888 packets during
+its two runs. Neither controller delivered a complete video frame through
+the browser receiver on that profile. WebSocket kept delivering video and
+most Opus packets, with longer gaps between arrivals. These two repeats
+per profile leave the congestion controller choice open.
+
+Separate runs used headless software decode. One unshaped LAN trial delivered
+119 video units but decoded 41 pictures on the test machine. The live
+GameStream comparison still needs matched encodes and physical presentation
+timing.
+
 ### Paired browser status over WSS
 
 The fallback fixture reused Hestia's QUIC browser challenge and status

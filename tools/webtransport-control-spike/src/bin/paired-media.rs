@@ -16,13 +16,18 @@ use hestia_core::stream::{
 use hestia_core::{AudioLayout, CodecPreference, DeviceInfo, HestiaClient, StreamSettings, VideoRange};
 use hestia_webtransport::browser_auth::PUBLIC_KEY_LEN;
 use hestia_webtransport::browser_listener::BROWSER_CONTROL_PATH;
-use hestia_webtransport::media::{OPUS_DATAGRAM, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram};
-use hestia_webtransport::{MediaTicket, attach_media};
+use hestia_webtransport::media::{
+    AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
+};
+use hestia_webtransport::{MediaTicket, attach_media, request_keyframe};
 use serde_json::json;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio::time::{MissedTickBehavior, interval_at, timeout};
 use webtransport_control_spike::paired_endpoint::{Result, connect};
 
 const ATTACH_BUDGET: Duration = Duration::from_millis(750);
+const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 const FORMAT: VideoFormat = VideoFormat {
     codec: VideoCodec::H264,
     ten_bit: false,
@@ -46,6 +51,7 @@ impl SampleWindow {
 
 struct Cadence {
     units: u64,
+    bytes: u64,
     first: Option<Instant>,
     last: Option<Instant>,
     gaps: [u64; GAP_BUCKET_LIMIT_MS + 1],
@@ -58,6 +64,7 @@ impl Default for Cadence {
     fn default() -> Self {
         Self {
             units: 0,
+            bytes: 0,
             first: None,
             last: None,
             gaps: [0; GAP_BUCKET_LIMIT_MS + 1],
@@ -69,8 +76,9 @@ impl Default for Cadence {
 }
 
 impl Cadence {
-    fn record(&mut self, observed: Instant) {
+    fn record(&mut self, bytes: usize, observed: Instant) {
         self.units += 1;
+        self.bytes += bytes as u64;
         self.first.get_or_insert(observed);
         if let Some(last) = self.last.replace(observed) {
             let gap = observed.duration_since(last);
@@ -103,6 +111,7 @@ impl Cadence {
         let lead = edges.map(|((start, _), (first, _))| first - start);
         let tail = edges.map(|((_, end), (_, last))| end.saturating_duration_since(last));
         println!("{prefix}_sample_units={}", self.units);
+        println!("{prefix}_sample_bytes={}", self.bytes);
         println!("{prefix}_sample_start_to_first_ms={}", elapsed_ms(lead));
         println!("{prefix}_sample_last_to_end_ms={}", elapsed_ms(tail));
         println!("{prefix}_sample_gap_count={}", self.units.saturating_sub(1));
@@ -140,7 +149,7 @@ impl Track {
         stats.units += 1;
         stats.bytes += bytes as u64;
         if window.is_some_and(|window| window.contains(observed)) {
-            stats.cadence.record(observed);
+            stats.cadence.record(bytes, observed);
         }
     }
 
@@ -218,6 +227,8 @@ struct Mirror {
     ended: bool,
     invalid: u64,
     recovery_windows: u64,
+    keyframe_requests: u64,
+    opus_gaps: u64,
     video_source_us: Option<u64>,
     opus_source_us: Option<u64>,
 }
@@ -228,6 +239,8 @@ impl Mirror {
         println!("webtransport_closed_early={}", self.ended);
         println!("webtransport_invalid_datagrams={}", self.invalid);
         println!("webtransport_video_recovery_windows={}", self.recovery_windows);
+        println!("webtransport_keyframe_requests={}", self.keyframe_requests);
+        println!("webtransport_opus_gap_intervals={}", self.opus_gaps);
         if let Some(timestamp) = self.video_source_us {
             println!("webtransport_video_first_source_us={timestamp}");
         }
@@ -241,6 +254,7 @@ impl Mirror {
     fn record(
         &mut self,
         assembler: &mut VideoFrameAssembler,
+        audio: &mut OpusReorderBuffer,
         datagram: &[u8],
         launch: Instant,
         window: &OnceLock<SampleWindow>,
@@ -258,13 +272,25 @@ impl Mirror {
                 }
                 Err(_) => self.invalid += 1,
             },
-            Some(&OPUS_DATAGRAM) => match parse_opus_datagram(datagram) {
-                Ok((_, timestamp, opus)) => {
-                    self.opus_source_us.get_or_insert(timestamp);
-                    self.opus.record(opus.len(), launch, window);
+            Some(&OPUS_DATAGRAM) => {
+                let inserted = parse_opus_datagram(datagram)
+                    .and_then(|(sequence, timestamp, packet)| audio.insert(sequence, timestamp, packet));
+                if inserted.is_err() {
+                    self.invalid += 1;
+                    return;
                 }
-                Err(_) => self.invalid += 1,
-            },
+                while let Some(interval) = audio.take_next() {
+                    match interval {
+                        AudioPlayout::Opus {
+                            timestamp_us, packet, ..
+                        } => {
+                            self.opus_source_us.get_or_insert(timestamp_us);
+                            self.opus.record(packet.len(), launch, window);
+                        }
+                        AudioPlayout::Gap { .. } => self.opus_gaps += 1,
+                    }
+                }
+            }
             _ => self.invalid += 1,
         }
     }
@@ -297,13 +323,28 @@ async fn observe_mirror(
         },
     };
     stats.attached = Some(launch.elapsed());
-    let mut assembler = VideoFrameAssembler::default();
+    let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
+    let mut audio = OpusReorderBuffer::for_live_stream();
+    // Attach requests the initial keyframe before the periodic retry starts.
+    let mut retry = interval_at(tokio::time::Instant::now() + KEYFRAME_RETRY, KEYFRAME_RETRY);
+    retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut requests = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = &mut stop => break,
+            _ = requests.join_next(), if !requests.is_empty() => {}
+            _ = retry.tick() => {
+                if assembler.needs_keyframe() && requests.is_empty() {
+                    stats.keyframe_requests += 1;
+                    let session = session.clone();
+                    requests.spawn(async move {
+                        let _ = timeout(KEYFRAME_RETRY, request_keyframe(&session)).await;
+                    });
+                }
+            }
             data = session.recv_datagram() => match data {
-                Ok(datagram) => stats.record(&mut assembler, &datagram, launch, &window),
+                Ok(datagram) => stats.record(&mut assembler, &mut audio, &datagram, launch, &window),
                 Err(_) => {
                     stats.ended = true;
                     break;
@@ -311,6 +352,7 @@ async fn observe_mirror(
             },
         }
     }
+    requests.abort_all();
     session.close(0, "media probe complete");
     ("attached", stats)
 }
@@ -583,6 +625,7 @@ mod tests {
         assert_eq!(stats.units, 8);
         assert_eq!(stats.bytes, 80);
         assert_eq!(stats.cadence.units, 4);
+        assert_eq!(stats.cadence.bytes, 40);
         assert_eq!(stats.cadence.first, Some(window.start));
         assert_eq!(stats.cadence.last, Some(launch + Duration::from_millis(266)));
         assert_eq!(stats.cadence.percentile(50), Some(Duration::from_millis(50)));
@@ -592,14 +635,43 @@ mod tests {
     }
 
     #[test]
+    fn native_mirror_counts_video_from_the_first_keyframe_and_reorders_opus() {
+        use hestia_webtransport::media::{frame_datagrams, opus_datagram};
+
+        let mut mirror = Mirror::default();
+        let mut video = VideoFrameAssembler::waiting_for_keyframe();
+        let mut opus = OpusReorderBuffer::for_live_stream();
+        let launch = Instant::now();
+        let window = OnceLock::new();
+        for (sequence, nal) in [(10, 0x41), (11, 0x65), (12, 0x41)] {
+            let frame = [0, 0, 1, nal, 1];
+            let packets = frame_datagrams(sequence, u64::from(sequence) * 1_000, &frame).unwrap();
+            for packet in packets {
+                mirror.record(&mut video, &mut opus, &packet, launch, &window);
+            }
+        }
+        assert_eq!(mirror.video.0.lock().unwrap().units, 2);
+        assert_eq!(mirror.video_source_us, Some(11_000));
+
+        for sequence in [40, 40, 42, 41, 44, 45, 46] {
+            let packet = opus_datagram(sequence, u64::from(sequence) * 1_000, &[1]).unwrap();
+            mirror.record(&mut video, &mut opus, &packet, launch, &window);
+        }
+        assert_eq!(mirror.opus.0.lock().unwrap().units, 6);
+        assert_eq!(mirror.opus_source_us, Some(40_000));
+        assert_eq!(mirror.opus_gaps, 1);
+        assert_eq!(mirror.invalid, 0);
+    }
+
+    #[test]
     fn cadence_handles_empty_samples_and_retains_the_exact_longest_gap() {
         let mut stats = Cadence::default();
         assert_eq!(stats.percentile(95), None);
         let start = Instant::now();
-        stats.record(start);
+        stats.record(3, start);
         assert_eq!(stats.percentile(95), None);
         let longest = Duration::from_micros(1_510_500);
-        stats.record(start + longest);
+        stats.record(7, start + longest);
         assert_eq!(stats.percentile(95), Some(Duration::from_secs(1)));
         assert_eq!(stats.longest, Some(longest));
         assert_eq!(stats.gaps_ge_100_ms, 1);

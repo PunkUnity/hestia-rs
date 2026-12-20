@@ -348,7 +348,11 @@ presentation. The mirror adds a second sender to this run, so its result
 describes parallel delivery.
 
 The `steady_window_ms` sample begins when GameStream connects. The four
-media tracks report units and receive gaps over that same interval.
+media tracks report units, payload bytes, and receive gaps over that same
+interval. The native mirror counts video from a complete keyframe and
+retries a keyframe request while recovery is pending. It reorders Opus
+with the shared live buffer and counts missing intervals reported by
+that buffer.
 `sample_start_to_first_ms` and `sample_last_to_end_ms` show the edges of
 the sample. Gap percentiles round up to 1 ms and use a final bucket for
 1,000 ms and longer. The maximum and counts of gaps at least 50 and 100 ms
