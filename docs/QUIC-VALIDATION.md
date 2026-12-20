@@ -142,6 +142,25 @@ audible playback, and physical presentation need separate validation.
 [Paired native probe](https://github.com/PunkUnity/hestia-rs/pull/7) ·
 [Hermes live fixture](https://github.com/Open-Pantheon/Hermes/pull/278)
 
+#### Verify that live Opus carries a tone
+
+The optional paired decoder probe also checks 48 kHz stereo PCM through
+libopus. It records counts and a nonquiet packet threshold of -80 dBFS.
+The probe never writes or plays the decoded audio.
+
+| Sample | GameStream nonquiet / decoded packets | Native WebTransport nonquiet / decoded packets |
+| --- | ---: | ---: |
+| Prerecorded tone, 101.1 ms simulated RTT | 400 / 400 | 400 / 400 |
+| Packaged Hermes, quiet private PulseAudio sink | 0 / 1,262 | no offer |
+| Packaged Hermes, same sink with a 997 Hz tone | 1,517 / 1,517 | no offer |
+
+Both decoders reported zero Opus errors. The paired simulated sample
+produced 96,000 PCM frames per path. The packaged Hermes runs check
+live host capture over GameStream. The comparison used a disposable
+host and a headless client, so audible playback on an output device
+still needs its own measurement.
+[Native decoder probe](https://github.com/PunkUnity/hestia-rs/pull/7)
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and

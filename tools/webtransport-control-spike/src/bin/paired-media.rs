@@ -1,5 +1,8 @@
 //! Observe the optional Hermes media mirror alongside the same GameStream launch.
 
+#[path = "paired-media/opus_probe.rs"]
+mod opus_probe;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
@@ -26,6 +29,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, timeout};
 use webtransport_control_spike::paired_endpoint::{Result, connect};
+
+use opus_probe::OpusProbe;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -278,14 +283,20 @@ impl SoftwareDecode {
     }
 }
 
-impl AudioSink for CountSink {
-    fn setup(&mut self, _: &AudioFormat) -> std::result::Result<(), String> {
-        Ok(())
+struct AudioProbe {
+    counter: CountSink,
+    decoder: OpusProbe,
+}
+
+impl AudioSink for AudioProbe {
+    fn setup(&mut self, format: &AudioFormat) -> std::result::Result<(), String> {
+        self.decoder.setup(format)
     }
 
     fn submit(&mut self, opus: &[u8]) {
-        if !opus.is_empty() {
-            self.record(opus.len());
+        if !opus.is_empty() && !self.counter.stopped.load(Ordering::Relaxed) {
+            self.counter.record(opus.len());
+            self.decoder.record(opus);
         }
     }
 }
@@ -316,6 +327,7 @@ struct Mirror {
     opus_source_us: Option<u64>,
     decoder: Option<Box<dyn VideoSink>>,
     decoder_keyframe_pending: Arc<AtomicBool>,
+    opus_decoder: OpusProbe,
 }
 
 impl Mirror {
@@ -334,6 +346,9 @@ impl Mirror {
         }
         self.video.print("webtransport_video", steady);
         self.opus.print("webtransport_opus", steady);
+        if let Some(metrics) = self.opus_decoder.metrics() {
+            metrics.print("webtransport_opus");
+        }
     }
 
     fn record(
@@ -387,6 +402,7 @@ impl Mirror {
                         } => {
                             self.opus_source_us.get_or_insert(timestamp_us);
                             self.opus.record(packet.len(), launch, window);
+                            self.opus_decoder.record(&packet);
                         }
                         AudioPlayout::Gap { .. } => self.opus_gaps += 1,
                     }
@@ -405,15 +421,18 @@ async fn observe_mirror(
     mut stop: oneshot::Receiver<()>,
     mut decoder: Option<Box<dyn VideoSink>>,
 ) -> (&'static str, Mirror) {
+    let mut stats = Mirror {
+        opus_decoder: OpusProbe::new(decoder.is_some()),
+        ..Mirror::default()
+    };
     let Some(offer) = offer else {
-        return ("no offer", Mirror::default());
+        return ("no offer", stats);
     };
     let attach = async {
         let session = connect(&client, offer.endpoint).await?;
         let accepted = attach_media(&session, MediaTicket::from_bytes(offer.ticket)).await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(accepted.then_some(session))
     };
-    let mut stats = Mirror::default();
     let session = tokio::select! {
         biased;
         _ = &mut stop => return ("observation ended during attach", stats),
@@ -434,6 +453,10 @@ async fn observe_mirror(
         }
     }
     stats.decoder = decoder;
+    if let Err(error) = stats.opus_decoder.setup(&AudioFormat::stereo()) {
+        eprintln!("WebTransport Opus decoder setup: {error}");
+        return ("decoder setup failed", stats);
+    }
     let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
     let mut audio = OpusReorderBuffer::for_live_stream();
     // Attach requests the initial keyframe before the periodic retry starts.
@@ -604,11 +627,16 @@ fn main() -> Result<()> {
         },
         decoder: game_decode.sink,
     };
-    let audio_sink = CountSink {
-        stats: opus.clone(),
-        launch,
-        stopped: stopped.clone(),
-        window: window.clone(),
+    let opus_decoder = OpusProbe::new(video_sink.decoder.is_some());
+    let opus_metrics = opus_decoder.metrics();
+    let audio_sink = AudioProbe {
+        counter: CountSink {
+            stats: opus.clone(),
+            launch,
+            stopped: stopped.clone(),
+            window: window.clone(),
+        },
+        decoder: opus_decoder,
     };
 
     tokio::runtime::Builder::new_current_thread()
@@ -677,6 +705,9 @@ fn main() -> Result<()> {
             opus.print("gamestream_opus", steady);
             let game = game?;
             tokio::task::spawn_blocking(move || game.stop()).await?;
+            if let Some(metrics) = opus_metrics {
+                metrics.print("gamestream_opus");
+            }
             if let Some(report) = game_decode.report {
                 report("gamestream_video");
             }
