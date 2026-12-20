@@ -464,3 +464,17 @@ The queue average and maximum cover admission to the start of submission. The
 submission average and maximum cover packetization through the final datagram's
 admission to Quinn. Both sets of timings use microseconds and cover complete
 units. Compare these with the receiver and playout timings from the same run.
+
+### Browser fallback during a paired probe
+
+When the paired launch returns a `websocket_url`, the browser starts QUIC
+first and starts the separate, browser-trusted WSS endpoint 150 ms later
+if needed. Only the session that becomes ready first receives the key
+proof and launch ticket. A denied proof or claim ends that attempt. The
+report records the selected transport in `browser_transport`.
+
+The WSS path delivers ordered H.264 and Opus streams to the same playout
+callbacks. Controller input uses the QUIC path. Neither endpoint requires
+a change to the browser's certificate trust settings beyond trusting the
+configured WSS TLS identity. The probe only uses the WSS URL supplied in
+its paired launch offer.

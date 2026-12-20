@@ -21,6 +21,11 @@ PAGE = b"""<!doctype html>
 <pre>Connecting to the local probe</pre>
 <script type="module" src="/paired.mjs"></script>
 """
+TRANSPORT_MODULES = {
+    "/transport-race.mjs", "/reliable-media.mjs",
+    "/webtransport-ws/index.js", "/webtransport-ws/frame.js",
+    "/webtransport-ws/session.js", "/webtransport-ws/stream.js", "/webtransport-ws/varint.js",
+}
 PLAYOUT_MODULES = {
     "/paired-playout.mjs", "/playout.mjs", "/realtime.mjs", "/realtime-video.mjs",
     "/video-worker.mjs", "/worker-playout.mjs", "/realtime-audio-worklet.mjs",
@@ -119,7 +124,8 @@ def run(args):
                 return
             if self.path == "/":
                 self.reply(200, PAGE, "text/html; charset=utf-8")
-            elif self.path == "/paired.mjs" or (args.playout and self.path in PLAYOUT_MODULES):
+            elif (self.path == "/paired.mjs" or self.path in TRANSPORT_MODULES
+                  or (args.playout and self.path in PLAYOUT_MODULES)):
                 self.reply(200, (browser_dir / self.path[1:]).read_bytes(), "text/javascript")
             elif args.gamepad and self.path == "/gamepad.mjs":
                 self.reply(200, (browser_dir / "gamepad.mjs").read_bytes(), "text/javascript")

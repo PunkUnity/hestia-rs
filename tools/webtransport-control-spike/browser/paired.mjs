@@ -1,5 +1,9 @@
 // Loopback probe for the browser handoff returned by an authorized paired launch.
 
+import { connectBrowserTransport } from "./transport-race.mjs";
+import { receiveReliableMedia } from "./reliable-media.mjs";
+import WebTransportWs from "./webtransport-ws/index.js";
+
 const capability = location.hash.slice(1);
 history.replaceState(null, "", "/");
 const keyAlgorithm = { name: "ECDSA", namedCurve: "P-256" };
@@ -49,6 +53,20 @@ function bytes(hex, length) {
     return Uint8Array.from(hex.match(/../g), octet => parseInt(octet, 16));
 }
 
+function websocketEndpoint(value) {
+    if (typeof value !== "string") return undefined;
+    let endpoint;
+    try {
+        endpoint = new URL(value);
+    } catch {
+        return undefined;
+    }
+    if (endpoint.protocol !== "wss:" || !endpoint.hostname || endpoint.username || endpoint.password
+        || endpoint.pathname !== "/hestia/browser/control" || endpoint.search || endpoint.hash
+        || endpoint.port === "0") return undefined;
+    return endpoint.href;
+}
+
 async function run() {
     if (!capability) throw new Error("Open this page through the paired browser probe");
     const config = await post("/config", "probe");
@@ -61,6 +79,8 @@ async function run() {
     await init();
     const { browser_offer: offer } = await post("/offer", keyHex);
     if (!offer) return { browser_media_status: "no offer" };
+    const certificatePin = bytes(offer.certificate_sha256, 32);
+    const ticket = bytes(offer.ticket, 16);
 
     const stats = {
         browser_media_status: "attach timeout",
@@ -105,38 +125,62 @@ async function run() {
     const started = performance.now();
     const stop = Promise.withResolvers();
     const timeout = setTimeout(stop.resolve, config.seconds * 1000 + 4000);
+    const sign = async challenge => new Uint8Array(await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" }, identity.privateKey, challenge,
+    ));
+    const onReady = () => {
+        stats.browser_media_status = "attached";
+        stats.attach_ms = performance.now() - started;
+        if (gamepad) {
+            stats.gamepad.status = stats.browser_transport === "websocket"
+                ? "requires WebTransport"
+                : "awaiting host approval";
+        }
+    };
+    const onVideo = (sequence, timestamp, payload, keyframe) => {
+        record(stats.video, sequence, timestamp, payload);
+        schedule("video", sequence, timestamp, payload, keyframe);
+    };
+    const onAudio = (sequence, timestamp, payload) => {
+        if (payload) {
+            record(stats.opus, sequence, timestamp, payload);
+            schedule("audio", timestamp, payload);
+        } else {
+            stats.opus.gaps++;
+        }
+    };
+    let selected;
     try {
-        await browser_receive_media(
-            offer.endpoint, bytes(offer.certificate_sha256, 32), publicKey,
-            async challenge => new Uint8Array(await crypto.subtle.sign(
-                { name: "ECDSA", hash: "SHA-256" }, identity.privateKey, challenge,
-            )),
-            bytes(offer.ticket, 16),
-            () => {
-                stats.browser_media_status = "attached";
-                stats.attach_ms = performance.now() - started;
-                if (gamepad) stats.gamepad.status = "awaiting host approval";
-            },
-            (sequence, timestamp, payload, keyframe) => {
-                record(stats.video, sequence, timestamp, payload);
-                schedule("video", sequence, timestamp, payload, keyframe);
-            },
-            (sequence, timestamp, payload) => {
-                if (payload) {
-                    record(stats.opus, sequence, timestamp, payload);
-                    schedule("audio", timestamp, payload);
-                } else {
-                    stats.opus.gaps++;
-                }
-            },
-            stop.promise,
-            gamepad?.callback,
-        );
+        const websocket = websocketEndpoint(offer.websocket_url);
+        if (websocket) {
+            selected = await connectBrowserTransport({
+                quic: globalThis.WebTransport && (() => new WebTransport(offer.endpoint, {
+                    serverCertificateHashes: [{ algorithm: "sha-256", value: certificatePin }],
+                })),
+                websocket: () => new WebTransportWs(websocket, { protocols: ["hestia-v2"] }),
+                fallbackDelayMs: 150,
+                timeoutMs: 5000,
+            });
+        }
+        stats.browser_transport = selected?.kind ?? "quic";
+        if (selected?.kind === "websocket") {
+            await receiveReliableMedia(selected.transport, {
+                publicKey, certificatePin, sign, ticket, onReady, onVideo, onAudio,
+                onAudioGap: missing => { stats.opus.gaps += missing; },
+                stop: stop.promise,
+            });
+        } else {
+            await browser_receive_media(
+                offer.endpoint, certificatePin, publicKey, sign, ticket, onReady,
+                onVideo, onAudio, stop.promise, gamepad?.callback, selected?.transport,
+            );
+        }
     } catch (error) {
         stats.browser_media_status = stats.attach_ms === null ? "unavailable" : "stream closed";
         stats.browser_media_error = String(error);
     } finally {
         clearTimeout(timeout);
+        try { selected?.transport.close(); } catch { /* The transport may already be closed. */ }
         gamepad?.close();
     }
     if (playout) {

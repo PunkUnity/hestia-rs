@@ -383,3 +383,31 @@ HTTPS and the existing HTTP/1.1 reuse checks. The existing Chromium
 fallback fixture and the linked Hermes startup fixture exercise the
 transport separately. Motions and audio from a live paired game over the
 two advertised endpoints still require end-to-end validation.
+
+### Paired browser probe over separate endpoints
+
+The browser probe now reads the WSS address from the paired launch offer.
+It begins QUIC first and opens WSS after 150 ms if needed. Only the
+session that becomes ready first receives the key proof and ticket.
+The QUIC path reuses the selected browser connection in Rust. The WSS
+path feeds its reliable H.264 and Opus tracks into the same playout.
+
+Eight Chromium trials exercised the actual paired browser page and WASM
+bindings across an isolated TUN link with about 100 ms RTT. A mock paired
+launch supplied a ticket from the real Rust host and C++ media fixture.
+The fixture played 120 prerecorded pictures and 100 Opus packets over
+separate UDP and TCP ports.
+
+| Case | Trials | Transport | Decoded pictures | Decoded Opus packets |
+| --- | ---: | --- | --- | --- |
+| Both endpoints, UDP available | 2 | QUIC | 102–120 | 94–100 |
+| QUIC-only offer | 1 | QUIC | 102 | 94 |
+| Both endpoints, UDP blocked | 3 | WebSocket | 92–120 | 100 |
+| UDP blocked, untrusted WSS certificate | 1 | none | 0 | 0 |
+| UDP blocked, wrong QUIC certificate pin in the offer | 1 | WebSocket, proof denied | 0 | 0 |
+
+The three WSS trials attached in 850–926 ms from the start of browser
+transport selection. Two decoded every picture. All six media trials
+released all 220 C++ buffers. The browser saw the same QUIC shortfall
+with and without the fallback race. The fixture is still short of an
+end-to-end comparison against a live paired GameStream launch and capture.

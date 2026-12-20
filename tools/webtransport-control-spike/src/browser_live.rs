@@ -28,6 +28,8 @@ const KEYFRAME_RETRY_MS: f64 = 500.0;
 /// Claim a ticket from the paired launch and deliver live encoded media to JS.
 /// The callbacks receive transport sequence numbers and source timestamps.
 /// Resolve stop to cancel reception and close any established session.
+/// A preconnected transport is the native WebTransport chosen by the browser
+/// readiness race. It can be omitted by callers without a fallback route.
 /// When supplied, gamepad receives status strings and is called without
 /// arguments to await each state. Null disconnects and undefined finishes.
 #[wasm_bindgen]
@@ -42,6 +44,7 @@ pub async fn browser_receive_media(
     on_audio: Function,
     stop: Promise,
     gamepad: Option<Function>,
+    transport: Option<web_sys::WebTransport>,
 ) -> Result<(), JsValue> {
     let certificate_hash: [u8; CERTIFICATE_HASH_LEN] = certificate_hash
         .try_into()
@@ -52,7 +55,10 @@ pub async fn browser_receive_media(
 
     let stop = JsFuture::from(stop).fuse();
     pin_mut!(stop);
-    let session = {
+    let session = if let Some(transport) = transport {
+        let url = url::Url::parse(&endpoint).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        web_transport::Session::from(web_transport::wasm::Session::new(transport, url))
+    } else {
         let connect = connect_browser(&endpoint, &certificate_hash).fuse();
         pin_mut!(connect);
         select_biased! {
