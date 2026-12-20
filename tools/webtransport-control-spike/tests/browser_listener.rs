@@ -37,6 +37,9 @@ use web_transport::quinn::{
     proto::ConnectRequest,
 };
 
+#[path = "support/udp_delay.rs"]
+mod udp_delay;
+
 const ORIGIN_URL: &str = "https://client.example";
 const PIN_LEN: usize = CERTIFICATE_HASH_LEN;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -636,11 +639,17 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
     const UPDATE_PERIOD: Duration = Duration::from_micros(8_333);
     const UPDATES: i16 = 120;
 
-    async fn sample(with_media: bool) -> Result<()> {
+    async fn sample(with_media: bool, delay: Duration) -> Result<()> {
         let key = browser_key();
         let key_bytes = key.public_key().as_ref().try_into()?;
         let listener = bind((Ipv4Addr::LOCALHOST, 0).into())?;
-        let request = request(listener.local_addr()?, ORIGIN_URL);
+        let local = listener.local_addr()?;
+        let relay = if delay.is_zero() {
+            None
+        } else {
+            Some(udp_delay::Relay::start(local, delay).await?)
+        };
+        let request = request(relay.as_ref().map_or(local, |relay| relay.endpoint), ORIGIN_URL);
         let pin = listener.certificate_hash();
         let (ticket, source) = listener.media_offers().prepare_browser(&key_bytes)?;
         let mut input = source.enable_gamepad().ok_or("controller queue is unavailable")?;
@@ -750,9 +759,11 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
             assert!(video_datagrams > 0 && opus_datagrams > 0);
         }
         delays.sort_unstable();
+        assert!(delays[0] >= delay);
         let ms = |p: usize| delays[(p * delays.len()).div_ceil(100) - 1].as_secs_f64() * 1_000.0;
         println!(
-            "media={with_media} updates={} video_datagrams={video_datagrams} opus_datagrams={opus_datagrams} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+            "one_way_ms={} media={with_media} updates={} video_datagrams={video_datagrams} opus_datagrams={opus_datagrams} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+            delay.as_millis(),
             delays.len(),
             ms(50),
             ms(95),
@@ -763,10 +774,15 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
         session.close(0, "timing sample complete");
         let _ = stop.send(());
         server.await?;
+        if let Some(relay) = relay {
+            relay.finish().await?;
+        }
         Ok(())
     }
 
-    sample(false).await?;
-    sample(true).await?;
+    for delay in [Duration::ZERO, Duration::from_millis(50)] {
+        timeout(Duration::from_secs(10), sample(false, delay)).await??;
+        timeout(Duration::from_secs(10), sample(true, delay)).await??;
+    }
     Ok(())
 }
