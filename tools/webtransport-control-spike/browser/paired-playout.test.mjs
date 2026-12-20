@@ -65,3 +65,31 @@ test("skips expired Opus and schedules decoded blocks at their source times", as
         await playout.close();
     }
 });
+
+test("rejects and releases the test sink when Web Audio stays suspended", async t => {
+    let stopped = false;
+    let closed = false;
+    class SuspendedAudioContext {
+        resume() { return new Promise(() => {}); }
+        createMediaStreamDestination() {
+            return { stream: { getTracks: () => [{ stop() { stopped = true; } }] } };
+        }
+        async close() { closed = true; }
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
+    Object.defineProperty(globalThis, "AudioContext", {
+        value: SuspendedAudioContext,
+        configurable: true,
+    });
+    t.after(() => {
+        if (descriptor) Object.defineProperty(globalThis, "AudioContext", descriptor);
+        else delete globalThis.AudioContext;
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const playout = createPairedPlayout({ getContext: () => ({}) }, false, true);
+    const rejected = assert.rejects(playout, /Web Audio did not start/);
+    t.mock.timers.tick(5000);
+    await rejected;
+    assert.equal(stopped, true);
+    assert.equal(closed, true);
+});

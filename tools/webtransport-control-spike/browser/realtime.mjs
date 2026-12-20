@@ -1,6 +1,7 @@
 import { createRealtimeVideo } from "./realtime-video.mjs";
 
 const START_BUFFER_SECONDS = 0.25;
+const AUDIO_START_TIMEOUT_MS = 5000;
 
 export async function createRealtimeProbe(draw, audioWorklet = false) {
     const context = new AudioContext({ sampleRate: 48_000, sinkId: { type: "none" } });
@@ -17,11 +18,23 @@ export async function createRealtimeProbe(draw, audioWorklet = false) {
     try {
         if (context.sinkId?.type !== "none") capture = context.createMediaStreamDestination();
         output = capture ?? context.destination;
+        let timer;
+        try {
+            await Promise.race([
+                context.resume(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(
+                        "Web Audio did not start. Check browser autoplay and the audio backend.",
+                    )), AUDIO_START_TIMEOUT_MS);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
         if (audioWorklet) {
             const { createAudioWorkletOutput } = await import("./realtime-audio-worklet.mjs");
             worklet = await createAudioWorkletOutput(context, output);
         }
-        await context.resume();
     } catch (error) {
         await closeAudio();
         throw error;

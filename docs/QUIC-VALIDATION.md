@@ -1141,3 +1141,7 @@ scheduled a median of 9 audio blocks despite receiving a median of 374
 encoded packets. A matched performance comparison needs separately
 provisioned sender and client machines with sustained motion. Safari and
 physical display and audio timing remain unmeasured.
+
+With the private null sink unavailable, Firefox's AudioContext stayed
+suspended. The bounded startup returned an actionable playout error and
+the same WSS run still reported 120 H.264 units and 399 Opus packets.

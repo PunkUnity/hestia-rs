@@ -498,6 +498,8 @@ For example, set `user_pref("media.autoplay.default", 0);` in the test profile's
 The loopback check used a private PulseAudio null sink. The probe reports its
 audio route as `"MediaStream"` on Firefox or `"silent sink"` on Chromium.
 The MediaStream destination keeps the probe's PCM in the browser.
+If Web Audio stays suspended, the sample reports a playout error and
+still collects encoded transport metrics.
 
 The driver asks the paired Hestia client to launch or resume a 1080p60
 H.264 SDR stereo session. It reads the first JSON record from the local
