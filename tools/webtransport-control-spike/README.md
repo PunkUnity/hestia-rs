@@ -409,6 +409,11 @@ timestamp comes from the receiver before the control thread sends the request. T
 first-packet-to-submission measure is available even when a keyframe was
 already in flight.
 
+For paired native A/B runs, add `--no-video-repair` to send the original
+media claim. Use the same host, video settings and link profile for both
+runs. The report includes the configured repair request and the receiver's
+count of reconstructed fragments.
+
 For a paired loopback fixture, add `--interrupt-webtransport-ms 1200` to
 `--failover`. An unprivileged UDP relay starts dropping packets in both
 directions 500 ms after the probe starts decoding both mirror tracks. The

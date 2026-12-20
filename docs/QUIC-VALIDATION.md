@@ -398,6 +398,39 @@ The repair run drew 98 of 120 pictures and missed 298 audio scheduling
 deadlines. Presentation, audio continuity and the cost of repair on
 shaped and physical networks remain to be measured.
 
+#### Video repair on a shaped link
+
+A paired replay sent two-second, 60 fps H.264 clips and 5 ms stereo Opus
+through both routes. The isolated relay used 100 ms configured RTT, a
+40 Mbps host downlink and a 40 ms queue. A seeded loss profile applied a
+2% probability of erasing host-to-client QUIC UDP packets after media
+started. GameStream shared the shaped link. Each setting used two fresh
+launches. Actual mean RTT ranged from 100.7 to 119.3 ms and the downlink
+queue dropped zero packets.
+
+| Clip | QUIC loss | Complete WebTransport video units, original claim | Complete units, repair requested | Reconstructed fragments, repair requested |
+| --- | ---: | ---: | ---: | ---: |
+| 640×360 | 0% | 120, 120 | 120, 120 | 0, 0 |
+| 640×360 | 2% | 9, 0 | 38, 38 | 12, 6 |
+| 1280×720 | 0% | 73, 94 | 0, 53 | 0, 0 |
+| 1280×720 | 2% | 0, 10 | 14, 40 | 8, 12 |
+
+The 640×360 intact runs sent a mean of 1.13 MB of host QUIC IP traffic
+with the original claim and 1.27 MB with repair, a 12.2% increase.
+Packetizing the full source clip with every repair shard would add
+13.6% to video datagram bytes at 640×360 and 15.7% at 1280×720.
+Those percentages include Hestia media headers and parity padding.
+
+One 1280×720 intact run with repair timed out before attaching.
+The 640×360 lossy runs with repair had p95 complete-picture arrival
+gaps of 202 and 206 ms. The original-claim lossy runs delivered one
+short sample with a 1,000 ms histogram ceiling and one sample with
+no complete picture. The software decoder recorded backlog drops in
+every run. A repeat with the probe's `--no-video-repair` flag assembled
+7 pictures with the original claim and 43 with repair requested. Both
+runs decoded 20 pictures after including GameStream fallback.
+End-to-end playback latency and cadence remain open on physical hosts.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
