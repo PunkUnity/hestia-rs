@@ -416,6 +416,13 @@ existing GameStream session continues directly to the host. The report
 includes relayed packets dropped during the interruption and packets
 forwarded after the interval. The option requires a loopback media offer.
 
+With a loopback offer, use `--failover --rebind-webtransport` to change the
+relay's host-facing UDP port 500 ms after both tracks start. The client
+keeps its original session and the GameStream route remains direct. The
+report includes both port numbers, packets the host sent to the new port,
+and the amount of video and Opus received before and after the change.
+The rebinding and interruption options are mutually exclusive.
+
 ## Receive a browser-owned media offer
 
 The WASM export `browser_receive_media` accepts the browser endpoint, certificate
