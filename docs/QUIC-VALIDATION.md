@@ -93,6 +93,31 @@ first-picture values describe delivery from a shared start. Independent
 startup measurements, deployed Hermes capture, and playback on real LAN and
 internet paths remain open.
 
+#### Native software decode
+
+A follow-up sent the same clip into Hestia's decode worker and OpenH264
+decoder on each receive path. Each of the six paired runs produced 120
+320×180 CPU pictures per transport with zero decoder errors or drops.
+The ordered RGBA pixel digests matched across transports and runs. With
+the WebTransport endpoint unreachable, GameStream produced the same
+120 pictures in all three runs. It also received all 400 coded Opus
+packets in every run.
+
+| Profile | Measured RTT | GameStream submit-to-picture p95 | WebTransport submit-to-picture p95 | GameStream / WebTransport picture gap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| LAN delay | 3.5 ms | 4.8 ms | 4.6 ms | 22 / 23 ms |
+| WAN delay | 101.2 ms | 5.1 ms | 4.9 ms | 27 / 25 ms |
+| WAN delay, endpoint unreachable | 105.3 ms | 2.9 ms | Unavailable | 24 ms / unavailable |
+
+The timings are medians of three runs' p95 values. Both receivers stamp
+a complete access unit just before it enters the decode queue. The
+measurement ends after software decoding and RGBA conversion. The test
+used compiler optimization for the decode path and built OpenH264
+without x86 SIMD. An earlier unoptimized smoke run recorded queue
+drops on both receivers while the host, link relay and decoders shared
+the same machine. GPU presentation, sound playback and live capture
+remain outside these measurements.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
