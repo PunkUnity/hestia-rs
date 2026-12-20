@@ -118,6 +118,30 @@ drops on both receivers while the host, link relay and decoders shared
 the same machine. GPU presentation, sound playback and live capture
 remain outside these measurements.
 
+#### Optional paired probe decode
+
+The paired-media tool can feed both native video paths into Hestia's OpenH264
+workers with the `software-decode` feature. The verification run optimized the
+decoder and colour-conversion packages. It reports codec and colour-conversion
+timings separately and uses a headless presenter. Opus results still measure
+packet delivery.
+
+| Sample | Mean RTT | GameStream decoded | Native WebTransport decoded |
+| --- | ---: | ---: | ---: |
+| Prerecorded 320×180, LAN-like delay | 5.0 ms | 120 / 120 | 120 / 120 |
+| Prerecorded 320×180, WAN-like delay | 101.0 ms | 120 / 120 | 120 / 120 |
+| Prerecorded 320×180, UDP unavailable | 113.1 ms | 120 / 120 | no attachment |
+| Live 1080p X11, packaged Hermes with mirror disabled | local | 131 / 131 received | no offer |
+
+Neither decoder reported an error or a backlog drop in those samples. The
+live fallback observed eight seconds of the headless app. Its GameStream
+codec latency was 19.25 ms at p50 and 61.75 ms at p95. These runs verify
+live decoding on the fallback and decoding over both transports on the
+simulated link. Sustained 1080p60 gameplay, enabled-host native decoding,
+audible playback, and physical presentation need separate validation.
+[Paired native probe](https://github.com/PunkUnity/hestia-rs/pull/7) ·
+[Hermes live fixture](https://github.com/Open-Pantheon/Hermes/pull/278)
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
