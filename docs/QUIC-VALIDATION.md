@@ -161,6 +161,33 @@ host and a headless client, so audible playback on an output device
 still needs its own measurement.
 [Native decoder probe](https://github.com/PunkUnity/hestia-rs/pull/7)
 
+#### Interruption after both native transports attach
+
+The paired probe decoded the same prerecorded 320×180 H.264 and five-millisecond
+Opus on both paths. A two-namespace link dropped packets to and from the
+fixture's WebTransport UDP port starting 500 ms after the first GameStream
+media traffic. The other ports stayed available. Each row is three runs over
+the shaped link, with a two-second clip and a shared four-second observation
+window.
+
+| WebTransport route | Median RTT | WebTransport decoded pictures / Opus packets | Median largest WebTransport receive gap, video / Opus |
+| --- | ---: | ---: | ---: |
+| No interruption | 101.4 ms | 120 / 400 | 63 / 63 ms |
+| 350 ms interruption | 101.7 ms | 89–90 / 366–381 | 834 / 579 ms |
+| 350 ms interruption | 3.6 ms | 67–90 / 365–378 | 529 / 375 ms |
+| Interruption through the end of the clip | 100.9 ms | 30–31 / 88–101 | Terminal gap |
+
+GameStream decoded all 120 pictures and 400 Opus packets in all 12 runs.
+During the sustained interruption, WebTransport continued to report an
+attached session. Its last video and audio arrived a median of 1.52 s and
+1.61 s before the corresponding GameStream tracks ended. This case needs the
+tail measurement because intervals between consecutive arrivals cover only
+the part before the route was cut. The probe kept both receivers active
+throughout the launch. Switching a single presentation pipeline and timing
+recovery on a physical device remain separate validation steps.
+
+[Native paired probe](https://github.com/PunkUnity/hestia-rs/pull/7)
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
