@@ -14,10 +14,11 @@ use hestia_core::stream::{
     AudioFormat, AudioSink, EncodedFrame, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink,
 };
 use hestia_webtransport::media::{
-    AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
+    AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VIDEO_REPAIR_DATAGRAM, VideoFrameAssembler,
+    parse_opus_datagram,
 };
 use hestia_webtransport::native::{KeyframeRequests, connect_paired};
-use hestia_webtransport::{MediaTicket, attach_media};
+use hestia_webtransport::{MediaTicket, attach_media_with_video_repair};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -40,6 +41,7 @@ struct RoutedVideo {
     sink: Box<dyn VideoSink>,
     route: VideoRoute,
     mirror_frames: u32,
+    repaired_fragments: u64,
     game_frames: u32,
     first_submit: Option<Instant>,
     game_handoff: Option<Instant>,
@@ -235,6 +237,7 @@ impl MirrorPlayback {
             sink,
             route: VideoRoute::new(true),
             mirror_frames: 0,
+            repaired_fragments: 0,
             game_frames: 0,
             first_submit: None,
             game_handoff: None,
@@ -308,6 +311,11 @@ impl MirrorPlayback {
     pub(super) fn record(&self, report: &mut StreamReport, startup: Instant) {
         let video = lock(&self.video);
         report.field("Media route", "WebTransport pictures submitted", video.mirror_frames);
+        report.field(
+            "Media route",
+            "WebTransport video fragments repaired",
+            video.repaired_fragments,
+        );
         report.field("Media route", "GameStream pictures submitted", video.game_frames);
         if let Some(first) = video.first_submit {
             report.field(
@@ -388,7 +396,7 @@ async fn receive(
     }
     if !timeout(
         ATTACH_TIMEOUT,
-        attach_media(&session, MediaTicket::from_bytes(offer.ticket)),
+        attach_media_with_video_repair(&session, MediaTicket::from_bytes(offer.ticket)),
     )
     .await??
     {
@@ -399,6 +407,7 @@ async fn receive(
     let mut opus = OpusReorderBuffer::for_live_stream();
     let mut keyframes = KeyframeRequests::after_attach();
     let mut decoder_needs_keyframe = false;
+    let mut reported_repairs = 0;
     loop {
         let (closed, game_video) = {
             let video = lock(video);
@@ -432,8 +441,15 @@ async fn receive(
                     }
                     continue;
                 }
-                if packet.first() != Some(&VIDEO_DATAGRAM) || assembler.insert_recovering(&packet).is_err() {
+                if !matches!(packet.first(), Some(&VIDEO_DATAGRAM | &VIDEO_REPAIR_DATAGRAM))
+                    || assembler.insert_recovering(&packet).is_err()
+                {
                     continue;
+                }
+                let repaired = assembler.repaired_fragments();
+                if repaired != reported_repairs {
+                    lock(video).repaired_fragments = repaired;
+                    reported_repairs = repaired;
                 }
                 let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, VideoCodec::H264);
                 while let Some(picture) = assembler.take_next_recovering(keyframe) {

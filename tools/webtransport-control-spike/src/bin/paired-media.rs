@@ -27,10 +27,11 @@ use hestia_core::{AudioLayout, CodecPreference, DeviceInfo, HestiaClient, Stream
 use hestia_webtransport::browser_auth::PUBLIC_KEY_LEN;
 use hestia_webtransport::browser_listener::BROWSER_CONTROL_PATH;
 use hestia_webtransport::media::{
-    AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
+    AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VIDEO_REPAIR_DATAGRAM, VideoFrameAssembler,
+    parse_opus_datagram,
 };
 use hestia_webtransport::native::KeyframeRequests;
-use hestia_webtransport::{MediaTicket, attach_media};
+use hestia_webtransport::{MediaTicket, attach_media_with_video_repair};
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 use webtransport_control_spike::paired_endpoint::{Result, connect};
@@ -345,6 +346,7 @@ struct Mirror {
     ended: bool,
     invalid: u64,
     recovery_windows: u64,
+    repaired_fragments: u64,
     keyframe_requests: u64,
     opus_gaps: u64,
     video_source_us: Option<u64>,
@@ -363,6 +365,7 @@ impl Mirror {
         println!("webtransport_closed_early={}", self.ended);
         println!("webtransport_invalid_datagrams={}", self.invalid);
         println!("webtransport_video_recovery_windows={}", self.recovery_windows);
+        println!("webtransport_video_repaired_fragments={}", self.repaired_fragments);
         println!("webtransport_keyframe_requests={}", self.keyframe_requests);
         println!("webtransport_opus_gap_intervals={}", self.opus_gaps);
         if let Some(timestamp) = self.video_source_us {
@@ -396,9 +399,10 @@ impl Mirror {
         window: &OnceLock<SampleWindow>,
     ) {
         match datagram.first() {
-            Some(&VIDEO_DATAGRAM) => match assembler.insert_recovering(datagram) {
+            Some(&VIDEO_DATAGRAM | &VIDEO_REPAIR_DATAGRAM) => match assembler.insert_recovering(datagram) {
                 Ok(new_gap) => {
                     self.recovery_windows += u64::from(new_gap);
+                    self.repaired_fragments = assembler.repaired_fragments();
                     while let Some(frame) = assembler.take_next_recovering(|bytes| {
                         hestia_core::stream::video::is_keyframe_bitstream(bytes, FORMAT.codec)
                     }) {
@@ -494,7 +498,7 @@ async fn observe_mirror(
     let endpoint = relay.as_ref().map_or(offer.endpoint, Relay::endpoint);
     let attach = async {
         let session = connect(&client, endpoint).await?;
-        let accepted = attach_media(&session, MediaTicket::from_bytes(offer.ticket)).await?;
+        let accepted = attach_media_with_video_repair(&session, MediaTicket::from_bytes(offer.ticket)).await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(accepted.then_some(session))
     };
     let session = tokio::select! {

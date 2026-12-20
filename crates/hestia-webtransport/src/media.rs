@@ -500,6 +500,46 @@ mod tests {
     }
 
     #[test]
+    fn video_repair_recovers_one_missing_fragment_per_group_including_the_tail() {
+        let picture: Vec<u8> = (0..REPAIR_GROUP_BYTES + FRAGMENT_BYTES + 13)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let packets: Vec<_> = frame_datagrams_with_repair(0, 123, &picture).unwrap().collect();
+        let mut assembler = VideoFrameAssembler::default();
+        let last_data = packets.iter().rposition(|packet| packet[0] == VIDEO_DATAGRAM).unwrap();
+        for (index, packet) in packets.iter().enumerate().rev() {
+            if index != 0 && index != last_data {
+                assembler.insert(packet).unwrap();
+            }
+        }
+        assert_eq!(assembler.repaired_fragments(), 2);
+        assert_eq!(
+            assembler.take_next(),
+            Some(VideoFrame {
+                number: 0,
+                timestamp_us: 123,
+                bytes: picture
+            })
+        );
+    }
+
+    #[test]
+    fn video_repair_waits_for_original_data_when_two_fragments_in_a_group_are_missing() {
+        let picture: Vec<u8> = (0..3 * FRAGMENT_BYTES).map(|index| (index % 251) as u8).collect();
+        let packets: Vec<_> = frame_datagrams_with_repair(0, 0, &picture).unwrap().collect();
+        let mut assembler = VideoFrameAssembler::default();
+        for packet in packets.iter().skip(2) {
+            assembler.insert(packet).unwrap();
+        }
+        assert!(assembler.take_next().is_none());
+        assert_eq!(assembler.repaired_fragments(), 0);
+
+        assembler.insert(&packets[0]).unwrap();
+        assert_eq!(assembler.repaired_fragments(), 1);
+        assert_eq!(assembler.take_next().unwrap().bytes, picture);
+    }
+
+    #[test]
     fn live_opus_anchors_at_join_and_reanchors_after_a_large_gap() {
         let mut receiver = OpusReorderBuffer::for_live_stream();
         assert!(!receiver.insert(500, 2_500_000, &[4]).unwrap());

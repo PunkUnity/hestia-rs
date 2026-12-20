@@ -371,6 +371,24 @@ recorded zero errors on both tracks. This exercises a port change while
 media is flowing on localhost. Changes between physical networks remain
 to be tested.
 
+#### Negotiated video fragment repair
+
+The opt-in native media paths and the browser WebTransport receiver ask the
+host to add one best-effort repair shard per group of two to eight video
+fragments. The receiver can rebuild one missing fragment per group. When
+an older listener reports the request is unsupported, the receiver
+retries the original media claim with the same ticket. The native probe
+and the CLI stream report count repaired fragments.
+
+In the paired QUIC integration test, the host submitted a 5,000-byte
+video unit through its encoder ABI. The test discarded one received
+data fragment and verified byte-for-byte reconstruction at the receiver.
+Library tests cover reordering, a short final fragment and two erasures
+in one group. A separate legacy fixture accepted the fallback claim.
+The opt-in CLI replay decoded 115 pictures from WebTransport with zero
+decode errors and no injected packet loss. Repair bandwidth and playback
+benefit on shaped and physical networks remain to be measured.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and

@@ -7,9 +7,9 @@ use futures_util::{FutureExt, pin_mut, select_biased};
 use hestia_webtransport::browser_auth::CERTIFICATE_HASH_LEN;
 use hestia_webtransport::gamepad::{GamepadState, open_gamepad};
 use hestia_webtransport::media::{
-    OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
+    OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VIDEO_REPAIR_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
 };
-use hestia_webtransport::{MEDIA_TICKET_BYTES, MediaTicket, attach_media, request_keyframe};
+use hestia_webtransport::{MEDIA_TICKET_BYTES, MediaTicket, attach_media_with_video_repair, request_keyframe};
 use js_sys::{Function, Int32Array, Promise};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -63,7 +63,7 @@ pub async fn browser_receive_media(
     let result = {
         let receive = async {
             sign_challenge(&session, &sign, public_key, &certificate_hash).await?;
-            if !attach_media(&session, MediaTicket::from_bytes(ticket))
+            if !attach_media_with_video_repair(&session, MediaTicket::from_bytes(ticket))
                 .await
                 .map_err(|error| JsValue::from_str(&error.to_string()))?
             {
@@ -162,7 +162,7 @@ async fn receive_media(session: &web_transport::Session, video: &Function, audio
             .await
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         match datagram.first() {
-            Some(&VIDEO_DATAGRAM) => {
+            Some(&VIDEO_DATAGRAM | &VIDEO_REPAIR_DATAGRAM) => {
                 assembler
                     .insert_recovering(&datagram)
                     .map_err(|error| JsValue::from_str(&error.to_string()))?;
