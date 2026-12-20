@@ -33,6 +33,8 @@ type GLsizei = i32;
 type GLboolean = u8;
 type GLfloat = f32;
 type GLsizeiptr = isize;
+type GLintptr = isize;
+type GLbitfield = u32;
 
 const GL_NO_ERROR: GLenum = 0;
 const GL_FALSE: GLboolean = 0;
@@ -70,7 +72,10 @@ const GL_ACTIVE_TEXTURE: GLenum = 0x84E0;
 const GL_VERTEX_ARRAY_BINDING: GLenum = 0x85B5;
 const GL_ARRAY_BUFFER: GLenum = 0x8892;
 const GL_ARRAY_BUFFER_BINDING: GLenum = 0x8894;
+const GL_STREAM_DRAW: GLenum = 0x88E0;
 const GL_STATIC_DRAW: GLenum = 0x88E4;
+const GL_MAP_WRITE_BIT: GLbitfield = 0x0002;
+const GL_MAP_INVALIDATE_BUFFER_BIT: GLbitfield = 0x0008;
 const GL_PIXEL_UNPACK_BUFFER: GLenum = 0x88EC;
 const GL_PIXEL_UNPACK_BUFFER_BINDING: GLenum = 0x88EF;
 const GL_SAMPLER_BINDING: GLenum = 0x8919;
@@ -102,6 +107,10 @@ macro_rules! gl_functions {
             glEGLImageTargetTexture2DOES: Option<unsafe extern "system" fn(GLenum, *mut c_void)>,
             /// Indexed extension strings (OpenGL 3.0, OpenGL ES 3.0).
             glGetStringi: Option<unsafe extern "system" fn(GLenum, GLuint) -> *const u8>,
+            /// Buffer mapping (OpenGL 3.0, OpenGL ES 3.0), for uploading
+            /// planes through a pixel buffer. Both or neither.
+            glMapBufferRange: Option<unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void>,
+            glUnmapBuffer: Option<unsafe extern "system" fn(GLenum) -> GLboolean>,
         }
 
         impl Gl {
@@ -130,6 +139,17 @@ macro_rules! gl_functions {
                     // SAFETY: as above, for glGetStringi's signature.
                     glGetStringi: find("glGetStringi\0").map(|p| unsafe {
                         std::mem::transmute::<*const c_void, unsafe extern "system" fn(GLenum, GLuint) -> *const u8>(p)
+                    }),
+                    // SAFETY: as above, for glMapBufferRange's signature.
+                    glMapBufferRange: find("glMapBufferRange\0").map(|p| unsafe {
+                        std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void,
+                        >(p)
+                    }),
+                    // SAFETY: as above, for glUnmapBuffer's signature.
+                    glUnmapBuffer: find("glUnmapBuffer\0").map(|p| unsafe {
+                        std::mem::transmute::<*const c_void, unsafe extern "system" fn(GLenum) -> GLboolean>(p)
                     }),
                 })
             }
@@ -330,6 +350,12 @@ struct Objects {
     planes: [GLuint; 3],
     /// The size the plane textures are allocated for.
     planes_size: (u32, u32),
+    /// The pixel buffer the planes are uploaded through (0: none yet, or
+    /// the context can't map buffers).
+    unpack: GLuint,
+    /// Whether uploading through `unpack` failed once: client memory from
+    /// then on.
+    unpack_failed: bool,
     fbo: GLuint,
     target: GLuint,
     size: (u32, u32),
@@ -475,27 +501,34 @@ impl YuvPass {
                 }
                 o.planes_size = size;
             }
-            for (i, ((pw, ph), data)) in [(w, h), (cw, ch), (cw, ch)]
-                .into_iter()
-                .zip([planes.y, planes.u, planes.v])
-                .enumerate()
-            {
+            let sizes = [(w, h), (cw, ch), (cw, ch)];
+            let data = [planes.y, planes.u, planes.v];
+            // Through a pixel buffer, the driver copies the planes to the GPU
+            // on its own time; from client memory it must copy them before
+            // returning, waiting for the previous draw if it still reads the
+            // textures.
+            let offsets = match upload_buffer(gl, o, sizes, data) {
+                Some(offsets) => Some(offsets),
+                None => {
+                    (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+                    None
+                }
+            };
+            for (i, ((pw, ph), plane)) in sizes.into_iter().zip(data).enumerate() {
                 (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
                 if let Some(bind_sampler) = gl.glBindSampler {
                     bind_sampler(i as GLuint, 0);
                 }
                 (gl.glBindTexture)(GL_TEXTURE_2D, o.planes[i]);
-                (gl.glTexSubImage2D)(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    pw,
-                    ph,
-                    GL_RED,
-                    GL_UNSIGNED_BYTE,
-                    data.as_ptr().cast(),
-                );
+                let source = match offsets {
+                    // An offset into the bound pixel buffer.
+                    Some(offsets) => offsets[i] as *const c_void,
+                    None => plane.as_ptr().cast(),
+                };
+                (gl.glTexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, pw, ph, GL_RED, GL_UNSIGNED_BYTE, source);
+            }
+            if offsets.is_some() {
+                (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, 0);
             }
             (gl.glBindFramebuffer)(GL_FRAMEBUFFER, o.fbo);
             (gl.glViewport)(0, 0, w, h);
@@ -620,12 +653,68 @@ impl YuvPass {
             (gl.glDeleteTextures)(3, o.planes.as_ptr());
             (gl.glDeleteTextures)(1, &o.target);
             (gl.glDeleteFramebuffers)(1, &o.fbo);
+            if o.unpack != 0 {
+                (gl.glDeleteBuffers)(1, &o.unpack);
+            }
             if let Some(n) = o.nv12 {
                 (gl.glDeleteProgram)(n.program);
                 (gl.glDeleteTextures)(2, n.textures.as_ptr());
             }
         }
     }
+}
+
+/// Copies the planes into the pass's pixel buffer and leaves it bound to
+/// `GL_PIXEL_UNPACK_BUFFER`; each plane's offset in it. `None` (nothing
+/// bound, or the buffer unbound by the caller) when the context can't map
+/// buffers or mapping failed: the caller uploads from client memory.
+unsafe fn upload_buffer(
+    gl: &Gl,
+    o: &mut Objects,
+    sizes: [(GLsizei, GLsizei); 3],
+    data: [&[u8]; 3],
+) -> Option<[usize; 3]> {
+    let (Some(map), Some(unmap)) = (gl.glMapBufferRange, gl.glUnmapBuffer) else {
+        return None;
+    };
+    if o.unpack_failed {
+        return None;
+    }
+    let lens = [0, 1, 2].map(|i| sizes[i].0 as usize * sizes[i].1 as usize);
+    let total: usize = lens.iter().sum();
+    let offsets = [0, lens[0], lens[0] + lens[1]];
+    unsafe {
+        if o.unpack == 0 {
+            (gl.glGenBuffers)(1, &mut o.unpack);
+        }
+        (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, o.unpack);
+        // New storage each picture: the driver keeps the old one until the
+        // GPU has copied out of it, so the copy below never waits for that.
+        (gl.glBufferData)(GL_PIXEL_UNPACK_BUFFER, total as GLsizeiptr, ptr::null(), GL_STREAM_DRAW);
+        let mapped = map(
+            GL_PIXEL_UNPACK_BUFFER,
+            0,
+            total as GLsizeiptr,
+            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT,
+        );
+        if mapped.is_null() {
+            o.unpack_failed = true;
+            log::warn!("could not map a pixel buffer for the video planes: uploading from client memory");
+            return None;
+        }
+        // SAFETY: the mapping is `total` writable bytes; each plane slice
+        // holds at least its plane (checked by the caller).
+        let dst = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), total);
+        for i in 0..3 {
+            dst[offsets[i]..offsets[i] + lens[i]].copy_from_slice(&data[i][..lens[i]]);
+        }
+        if unmap(GL_PIXEL_UNPACK_BUFFER) == GL_FALSE {
+            // The storage was lost while mapped (rare: a mode switch). Client
+            // memory for this picture; the next one tries again.
+            return None;
+        }
+    }
+    Some(offsets)
 }
 
 /// (Re)allocates the RGBA target for `size`; whether it was. The caller's
@@ -1135,6 +1224,13 @@ mod gl_tests {
                 assert_eq!(px[3], 255);
             }
         }
+        // Every context the pass accepts (OpenGL 3.2+, OpenGL ES 3.0+) maps
+        // buffers: the pictures above went through the pixel buffer.
+        let o = pass.objects.as_ref().unwrap();
+        assert!(
+            o.unpack != 0 && !o.unpack_failed,
+            "{label}: planes uploaded through a pixel buffer"
+        );
         // Row 0 of the planes is row 0 of the target (top-left origin).
         let mut y = vec![16u8; w * h];
         y[..w].fill(235);

@@ -1261,6 +1261,7 @@ impl Controller {
                 }
                 for (stage, histogram) in [
                     ("GPU picture ready to draw submission", &gpu.ready_to_draw),
+                    ("copied picture upload (render thread)", &gpu.planar_upload),
                     ("first packet to GPU draw submission", &gpu.receive_to_draw),
                     ("GPU draw submission to on screen", &glass.draw_to_glass),
                     ("first packet to on screen", &glass.receive_to_glass),

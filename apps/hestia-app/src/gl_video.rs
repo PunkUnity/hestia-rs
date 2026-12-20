@@ -116,11 +116,14 @@ impl Renderer {
         match &frame.buffer {
             FrameBuffer::Native(NativePicture::Planar(picture)) => {
                 let size = (picture.width, picture.height);
-                Some(
-                    pass.draw_picture(picture)
-                        .map(|drawn| (size, drawn))
-                        .map_err(|e| (e, false)),
-                )
+                let started = Instant::now();
+                let drawn = pass.draw_picture(picture);
+                if drawn.is_ok()
+                    && let Some(presentation) = self.gpu.active()
+                {
+                    presentation.gpu.planar_upload.record(started.elapsed());
+                }
+                Some(drawn.map(|drawn| (size, drawn)).map_err(|e| (e, false)))
             }
             #[cfg(target_os = "linux")]
             FrameBuffer::Native(NativePicture::Dmabuf(picture)) => {

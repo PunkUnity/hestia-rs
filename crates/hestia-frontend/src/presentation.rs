@@ -27,6 +27,9 @@ pub struct GpuVideoStats {
     pub drawn: AtomicU64,
     pub superseded: AtomicU64,
     pub ready_to_draw: LatencyHistogram,
+    /// Render-thread time to upload a copied (planar) picture's planes and
+    /// submit its conversion: work the window's frame waits for.
+    pub planar_upload: LatencyHistogram,
     pub receive_to_draw: LatencyHistogram,
     pub recovery: RecoveryLatency,
     pub loss_to_draw: RecoveryLatency,
