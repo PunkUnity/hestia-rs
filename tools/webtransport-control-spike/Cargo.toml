@@ -8,6 +8,9 @@ default-run = "webtransport-control-spike"
 
 [workspace]
 
+[features]
+software-decode = ["dep:hestia-media"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
@@ -18,6 +21,7 @@ hestia-webtransport = { path = "../../crates/hestia-webtransport" }
 hestia-webtransport = { path = "../../crates/hestia-webtransport", features = ["hermes-abi"] }
 hestia-crypto = { path = "../../crates/hestia-crypto" }
 hestia-core = { path = "../../crates/hestia-core" }
+hestia-media = { path = "../../crates/hestia-media", optional = true }
 rcgen = "0.14"
 ring = "0.17"
 time = "0.3"

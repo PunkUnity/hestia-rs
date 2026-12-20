@@ -363,6 +363,22 @@ the sample. Gap percentiles round up to 1 ms and use a final bucket for
 come from the measured intervals. A track with no received units has no
 edge or gap times. These metrics describe delivery cadence before decode.
 
+### Verify native H.264 decode
+
+Use the optional software-decode feature to submit the same live sample from
+both native transports to separate Hestia OpenH264 decoders. Build in release
+mode for timing measurements.
+
+~~~sh
+cargo run --release --locked --manifest-path tools/webtransport-control-spike/Cargo.toml \
+  --features software-decode --bin paired-media -- "$HESTIA_DATA_DIR" HOST_ID APP_ID 5
+~~~
+
+The report includes decoded pictures, errors, drops and decoder backlog drops
+for each path. The sample includes startup and uses a headless presenter. Opus
+metrics still describe packet delivery. Run a separate count-only sample for
+transport cadence without the CPU load of two active decoders.
+
 ## Receive a browser-owned media offer
 
 The WASM export `browser_receive_media` accepts the browser endpoint, certificate

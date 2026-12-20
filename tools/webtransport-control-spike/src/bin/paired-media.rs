@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use hestia_core::nvhttp::NvHttpClient;
 use hestia_core::nvhttp::launch::{BrowserMediaOffer, MediaMirrorRequest, WebTransportMediaOffer};
 use hestia_core::stream::{
-    AudioFormat, AudioSink, EncodedFrame, SessionListener, StreamEvent, SubmitResult, VideoCodec, VideoFormat,
-    VideoSink,
+    AudioFormat, AudioSink, EncodedFrame, KeyframeRequester, SessionListener, StreamEvent, SubmitResult, VideoCodec,
+    VideoFormat, VideoSink,
 };
 use hestia_core::{AudioLayout, CodecPreference, DeviceInfo, HestiaClient, StreamSettings, VideoRange};
 use hestia_webtransport::browser_auth::PUBLIC_KEY_LEN;
@@ -26,6 +26,10 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, timeout};
 use webtransport_control_spike::paired_endpoint::{Result, connect};
+
+const WIDTH: u32 = 1920;
+const HEIGHT: u32 = 1080;
+const FPS: u32 = 60;
 
 const ATTACH_BUDGET: Duration = Duration::from_millis(750);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
@@ -185,14 +189,92 @@ impl CountSink {
     }
 }
 
-impl VideoSink for CountSink {
-    fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> std::result::Result<(), String> {
-        Ok(())
+struct VideoProbe {
+    counter: CountSink,
+    decoder: Option<Box<dyn VideoSink>>,
+}
+
+impl VideoSink for VideoProbe {
+    fn prepare_format(
+        &mut self,
+        format: VideoFormat,
+        width: u32,
+        height: u32,
+        fps: u32,
+        dolby: bool,
+    ) -> std::result::Result<(), String> {
+        self.decoder.as_mut().map_or(Ok(()), |decoder| {
+            decoder.prepare_format(format, width, height, fps, dolby)
+        })
+    }
+
+    fn setup(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> std::result::Result<(), String> {
+        self.decoder
+            .as_mut()
+            .map_or(Ok(()), |decoder| decoder.setup(format, width, height, fps))
+    }
+
+    fn attach_keyframe_requester(&mut self, requester: KeyframeRequester) {
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.attach_keyframe_requester(requester);
+        }
     }
 
     fn submit(&mut self, frame: EncodedFrame) -> SubmitResult {
-        self.record(frame.data.len());
-        SubmitResult::Ok
+        if self.counter.stopped.load(Ordering::Relaxed) {
+            return SubmitResult::Ok;
+        }
+        self.counter.record(frame.data.len());
+        self.decoder
+            .as_mut()
+            .map_or(SubmitResult::Ok, |decoder| decoder.submit(frame))
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.cleanup();
+        }
+    }
+}
+
+type DecodeReport = Box<dyn FnOnce(&str)>;
+
+#[derive(Default)]
+struct SoftwareDecode {
+    sink: Option<Box<dyn VideoSink>>,
+    report: Option<DecodeReport>,
+}
+
+impl SoftwareDecode {
+    fn new(_mode: MediaMirrorRequest) -> Result<Self> {
+        #[cfg(feature = "software-decode")]
+        if _mode == MediaMirrorRequest::Native {
+            use hestia_media::{Colorimetry, DecodedFrame, DecodingSink, software_h264::OpenH264Decoder};
+
+            let decoder = OpenH264Decoder::new(Colorimetry::default())?;
+            let sink = DecodingSink::new(Box::new(decoder), Box::new(|_: &DecodedFrame| {}));
+            let stats = sink.stats();
+            let report = move |prefix: &str| {
+                println!("{prefix}_decoded_pictures={}", stats.decoded.load(Ordering::Relaxed));
+                if let Some(codec) = stats.codec.summary() {
+                    println!("{prefix}_codec_latency={codec}");
+                }
+                if let Some(conversion) = stats.frame_conversion.summary() {
+                    println!("{prefix}_frame_conversion_latency={conversion}");
+                }
+                println!("{prefix}_decoder_errors={}", stats.errors.load(Ordering::Relaxed));
+                println!("{prefix}_decoder_drops={}", stats.dropped.load(Ordering::Relaxed));
+                println!(
+                    "{prefix}_decoder_backlog_drops={}",
+                    stats.dropped_backlog.load(Ordering::Relaxed)
+                );
+            };
+            return Ok(Self {
+                sink: Some(Box::new(sink)),
+                report: Some(Box::new(report)),
+            });
+        }
+        Ok(Self::default())
     }
 }
 
@@ -232,6 +314,8 @@ struct Mirror {
     opus_gaps: u64,
     video_source_us: Option<u64>,
     opus_source_us: Option<u64>,
+    decoder: Option<Box<dyn VideoSink>>,
+    decoder_keyframe_pending: Arc<AtomicBool>,
 }
 
 impl Mirror {
@@ -269,6 +353,22 @@ impl Mirror {
                     }) {
                         self.video_source_us.get_or_insert(frame.timestamp_us);
                         self.video.record(frame.bytes.len(), launch, window);
+                        if let Some(decoder) = self.decoder.as_mut() {
+                            let keyframe =
+                                hestia_core::stream::video::is_keyframe_bitstream(&frame.bytes, FORMAT.codec);
+                            let result = decoder.submit(EncodedFrame {
+                                frame_number: frame.number,
+                                keyframe,
+                                data: frame.bytes,
+                                received_at: Instant::now(),
+                                idr_requested_at: None,
+                                loss_detected_at: None,
+                                host_latency: None,
+                            });
+                            if result == SubmitResult::NeedKeyframe {
+                                self.decoder_keyframe_pending.store(true, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
                 Err(_) => self.invalid += 1,
@@ -303,6 +403,7 @@ async fn observe_mirror(
     launch: Instant,
     window: Arc<OnceLock<SampleWindow>>,
     mut stop: oneshot::Receiver<()>,
+    mut decoder: Option<Box<dyn VideoSink>>,
 ) -> (&'static str, Mirror) {
     let Some(offer) = offer else {
         return ("no offer", Mirror::default());
@@ -324,6 +425,15 @@ async fn observe_mirror(
         },
     };
     stats.attached = Some(launch.elapsed());
+    if let Some(decoder) = decoder.as_mut() {
+        let pending = stats.decoder_keyframe_pending.clone();
+        decoder.attach_keyframe_requester(KeyframeRequester::new(move || pending.store(true, Ordering::Relaxed)));
+        if let Err(error) = decoder.setup(FORMAT, WIDTH, HEIGHT, FPS) {
+            eprintln!("WebTransport decoder setup: {error}");
+            return ("decoder setup failed", stats);
+        }
+    }
+    stats.decoder = decoder;
     let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
     let mut audio = OpusReorderBuffer::for_live_stream();
     // Attach requests the initial keyframe before the periodic retry starts.
@@ -336,7 +446,9 @@ async fn observe_mirror(
             _ = &mut stop => break,
             _ = requests.join_next(), if !requests.is_empty() => {}
             _ = retry.tick() => {
-                if assembler.needs_keyframe() && requests.is_empty() {
+                if requests.is_empty()
+                    && (stats.decoder_keyframe_pending.swap(false, Ordering::Relaxed) || assembler.needs_keyframe())
+                {
                     stats.keyframe_requests += 1;
                     let session = session.clone();
                     requests.spawn(async move {
@@ -354,6 +466,9 @@ async fn observe_mirror(
         }
     }
     requests.abort_all();
+    if let Some(mut decoder) = stats.decoder.take() {
+        decoder.cleanup();
+    }
     session.close(0, "media probe complete");
     ("attached", stats)
 }
@@ -420,6 +535,8 @@ fn main() -> Result<()> {
         );
     };
     let (seconds, mirror, bitrate) = parse_probe_options(args)?;
+    let game_decode = SoftwareDecode::new(mirror)?;
+    let mirror_decode = SoftwareDecode::new(mirror)?;
     let data_dir = PathBuf::from(data_dir);
     if !data_dir.join("identity.json").is_file() {
         return Err("Hestia data directory has no existing paired-client identity".into());
@@ -428,9 +545,9 @@ fn main() -> Result<()> {
     let app_id = app_id.to_str().ok_or("app ID must be numeric")?.parse()?;
     let client = HestiaClient::open(data_dir)?;
     let mut settings = StreamSettings {
-        width: 1920,
-        height: 1080,
-        fps: 60,
+        width: WIDTH,
+        height: HEIGHT,
+        fps: FPS,
         codec: CodecPreference::H264,
         audio: AudioLayout::Stereo,
         video_range: VideoRange::Sdr,
@@ -478,11 +595,14 @@ fn main() -> Result<()> {
     let opus = Arc::new(Track::default());
     let stopped = Arc::new(AtomicBool::new(false));
     let window = Arc::new(OnceLock::new());
-    let video_sink = CountSink {
-        stats: video.clone(),
-        launch,
-        stopped: stopped.clone(),
-        window: window.clone(),
+    let video_sink = VideoProbe {
+        counter: CountSink {
+            stats: video.clone(),
+            launch,
+            stopped: stopped.clone(),
+            window: window.clone(),
+        },
+        decoder: game_decode.sink,
     };
     let audio_sink = CountSink {
         stats: opus.clone(),
@@ -497,9 +617,16 @@ fn main() -> Result<()> {
         .block_on(async {
             let sampled_from = Instant::now();
             let (stop, stopping) = oneshot::channel();
-            let mirror = browser_status
-                .is_none()
-                .then(|| tokio::spawn(observe_mirror(control, offer, launch, window.clone(), stopping)));
+            let mirror = browser_status.is_none().then(|| {
+                tokio::spawn(observe_mirror(
+                    control,
+                    offer,
+                    launch,
+                    window.clone(),
+                    stopping,
+                    mirror_decode.sink,
+                ))
+            });
             let (terminated, ended) = oneshot::channel();
             let game = tokio::task::spawn_blocking(move || {
                 host.connect(
@@ -550,6 +677,12 @@ fn main() -> Result<()> {
             opus.print("gamestream_opus", steady);
             let game = game?;
             tokio::task::spawn_blocking(move || game.stop()).await?;
+            if let Some(report) = game_decode.report {
+                report("gamestream_video");
+            }
+            if let Some(report) = mirror_decode.report {
+                report("webtransport_video");
+            }
             Ok(())
         })
 }
