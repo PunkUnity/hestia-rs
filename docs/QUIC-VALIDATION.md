@@ -383,3 +383,29 @@ HTTPS and the existing HTTP/1.1 reuse checks. The existing Chromium
 fallback fixture and the linked Hermes startup fixture exercise the
 transport separately. Motions and audio from a live paired game over the
 two advertised endpoints still require end-to-end validation.
+
+### Encoder recovery after a skipped video sequence
+
+The QUIC sender now requests a keyframe when the encoder's video sequence
+skips a number. This uses the same 250 ms request limit as stale video and
+the reliable WebSocket sender. The browser's existing feedback still
+handles losses that happen after a datagram leaves the sender.
+
+At roughly 100 ms simulated RTT, the paired Chromium fixture omitted one
+encoded video unit before the transport. It polled the same keyframe flag
+used by Hermes and supplied a prepared IDR when that flag was raised.
+Times below run from the omitted unit to the fixture encoder observing
+the flag. They are not display or input-to-photon timings.
+
+| QUIC sender | Trials | Gap to encoder request | Pictures decoded |
+| --- | ---: | ---: | ---: |
+| Before | 5 | 446–467 ms, median 466 ms | 90–100 |
+| With sequence detection | 3 | 32–33 ms, median 33 ms | 118, 118, 84 |
+
+In the 84-picture run, the producer queue rejected two additional video
+units. The fixture injected an IDR only for the first gap. All eight QUIC
+gap trials decoded 100 Opus packets. The WebSocket controls observed
+the first request at about 33 ms both before and after the change.
+All eight ordinary QUIC and WebSocket runs decoded 120 pictures and
+100 Opus packets, with no sender queue rejection or expiry. Physical
+LAN and WAN game-capture validation remains open.
