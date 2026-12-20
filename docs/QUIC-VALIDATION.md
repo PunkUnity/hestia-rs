@@ -61,6 +61,325 @@ fell back to GameStream.
 | Chromium, Firefox, and Safari | Pairing, certificate rotation, successful media playback through WebCodecs, and fallback behavior |
 | Android on battery | APK size, thread count, CPU and power during matched sustained streams |
 
+### Paired browser status over WSS
+
+The fallback fixture reused Hestia's QUIC browser challenge and status
+encoding. Chromium enrolled a non-extractable WebCrypto key and checked the
+host certificate hash in the challenge before signing. The WSS endpoint used
+a browser-trusted certificate and checked enrollment again at the status
+request. QUIC used the existing browser authorization and status handler.
+
+The enrolled browser reached status over both routes. With UDP filtered, the
+trusted WSS connection decoded 120 H.264 pictures and 100 Opus packets.
+An unenrolled key, a signature from a different key, and revocation before
+the request each received DENIED and no media. A certificate-hash mismatch
+stopped before signing or sending status. The Rust test also rejected a
+proof replayed against a later challenge.
+
+This fixture used a test enrollment registry and prerecorded media.
+Production testing still needs the Hermes browser enrollment flow, media
+tickets, and a live encoder source on WSS.
+
 These production scenarios remain pending. Use the
 [transport research plan](RESEARCH.md) for the implementation order and
 GameStream baseline procedure.
+
+## Active media IP migration prototype
+
+The native media fixture moved an established, paired WebTransport session
+to a new IPv4 address on an isolated Linux link. One session carried
+120 H.264 access units, 400 Opus packets, and ordered controller states.
+Address changes used Quinn's existing socket-rebind API. In the cut-path
+profiles, the relay stopped carrying the previous address as soon as it
+saw UDP traffic from the replacement address. It verified traffic in both
+directions at the new address.
+
+Each row summarizes three trials. The low-delay and 100 ms labels describe
+the configured packet-delay profiles. ICMP measurements vary with test-host
+scheduling and are retained with the raw reports. The gap is the median
+of each trial's largest interval between assembled video frames. Opus
+counts measure packet delivery.
+
+| Profile | Median assembled frames / 120 | Median Opus packets / 400 | Median longest assembly gap |
+| --- | ---: | ---: | ---: |
+| Low-delay stationary | 120 | 400 | 52 ms |
+| Low-delay address change | 120 | 395 | 90 ms |
+| Low-delay denied address | 39 | 128 | session closed |
+| 100 ms stationary | 120 | 400 | 27 ms |
+| 100 ms address change | 120 | 400 | 106 ms |
+| 100 ms denied address | 51 | 168 | session closed |
+| Low delay → 100 ms | 120 | 400 | 111 ms |
+| Low delay → 100 ms, old path cut | 98 | 389 | 430 ms |
+| 100 ms → low delay, old path cut | 104 | 389 | 233 ms |
+| Low delay → 100 ms, cut + keyframe response | 104 | 390 | 327 ms |
+| 100 ms → low delay, cut + keyframe response | 115 | 389 | 54 ms |
+| Low delay → 100 ms, cut + rebind-time request | 116 | 389 | 221 ms |
+
+On every approved migration the same session carried all 16 controller
+updates in order, including eight updates after the socket changed. When
+the route policy denied the new address, the server closed the media
+session and applied none of the post-change controller updates.
+
+The keyframe-response profiles restarted a valid prerecorded group of
+pictures when the receiver requested a keyframe. This models immediate
+encoder response. Cutting the low-delay path on the way to 100 ms still
+left a roughly 327 ms assembly gap with that response. Requesting a
+keyframe at rebind shortened the median of longest assembly gaps to 221 ms in the same
+cut-path scenario. The test client triggered that request explicitly.
+Live encoder reaction time, playout continuity, and physical Wi-Fi or
+mobile-data migration remain to be measured.
+
+## Browser media over a simulated network
+
+Chromium 156 on Linux paired with a fixture using a non-extractable
+WebCrypto key. The fixture sent 120 H.264 access units paced at 60 fps
+and 100 mono Opus packets through WebTransport datagrams. A TUN relay
+between two network namespaces added symmetric IP delay. Each renderer
+and delay profile ran three times with a fresh browser process on a Cloud
+instance with a two-CPU quota. The worker trials ran before the main-thread
+trials.
+
+The first decoder output is measured from player initialization to the first
+decoded frame handed to the realtime renderer. The player buffers 250 ms at
+startup. Canvas lateness compares draw calls with presentation timestamps
+on the silent Web Audio clock. The first-output, draw-count and lateness columns
+are trial medians. All open-path trials assembled all 120 access units and
+received all 100 Opus packets. One worker trial hit the decoder queue limit
+and discarded eight frames there. The renderer also discarded late or queued
+frames before drawing them.
+
+| Configured RTT | Renderer | Measured RTT range | First decoder output | Canvas draws / 120 | Canvas lateness p95 | Audio scheduling misses across 3 runs | Checks passed |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 ms | worker | 2.9–5.3 ms | 561 ms | 82 | 26.8 ms | 0 | 1/3 |
+| 2 ms | main | 2.9–24.8 ms | 544 ms | 56 | 24.0 ms | 0 | 3/3 |
+| 100 ms | worker | 101.2–102.5 ms | 1000 ms | 76 | 20.2 ms | 0 | 2/3 |
+| 100 ms | main | 101.9–105.0 ms | 795 ms | 87 | 18.0 ms | 0 | 3/3 |
+| 200 ms | worker | 202.3–207.3 ms | 1553 ms | 102 | 23.2 ms | 0 | 3/3 |
+| 200 ms | main | 201.5–203.1 ms | 1472 ms | 91 | 24.0 ms | 8 | 2/3 |
+
+The timing checks flagged audio-to-video startup skew in two low-delay
+worker trials, canvas lateness in one 100 ms worker trial, and missed audio
+scheduling in one 200 ms main-thread trial. They accepted one main-thread
+run that drew only 25 of 120 frames. Renderer order, shared CPU limits, and
+the small sample leave the main-thread versus worker comparison inconclusive.
+
+A separate run at approximately 102 ms RTT blocked all six UDP packets.
+Chromium rejected the WebTransport session. Browser playback fallback over
+WebSocket remains unimplemented in this fixture. These results use
+prerecorded 320×180 video, silent audio output, and headless canvas draws.
+The production matrix still requires physical display measurements and a
+matched GameStream run.
+
+## Browser playback over WebSocket
+
+The released `@moq/web-transport-ws` 0.3.0 polyfill implements reliable
+streams and leaves browser datagrams unimplemented. The prototype uses
+QMux 0.0.6 for the legacy WebSocket subprotocol supported by that release.
+It carried a synthetic control exchange and two length-delimited media
+tracks over reliable streams. Video and audio kept their source cadence.
+
+In three Chromium 156 trials at 102–104 ms simulated RTT, the packet relay
+filtered every UDP packet. Each run opened WSS after the WebTransport
+probe's 1.5 s timeout and decoded all 120 H.264 pictures and 100 Opus
+packets. Median WSS open time was 648 ms, measured after the timeout.
+The longest gaps between headless canvas draws ranged from 69 to 92 ms.
+These measurements use prerecorded 320×180 video and offline audio decode.
+
+Chromium rejected an untrusted certificate. The TLS endpoint also rejected
+a different origin with HTTP 403 and a different path with HTTP 404. A
+browser fallback needs a browser-trusted TLS identity, the same revocable
+pairing and media-ticket checks, and separate measurements under TCP loss.
+A pairing rejection ends transport selection. The fixture used a temporary
+test CA confined to the test browser.
+
+## Browser transport readiness race
+
+A Chromium fixture opened QUIC first and started the approved WSS route
+after a configurable delay. The first ready transport received one
+synthetic control request. The other attempt closed. Each timing row is
+the median of three fresh browser processes. Times start at the QUIC
+attempt and include the configured wait before WSS.
+
+| Network profile | WSS start delay | Transport selected | Median readiness | Median control reply | Video outputs in WSS trials |
+| --- | ---: | --- | ---: | ---: | --- |
+| healthy, 2 ms configured RTT | 150 ms | quic | 106 ms | 134 ms | control only |
+| healthy, 100 ms configured RTT | 150 ms | quic | 517 ms | 723 ms | control only |
+| blocked, 100 ms configured RTT | 1500 ms | websocket | 2088 ms | 2195 ms | 120, 120, 120 |
+| blocked, 100 ms configured RTT | 150 ms | websocket | 788 ms | 950 ms | 120, 65, 120 |
+
+Healthy QUIC won all six LAN and WAN trials. Opening WSS after 150 ms
+instead of 1,500 ms lowered median control reply by 1,245 ms on the simulated
+WAN with UDP blocked. Every WSS trial received all video and Opus packets.
+One 150 ms trial hit the browser decode queue limit and discarded 55 video
+frames. Both explicit denial trials sent one control request and received
+no media, including when the alternative transport was allowed to start.
+
+The fixture used a pinned certificate for QUIC and a browser-trusted test
+certificate for WSS. Its head-start values are test parameters. Hermes
+pairing, live encoding, WSS behavior under TCP loss, and physical browser
+playback still need production validation.
+
+## Browser media ticket over WSS
+
+The browser fallback fixture now requires the host-issued Hestia media
+ticket before sending either media track. The QUIC browser listener and
+the WSS fixture use the same offer registry code, following a fresh proof
+and a check of current approval. The registry checks owner and expiry when
+it removes the offer. QUIC status continued to work in the same fixture.
+
+At roughly 100 ms simulated RTT with UDP filtered, Chromium claimed its
+own ticket and played the prerecorded H.264 and Opus tracks. A second
+claim received DENIED after a single media start. A different approved
+key, revocation after status, and a truncated ticket each received DENIED
+with no media. A repair request over WSS returned UNSUPPORTED and left the
+ticket available for a plain claim.
+
+All four accepted WSS claims delivered 120 video access units and 100
+Opus packets. One repair trial hit the headless browser's decoder queue
+limit and discarded 39 video frames. The repair repeat decoded all 120.
+Production WSS still needs a real Hermes launch, its encoder and audio
+handoff, and playback measurements on physical browsers.
+
+## WSS encoder queue handoff
+
+The fixture now uses the same bounded video and Opus producer queues as
+the QUIC sender. Its WSS sender writes ordered records carrying length,
+sequence, and source timestamp. It checks approval during playback and
+ends both tracks on a stalled write. Expired video records are discarded
+before writing. A discarded record or a sequence gap requests a keyframe.
+
+With UDP filtered and approximately 100 ms RTT, initial runs rejected 1
+and 15 video inputs and up to 8 Opus inputs at the producer queue. After
+the fixture began yielding between overdue producer ticks and enabled
+TCP no-delay, three repeat owner runs and a replay run sent and decoded
+all 120 video access units and 100 Opus packets, with zero producer
+queue rejections. Chromium preserved the 12,345 μs video origin, 5,000 μs
+Opus origin, and the variable video timestamps. The changes were tested
+together in a headless fixture. A physical host comparison remains pending.
+
+Revocation after the browser received eight video records ended the
+server send. The browser received 12 video records and 10 Opus records
+before closure in both revocation runs. A repeated ticket was denied
+after one media start, and a different approved key received no media.
+The fixture uses prerecorded input through the encoder API. The deployed
+Hermes WSS listener and live capture still need validation.
+
+## WSS TCP loss and outage
+
+The two-namespace fixture filtered UDP and delayed packets toward the
+configured RTT. Once Chromium had received 12 video records, the relay
+either forwarded all TCP traffic, dropped one or three host-to-client
+TCP data segments and allowed retransmission, or dropped TCP payload
+in that direction for 350 ms. ACK-only packets still crossed the link.
+
+Each row summarizes three Chromium runs. The reported gaps are medians
+of each trial's largest elapsed gap. Full decodes require 120 video
+pictures and 100 Opus packets.
+
+| Configured RTT | TCP profile | Measured RTT range | Longest video record gap | Longest audio record gap | Longest canvas draw gap | Full decodes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 ms | 0 lost data segments | 3.2–4.9 ms | 76 ms | 57 ms | 60 ms | 3/3 |
+| 2 ms | 1 lost data segment | 2.9–6.8 ms | 124 ms | 102 ms | 84 ms | 3/3 |
+| 2 ms | 3 lost data segments | 2.7–4.6 ms | 108 ms | 106 ms | 94 ms | 3/3 |
+| 100 ms | 0 lost data segments | 102.0–119.0 ms | 131 ms | 103 ms | 96 ms | 3/3 |
+| 100 ms | 1 lost data segment | 101.6–102.7 ms | 120 ms | 129 ms | 129 ms | 3/3 |
+| 100 ms | 3 lost data segments | 101.7–124.5 ms | 466 ms | 471 ms | 484 ms | 1/3 |
+| 100 ms | 350 ms payload outage | 101.7–108.0 ms | 642 ms | 642 ms | 640 ms | 2/3 |
+
+On the simulated WAN, the three-segment burst increased the median longest
+video record gap from 131 ms to 466 ms. The audio record gap reached a
+471 ms median despite all 100 Opus packets arriving in each burst trial.
+The 350 ms outage produced approximately 640 ms median record and canvas
+gaps. Two outage trials decoded both clips in full. The third delivered
+83 video records and 78 Opus packets, and the browser decoded 66 pictures.
+The server logged producer queue rejections in that run.
+
+Both tracks share one ordered TCP connection on WSS. The fixture collects
+headless browser draw calls and offline audio decode. Matched physical
+GameStream and QUIC runs and live audio playout remain open.
+
+## Hermes C++ buffer ownership on WSS
+
+The WSS fixture links the staged Hermes C++ submit method and release
+callback against Hestia's media C ABI. Two producer threads hand
+prerecorded H.264 and Opus buffers to the same bounded queues used by
+the host. Rust drains the queues over the ticketed WSS session.
+
+In four UDP-filtered WAN trials, Chromium decoded all 120 H.264 frames
+and received all 100 Opus packets. Each trial created 220 C++ buffer
+owners and released all 220 on another thread. During revocation and
+browser disconnect, the fixture released all 34 and 46 owners,
+respectively, before teardown. The wrong-owner ticket claim opened no
+media stream and created no media buffers. A preflight check also
+verified release on queue-full and invalid-buffer rejection, along
+with release of accepted buffers when their queue was dropped.
+
+The Hestia library passed 17 tests with the Hermes ABI enabled. This
+fixture exercises the existing submit code and ownership contract.
+The full Hermes launch and live capture path remain to be verified.
+
+## Shared Rust browser fallback listener
+
+The experimental `browser-websocket` feature moves the WebSocket endpoint
+from the fixture into the shared transport crate. It uses a separate
+browser-trusted TLS identity and the same key policy, browser challenge PIN,
+and single-use launch registry as the QUIC listener. It requires the exact
+approved origin, control path, and versioned WebSocket subprotocol. Admission
+and client traffic are bounded. The legacy QMux profile carries control
+requests and two reliable media streams. Gamepad input over this profile
+and a full Hermes startup and capture run remain to be implemented or tested.
+
+Chromium selected QUIC on the healthy simulated WAN. With UDP blocked it
+authenticated through WebSocket and decoded the prerecorded H.264 and Opus.
+It denied a ticket presented by a different approved browser and a ticket
+replayed over either transport. Revocation before a claim denied it.
+Revocation during playback and browser disconnect both ended delivery and
+released every queued C++ buffer. Requesting datagram repair over WebSocket
+returned `UNSUPPORTED` and left the original ticket available.
+
+The repaired claim path also exposed variation. One blocked-UDP run sent 119
+of 120 video units, resulting in 104 decoded pictures. All 100 audio packets
+arrived and all 220 C++ buffers were released. The raw run is included with
+the passing repeats. These results use a TUN link, a fixture C++ producer,
+and headless Chromium. They do not establish performance on a deployed host.
+
+The WebSocket dependencies are excluded when the optional feature is
+disabled. The current wire adapter is pinned to the version interoperable
+with the browser polyfill used in these tests.
+
+## Hermes browser fallback startup
+
+Hermes can start the shared browser listener with a configured WSS URL
+and a separate browser-trusted PEM chain and key. The authenticated
+browser endpoint includes the WSS URL only after the TCP listener binds.
+The original QUIC-only Rust ABI and configuration remain available.
+
+The startup fixture links the actual Hermes C++ browser listener and
+media offer to both variants of the Rust static library. It uses real
+UDP and TCP sockets, OpenSSL-generated fixture identities and trusted
+TLS handshakes. It exercises the legacy startup path, a feature-off
+adapter, separate TLS trust, an occupied TCP port, missing and mismatched
+PEM files, an invalid WSS URL, and the IPv4 route through a dual-stack
+bind. The QUIC endpoint binds even when WSS setup fails. An occupied
+TCP port is retried at the next certificate refresh. The fixture also
+refreshes the QUIC certificate with a WSS client connected and closes both
+listeners on shutdown.
+
+This covers listener binding, publication through the C++ endpoint
+snapshot, and the browser fallback handshake. Full Hermes startup from
+the service and a live game launch and capture still require validation.
+
+### Launch-scoped fallback metadata
+
+The experimental paired launch response can supply
+`hestiaBrowserWebSocketUrl` with the browser's QUIC port, certificate pin,
+and single-use ticket. Hestia validates the URL and includes it in the
+paired probe's local handoff when available. Missing or malformed optional
+WSS metadata leaves the QUIC offer available. The normal GameStream launch
+still supplies the RTSP URL.
+
+The launch and resume parsing tests cover optional WSS alongside pinned
+HTTPS and the existing HTTP/1.1 reuse checks. The existing Chromium
+fallback fixture and the linked Hermes startup fixture exercise the
+transport separately. Motions and audio from a live paired game over the
+two advertised endpoints still require end-to-end validation.

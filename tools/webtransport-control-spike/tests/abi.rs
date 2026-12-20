@@ -9,9 +9,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hestia_crypto::ClientIdentity;
-use hestia_webtransport::abi::{Handle, Options, hestia_webtransport_start, hestia_webtransport_stop};
+use hestia_webtransport::abi::{
+    Handle, LaunchTicket, MediaBuffer, Options, hestia_webtransport_cancel_media, hestia_webtransport_prepare_media,
+    hestia_webtransport_release_source, hestia_webtransport_start, hestia_webtransport_stop,
+    hestia_webtransport_submit_media,
+};
+use hestia_webtransport::encoded::EncodedSource;
+use hestia_webtransport::media::{OPUS_DATAGRAM, parse_opus_datagram};
 use hestia_webtransport::native::{CONTROL_PATH, paired_client};
-use hestia_webtransport::probe;
+use hestia_webtransport::{MediaTicket, attach_media, probe};
 
 static CERTIFICATE: OnceLock<Vec<u8>> = OnceLock::new();
 static ALLOW_PEER: AtomicBool = AtomicBool::new(true);
@@ -46,6 +52,17 @@ impl Drop for RunningListener {
         unsafe { hestia_webtransport_stop(self.0) };
     }
 }
+
+struct OwnedSource(*mut EncodedSource);
+
+impl Drop for OwnedSource {
+    fn drop(&mut self) {
+        // SAFETY: The test owns the source and submits on this thread only.
+        unsafe { hestia_webtransport_release_source(self.0) };
+    }
+}
+
+extern "C" fn release_test_media(_: *mut std::ffi::c_void) {}
 
 #[tokio::test(flavor = "current_thread")]
 async fn abi_reports_bind_failures_and_runs_until_stopped() {
@@ -87,13 +104,65 @@ async fn abi_reports_bind_failures_and_runs_until_stopped() {
     let listener = RunningListener(handle);
     drop(certificate);
     drop(key);
+    let mut ticket = LaunchTicket { bytes: [255; 16] };
+    let mut source = null_mut();
+    let unknown = b"unpaired certificate";
+    // SAFETY: The caller owns the live listener and the disjoint output slots.
+    assert_eq!(
+        unsafe {
+            hestia_webtransport_prepare_media(listener.0, unknown.as_ptr(), unknown.len(), &mut ticket, &mut source)
+        },
+        7
+    );
+    assert_eq!(ticket.bytes, [255; 16]);
+    assert!(source.is_null());
+
+    let cert = player.cert_der();
+    // SAFETY: The fixture uses its verified launch owner's leaf certificate.
+    assert_eq!(
+        unsafe { hestia_webtransport_prepare_media(listener.0, cert.as_ptr(), cert.len(), &mut ticket, &mut source) },
+        0
+    );
+    let cancelled_source = OwnedSource(source);
+    // SAFETY: The handle and ticket are live through return.
+    assert_eq!(unsafe { hestia_webtransport_cancel_media(listener.0, &ticket) }, 1);
+    let cancelled_ticket = MediaTicket::from_bytes(ticket.bytes);
+    // SAFETY: The caller supplies writable output slots and holds the listener live.
+    assert_eq!(
+        unsafe { hestia_webtransport_prepare_media(listener.0, cert.as_ptr(), cert.len(), &mut ticket, &mut source) },
+        0
+    );
+    let source = OwnedSource(source);
+    static PAYLOAD: [u8; 3] = [47, 48, 49];
+    let buffer = MediaBuffer {
+        data: PAYLOAD.as_ptr(),
+        len: PAYLOAD.len(),
+        context: null_mut(),
+        release: Some(release_test_media),
+    };
+    // SAFETY: Immutable static data stays valid and its release is a no-op.
+    assert_eq!(
+        unsafe { hestia_webtransport_submit_media(cancelled_source.0, OPUS_DATAGRAM, 0, 0, &buffer) },
+        6
+    );
+    let media_ticket = MediaTicket::from_bytes(ticket.bytes);
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
         let client = paired_client(local, &player, host.cert_der()).unwrap();
-        let url = format!("https://127.0.0.1:{port}{CONTROL_PATH}").parse().unwrap();
-        let session = client.connect(url).await.unwrap();
+        let url: url::Url = format!("https://127.0.0.1:{port}{CONTROL_PATH}").parse().unwrap();
+        let session = client.connect(url.clone()).await.unwrap();
+        assert!(!attach_media(&session, cancelled_ticket).await.unwrap());
         assert!(probe(&session).await.unwrap());
+        let media = client.connect(url).await.unwrap();
+        assert!(attach_media(&media, media_ticket).await.unwrap());
+        // SAFETY: The caller holds the source live and transfers immutable static data.
+        assert_eq!(
+            unsafe { hestia_webtransport_submit_media(source.0, OPUS_DATAGRAM, 0, 5_000, &buffer) },
+            0
+        );
+        let datagram = media.recv_datagram().await.unwrap();
+        assert_eq!(parse_opus_datagram(&datagram).unwrap(), (0, 5_000, &PAYLOAD[..]));
         ALLOW_PEER.store(false, Ordering::Release);
         assert!(!probe(&session).await.unwrap());
         session.close(0, "ABI test complete");
@@ -103,6 +172,11 @@ async fn abi_reports_bind_failures_and_runs_until_stopped() {
 
     let started = Instant::now();
     drop(listener);
+    // SAFETY: The source remains owned and valid after the listener exits.
+    assert_eq!(
+        unsafe { hestia_webtransport_submit_media(source.0, OPUS_DATAGRAM, 1, 10_000, &buffer) },
+        6
+    );
     assert!(started.elapsed() < Duration::from_secs(3));
     let _rebound = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
 }

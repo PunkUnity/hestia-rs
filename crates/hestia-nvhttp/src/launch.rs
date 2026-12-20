@@ -1,6 +1,26 @@
 //! `/launch` and `/resume`.
 
 use hestia_crypto::{hex, pairing::random_bytes};
+use url::Url;
+
+pub const BROWSER_CONTROL_PATH: &str = "/hestia/browser/control";
+
+/// The approved WSS path for browser launch offers and host configuration.
+pub fn parse_browser_websocket_url(text: &str) -> Option<Url> {
+    if text.len() > 2048 {
+        return None;
+    }
+    let url = Url::parse(text).ok()?;
+    (url.scheme() == "wss"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == BROWSER_CONTROL_PATH
+        && url.port_or_known_default().is_some_and(|port| port != 0)
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
 
 /// Speaker layout requested from the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,6 +55,18 @@ impl AudioConfig {
     }
 }
 
+/// Experimental media mirror requested alongside the regular GameStream session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaMirrorRequest {
+    #[default]
+    Off,
+    Native,
+    /// The enrolled browser's uncompressed P-256 public key.
+    Browser([u8; 65]),
+    /// Request controller input for the enrolled browser and this launch.
+    BrowserGamepad([u8; 65]),
+}
+
 /// Everything `/launch` (or `/resume`) needs. The remote-input key and key id
 /// are also the AES-GCM key material for the RTSP/control/input streams, so
 /// the streaming layer must reuse the values sent here.
@@ -62,6 +94,7 @@ pub struct LaunchRequest {
     /// the host. Hermes confirms it in the reply
     /// ([`LaunchResponse::strict_gpu_only`]).
     pub strict_gpu_only: bool,
+    pub media_mirror: MediaMirrorRequest,
     /// Apollo/Hermes: desktop scale factor in percent.
     pub scale_factor: Option<u32>,
     pub remote_input_key: [u8; 16],
@@ -87,6 +120,7 @@ impl LaunchRequest {
             virtual_display: false,
             prefer_vulkan_video: false,
             strict_gpu_only: false,
+            media_mirror: MediaMirrorRequest::Off,
             scale_factor: None,
             remote_input_key: random_bytes::<16>(),
             remote_input_key_id: u32::from_be_bytes(random_bytes::<4>()),
@@ -133,11 +167,95 @@ impl LaunchRequest {
         if self.strict_gpu_only {
             q.push(("strictGpuOnly", "1".into()));
         }
+        match self.media_mirror {
+            MediaMirrorRequest::Off => {}
+            MediaMirrorRequest::Native => q.push(("hestiaWebTransportMedia", "1".into())),
+            MediaMirrorRequest::Browser(key) | MediaMirrorRequest::BrowserGamepad(key) => {
+                q.push(("hestiaBrowserWebTransportKey", hex::encode(&key)));
+                if matches!(self.media_mirror, MediaMirrorRequest::BrowserGamepad(_)) {
+                    q.push(("hestiaBrowserWebTransportInput", "1".into()));
+                }
+            }
+        }
         if let Some(scale) = self.scale_factor {
             q.push(("scaleFactor", scale.to_string()));
         }
         q.push(("corever", self.core_version.to_string()));
         q
+    }
+}
+
+/// Optional media offer from the launch peer reached over pinned HTTPS.
+#[derive(Clone)]
+pub struct WebTransportMediaOffer {
+    pub endpoint: std::net::SocketAddr,
+    pub ticket: [u8; 16],
+}
+
+impl std::fmt::Debug for WebTransportMediaOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebTransportMediaOffer")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebTransportMediaOffer {
+    pub(crate) fn from_launch(root: &crate::xml::Element, peer: std::net::SocketAddr) -> Option<Self> {
+        Self::parse(root, peer, "hestiaWebTransportPort", "hestiaWebTransportTicket")
+    }
+
+    fn parse(
+        root: &crate::xml::Element,
+        mut peer: std::net::SocketAddr,
+        port_name: &str,
+        ticket_name: &str,
+    ) -> Option<Self> {
+        let port: u16 = root.child_text(port_name)?.parse().ok()?;
+        let text = root.child_text(ticket_name)?;
+        if port == 0 || text.len() != 32 {
+            return None;
+        }
+        let ticket = hex::decode(text)?.try_into().ok()?;
+        peer.set_port(port);
+        Some(Self { endpoint: peer, ticket })
+    }
+}
+
+/// Browser-owned media offer returned over the paired GameStream connection.
+#[derive(Debug, Clone)]
+pub struct BrowserMediaOffer {
+    pub media: WebTransportMediaOffer,
+    pub certificate_sha256: [u8; 32],
+    /// Optional alternate route supplied with this launch's single-use offer.
+    pub websocket_url: Option<Url>,
+}
+
+impl BrowserMediaOffer {
+    pub(crate) fn from_launch(root: &crate::xml::Element, peer: std::net::SocketAddr) -> Option<Self> {
+        let media = WebTransportMediaOffer::parse(
+            root,
+            peer,
+            "hestiaBrowserWebTransportPort",
+            "hestiaBrowserWebTransportTicket",
+        )?;
+        let certificate = root.child_text("hestiaBrowserWebTransportCertificateSha256")?;
+        if certificate.len() != 64 {
+            return None;
+        }
+        let certificate_sha256 = hex::decode(certificate)?.try_into().ok()?;
+        let mut urls = root.children_named("hestiaBrowserWebSocketUrl");
+        let websocket_url = urls.next().and_then(|value| {
+            if urls.next().is_some() || !value.children.is_empty() {
+                return None;
+            }
+            parse_browser_websocket_url(value.text.trim())
+        });
+        Some(Self {
+            media,
+            certificate_sha256,
+            websocket_url,
+        })
     }
 }
 
@@ -152,6 +270,8 @@ pub struct LaunchResponse {
     pub authenticated_peer: Option<std::net::SocketAddr>,
     /// The host confirmed it enforces a strict GPU-only request.
     pub strict_gpu_only: bool,
+    pub webtransport_media: Option<WebTransportMediaOffer>,
+    pub browser_media: Option<BrowserMediaOffer>,
 }
 
 #[cfg(test)]
@@ -179,6 +299,37 @@ mod tests {
         assert_eq!(get("virtualDisplay"), None);
         assert_eq!(get("preferVulkanVideo"), None);
         assert_eq!(get("strictGpuOnly"), None);
+        assert_eq!(get("hestiaWebTransportMedia"), None);
+        assert_eq!(get("hestiaBrowserWebTransportKey"), None);
+    }
+
+    #[test]
+    fn opts_in_to_media_and_keeps_ticket_out_of_debug() {
+        let mut request = LaunchRequest::new(1, 1920, 1080, 60);
+        request.media_mirror = MediaMirrorRequest::Native;
+        assert!(request.query_pairs().contains(&("hestiaWebTransportMedia", "1".into())));
+
+        let xml = crate::xml::parse("<root><hestiaWebTransportPort>47990</hestiaWebTransportPort><hestiaWebTransportTicket>0123456789abcdef0123456789ABCDEF</hestiaWebTransportTicket></root>").unwrap();
+        let peer = "[2001:db8::1]:47984".parse().unwrap();
+        let offer = WebTransportMediaOffer::from_launch(&xml, peer).unwrap();
+        assert_eq!(offer.endpoint, "[2001:db8::1]:47990".parse().unwrap());
+        assert_eq!(hex::encode(&offer.ticket), "0123456789abcdef0123456789abcdef");
+        assert!(!format!("{offer:?}").contains("0123456789abcdef"));
+    }
+
+    #[test]
+    fn ignores_absent_and_invalid_launch_offers() {
+        let peer = "192.0.2.5:47984".parse().unwrap();
+        for (port, ticket) in [
+            ("0", "0123456789abcdef0123456789abcdef"),
+            ("47990", "too-short"),
+            ("invalid", "0123456789abcdef0123456789abcdef"),
+        ] {
+            let root = crate::xml::parse(&format!("<root><hestiaWebTransportPort>{port}</hestiaWebTransportPort><hestiaWebTransportTicket>{ticket}</hestiaWebTransportTicket></root>")).unwrap();
+            assert!(WebTransportMediaOffer::from_launch(&root, peer).is_none());
+        }
+        let root = crate::xml::parse("<root><sessionUrl0>rtsp://192.0.2.5:48010</sessionUrl0></root>").unwrap();
+        assert!(WebTransportMediaOffer::from_launch(&root, peer).is_none());
     }
 
     #[test]

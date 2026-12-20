@@ -19,10 +19,28 @@ standalone native and browser build harness. The main Hestia Cargo workspace
 does not pull this crate into the application build yet. Keep the spike's
 compatible dependency versions when integrating the crate with a host or app.
 
-The first Hermes consumer still needs an operator opt-in, the live registry and
-route lookup, and paired HTTPS capability advertisement after a successful
-bind. It also needs a paired client run and fallback validation. The current
-binary protocol is a read-only status fixture.
+The staged Hermes adapter wires the optional listeners into the host
+lifecycle. Live paired client runs, browser launch authorization, and
+fallback on deployed hosts remain validation targets.
+
+## Browser admission
+
+`browser_auth` identifies the enrolled P-256 key and verifies a fresh
+Web Crypto signature over a domain-specific challenge containing the
+listener's certificate hash. The host-side admission function checks the
+exact CONNECT path and requires one matching Origin header before accepting
+WebTransport. It returns a browser session only after verifying the proof
+and checking the supplied key approval and current peer address. Callers can
+recheck approval before dispatching requests.
+
+`BrowserListener` binds a dedicated status endpoint and reports the bound
+address and certificate hash. It caps handshakes and authenticated sessions
+at 16 in total, applies connection and request deadlines, and checks current
+approval before each status response. The caller supplies the short-lived
+TLS identity, approved origin, and live enrollment policy. Shutdown drains
+and releases the socket so a caller can rebind with a replacement identity.
+The Chromium status fixture uses this listener. Its media fixture uses the
+shared admission function with a loopback TLS identity and one approved key.
 
 ## Hermes C ABI
 
@@ -42,3 +60,53 @@ cargo test --locked --manifest-path tools/webtransport-control-spike/Cargo.toml 
 The test covers an occupied port, the authenticated status request and live
 origin policy, shutdown, and rebinding the UDP port. Hermes still needs to
 call the ABI from its host lifecycle and advertise only the bound endpoint.
+
+### Browser status C ABI
+
+`hestia_webtransport_browser_start` takes one short-lived browser TLS leaf,
+its key, the approved origin, and a live browser public-key authorization
+callback. It binds the dedicated `/hestia/browser/control` endpoint and returns
+the UDP port and SHA-256 certificate hash after startup. `browser_stop`
+consumes the handle and waits for callback completion. A host can start a
+replacement listener with a new identity and publish the new port and pin
+through its trusted enrollment flow.
+
+### Browser media offers
+
+After authorizing a launch for a specific enrolled browser key, the host can
+call `hestia_webtransport_browser_prepare_media` to obtain a single-use
+ticket and an encoded source. A proved browser session claims the ticket
+using the existing media attach exchange. The browser offer registry keys
+ownership to the approved public key. The native offer registry keys
+ownership to the paired leaf certificate. Only the browser key associated
+with the offer can claim it, and the listener checks current approval and
+route policy during media delivery. `hestia_webtransport_browser_cancel_media`
+cancels a pending offer. Producers use the existing encoded submit and release
+functions.
+
+## Gamepad stream
+
+A host can enable one controller for an individual media offer with
+`EncodedSource::enable_gamepad`. The returned consumer belongs to that
+launch. Its host adapter must check the running session's controller
+permission before applying an update and release the device on
+`GamepadEvent::Ended`. The Hermes adapter uses `hestia_webtransport_enable_gamepad`,
+`hestia_webtransport_poll_gamepad` and `hestia_webtransport_release_gamepad`
+to consume the stream from its input task pool. It enables the stream
+when an authorized browser launch explicitly requests controller input.
+
+After a media claim, `open_gamepad` opens one reliable bidirectional
+stream and writes `HESTIA/2 GAMEPAD`. The host replies with `READY` or
+`DENIED` and finishes its send half. An admitted client writes fixed
+13-byte states on its send half. The first byte is 1 for connected or
+0 for disconnected. A connected record carries little-endian standard
+GameStream button bits, two unsigned trigger values, and four signed
+little-endian stick axes in left X/Y then right X/Y order. The remaining
+bytes of a disconnected record are zero.
+
+A launch allows one accepted stream. The listener checks the live peer
+policy when opening it and for each update. The host queue holds 32 states
+in order. Closing the stream, ending its media session, sending an invalid
+record or exceeding queue capacity releases the controller and clears the
+pending states. The regular GameStream connection can keep running when
+an input stream ends or the offer allows media only.

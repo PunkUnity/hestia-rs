@@ -1,0 +1,607 @@
+//! Observe the optional Hermes media mirror alongside the same GameStream launch.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use hestia_core::nvhttp::NvHttpClient;
+use hestia_core::nvhttp::launch::{BrowserMediaOffer, MediaMirrorRequest, WebTransportMediaOffer};
+use hestia_core::stream::{
+    AudioFormat, AudioSink, EncodedFrame, SessionListener, StreamEvent, SubmitResult, VideoCodec, VideoFormat,
+    VideoSink,
+};
+use hestia_core::{AudioLayout, CodecPreference, DeviceInfo, HestiaClient, StreamSettings, VideoRange};
+use hestia_webtransport::browser_auth::PUBLIC_KEY_LEN;
+use hestia_webtransport::browser_listener::BROWSER_CONTROL_PATH;
+use hestia_webtransport::media::{OPUS_DATAGRAM, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram};
+use hestia_webtransport::{MediaTicket, attach_media};
+use serde_json::json;
+use tokio::sync::oneshot;
+use webtransport_control_spike::paired_endpoint::{Result, connect};
+
+const ATTACH_BUDGET: Duration = Duration::from_millis(750);
+const FORMAT: VideoFormat = VideoFormat {
+    codec: VideoCodec::H264,
+    ten_bit: false,
+    yuv444: false,
+};
+
+const GAP_BUCKET_LIMIT_MS: usize = 1_000;
+
+struct SampleWindow {
+    start: Instant,
+    length: Duration,
+}
+
+impl SampleWindow {
+    fn contains(&self, observed: Instant) -> bool {
+        observed
+            .checked_duration_since(self.start)
+            .is_some_and(|elapsed| elapsed < self.length)
+    }
+}
+
+struct Cadence {
+    units: u64,
+    first: Option<Instant>,
+    last: Option<Instant>,
+    gaps: [u64; GAP_BUCKET_LIMIT_MS + 1],
+    longest: Option<Duration>,
+    gaps_ge_50_ms: u64,
+    gaps_ge_100_ms: u64,
+}
+
+impl Default for Cadence {
+    fn default() -> Self {
+        Self {
+            units: 0,
+            first: None,
+            last: None,
+            gaps: [0; GAP_BUCKET_LIMIT_MS + 1],
+            longest: None,
+            gaps_ge_50_ms: 0,
+            gaps_ge_100_ms: 0,
+        }
+    }
+}
+
+impl Cadence {
+    fn record(&mut self, observed: Instant) {
+        self.units += 1;
+        self.first.get_or_insert(observed);
+        if let Some(last) = self.last.replace(observed) {
+            let gap = observed.duration_since(last);
+            let bucket = gap.as_nanos().div_ceil(1_000_000).min(GAP_BUCKET_LIMIT_MS as u128) as usize;
+            self.gaps[bucket] += 1;
+            self.longest = self.longest.max(Some(gap));
+            self.gaps_ge_50_ms += u64::from(gap >= Duration::from_millis(50));
+            self.gaps_ge_100_ms += u64::from(gap >= Duration::from_millis(100));
+        }
+    }
+
+    fn percentile(&self, percentile: u64) -> Option<Duration> {
+        let samples = self.units.saturating_sub(1);
+        if samples == 0 {
+            return None;
+        }
+        let rank = (samples * percentile).div_ceil(100);
+        let mut total = 0;
+        for (millis, count) in self.gaps.iter().enumerate() {
+            total += count;
+            if total >= rank {
+                return Some(Duration::from_millis(millis as u64));
+            }
+        }
+        None
+    }
+
+    fn print(&self, prefix: &str, steady: Option<(Instant, Instant)>) {
+        let edges = steady.zip(self.first.zip(self.last));
+        let lead = edges.map(|((start, _), (first, _))| first - start);
+        let tail = edges.map(|((_, end), (_, last))| end.saturating_duration_since(last));
+        println!("{prefix}_sample_units={}", self.units);
+        println!("{prefix}_sample_start_to_first_ms={}", elapsed_ms(lead));
+        println!("{prefix}_sample_last_to_end_ms={}", elapsed_ms(tail));
+        println!("{prefix}_sample_gap_count={}", self.units.saturating_sub(1));
+        for percentile in [50, 95, 99] {
+            println!(
+                "{prefix}_sample_gap_p{percentile}_ms={}",
+                elapsed_ms(self.percentile(percentile))
+            );
+        }
+        println!("{prefix}_sample_gap_max_ms={}", elapsed_ms(self.longest));
+        println!("{prefix}_sample_gaps_ge_50_ms={}", self.gaps_ge_50_ms);
+        println!("{prefix}_sample_gaps_ge_100_ms={}", self.gaps_ge_100_ms);
+    }
+}
+
+#[derive(Default)]
+struct TrackStats {
+    first: Option<Duration>,
+    units: u64,
+    bytes: u64,
+    cadence: Cadence,
+}
+
+#[derive(Default)]
+struct Track(Mutex<TrackStats>);
+
+impl Track {
+    fn record(&self, bytes: usize, launch: Instant, window: &OnceLock<SampleWindow>) {
+        self.record_at(bytes, Instant::now(), launch, window.get());
+    }
+
+    fn record_at(&self, bytes: usize, observed: Instant, launch: Instant, window: Option<&SampleWindow>) {
+        let mut stats = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        stats.first.get_or_insert_with(|| observed.duration_since(launch));
+        stats.units += 1;
+        stats.bytes += bytes as u64;
+        if window.is_some_and(|window| window.contains(observed)) {
+            stats.cadence.record(observed);
+        }
+    }
+
+    fn print(&self, prefix: &str, steady: Option<(Instant, Instant)>) {
+        let stats = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        println!("{prefix}_first_ms={}", elapsed_ms(stats.first));
+        println!("{prefix}_units={}", stats.units);
+        println!("{prefix}_bytes={}", stats.bytes);
+        stats.cadence.print(prefix, steady);
+    }
+}
+
+fn elapsed_ms(duration: Option<Duration>) -> String {
+    duration.map_or_else(
+        || "unavailable".into(),
+        |duration| format!("{:.3}", duration.as_secs_f64() * 1000.0),
+    )
+}
+
+struct CountSink {
+    stats: Arc<Track>,
+    launch: Instant,
+    stopped: Arc<AtomicBool>,
+    window: Arc<OnceLock<SampleWindow>>,
+}
+
+impl CountSink {
+    fn record(&self, bytes: usize) {
+        if !self.stopped.load(Ordering::Relaxed) {
+            self.stats.record(bytes, self.launch, &self.window);
+        }
+    }
+}
+
+impl VideoSink for CountSink {
+    fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn submit(&mut self, frame: EncodedFrame) -> SubmitResult {
+        self.record(frame.data.len());
+        SubmitResult::Ok
+    }
+}
+
+impl AudioSink for CountSink {
+    fn setup(&mut self, _: &AudioFormat) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn submit(&mut self, opus: &[u8]) {
+        if !opus.is_empty() {
+            self.record(opus.len());
+        }
+    }
+}
+
+struct GameEvents(Mutex<Option<oneshot::Sender<()>>>);
+
+impl SessionListener for GameEvents {
+    fn on_event(&self, event: StreamEvent) {
+        if matches!(event, StreamEvent::Terminated { .. })
+            && let Some(done) = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+        {
+            let _ = done.send(());
+        }
+    }
+}
+
+#[derive(Default)]
+struct Mirror {
+    video: Track,
+    opus: Track,
+    attached: Option<Duration>,
+    ended: bool,
+    invalid: u64,
+    recovery_windows: u64,
+    video_source_us: Option<u64>,
+    opus_source_us: Option<u64>,
+}
+
+impl Mirror {
+    fn print(&self, steady: Option<(Instant, Instant)>) {
+        println!("webtransport_attach_ms={}", elapsed_ms(self.attached));
+        println!("webtransport_closed_early={}", self.ended);
+        println!("webtransport_invalid_datagrams={}", self.invalid);
+        println!("webtransport_video_recovery_windows={}", self.recovery_windows);
+        if let Some(timestamp) = self.video_source_us {
+            println!("webtransport_video_first_source_us={timestamp}");
+        }
+        if let Some(timestamp) = self.opus_source_us {
+            println!("webtransport_opus_first_source_us={timestamp}");
+        }
+        self.video.print("webtransport_video", steady);
+        self.opus.print("webtransport_opus", steady);
+    }
+
+    fn record(
+        &mut self,
+        assembler: &mut VideoFrameAssembler,
+        datagram: &[u8],
+        launch: Instant,
+        window: &OnceLock<SampleWindow>,
+    ) {
+        match datagram.first() {
+            Some(&VIDEO_DATAGRAM) => match assembler.insert_recovering(datagram) {
+                Ok(new_gap) => {
+                    self.recovery_windows += u64::from(new_gap);
+                    while let Some(frame) = assembler.take_next_recovering(|bytes| {
+                        hestia_core::stream::video::is_keyframe_bitstream(bytes, FORMAT.codec)
+                    }) {
+                        self.video_source_us.get_or_insert(frame.timestamp_us);
+                        self.video.record(frame.bytes.len(), launch, window);
+                    }
+                }
+                Err(_) => self.invalid += 1,
+            },
+            Some(&OPUS_DATAGRAM) => match parse_opus_datagram(datagram) {
+                Ok((_, timestamp, opus)) => {
+                    self.opus_source_us.get_or_insert(timestamp);
+                    self.opus.record(opus.len(), launch, window);
+                }
+                Err(_) => self.invalid += 1,
+            },
+            _ => self.invalid += 1,
+        }
+    }
+}
+
+async fn observe_mirror(
+    client: NvHttpClient,
+    offer: Option<WebTransportMediaOffer>,
+    launch: Instant,
+    window: Arc<OnceLock<SampleWindow>>,
+    mut stop: oneshot::Receiver<()>,
+) -> (&'static str, Mirror) {
+    let Some(offer) = offer else {
+        return ("no offer", Mirror::default());
+    };
+    let attach = async {
+        let session = connect(&client, offer.endpoint).await?;
+        let accepted = attach_media(&session, MediaTicket::from_bytes(offer.ticket)).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(accepted.then_some(session))
+    };
+    let mut stats = Mirror::default();
+    let session = tokio::select! {
+        biased;
+        _ = &mut stop => return ("observation ended during attach", stats),
+        result = tokio::time::timeout(ATTACH_BUDGET, attach) => match result {
+            Ok(Ok(Some(session))) => session,
+            Ok(Ok(None)) => return ("denied", stats),
+            Ok(Err(_)) => return ("unavailable", stats),
+            Err(_) => return ("attach timeout", stats),
+        },
+    };
+    stats.attached = Some(launch.elapsed());
+    let mut assembler = VideoFrameAssembler::default();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            data = session.recv_datagram() => match data {
+                Ok(datagram) => stats.record(&mut assembler, &datagram, launch, &window),
+                Err(_) => {
+                    stats.ended = true;
+                    break;
+                }
+            },
+        }
+    }
+    session.close(0, "media probe complete");
+    ("attached", stats)
+}
+
+fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<(u64, MediaMirrorRequest)> {
+    let mut args = args.peekable();
+    let is_browser = |arg: &OsStr| arg == "--browser" || arg == "--browser-gamepad";
+    let seconds = match args.next_if(|arg| !is_browser(arg)) {
+        Some(arg) => arg.to_str().ok_or("invalid observation length")?.parse::<u64>()?,
+        None => 5,
+    };
+    let mirror = if let Some(option) = args.next_if(|arg| is_browser(arg)) {
+        let key = args.next().ok_or("missing browser public key")?;
+        let key = key.to_str().ok_or("invalid browser public key")?;
+        let key: [u8; PUBLIC_KEY_LEN] = hestia_crypto::hex::decode(key)
+            .and_then(|value| value.try_into().ok())
+            .filter(|value: &[u8; PUBLIC_KEY_LEN]| value[0] == 4)
+            .ok_or("expected an uncompressed P-256 browser public key in hex")?;
+        if option == "--browser-gamepad" {
+            MediaMirrorRequest::BrowserGamepad(key)
+        } else {
+            MediaMirrorRequest::Browser(key)
+        }
+    } else {
+        MediaMirrorRequest::Native
+    };
+    if seconds == 0 || args.next().is_some() {
+        return Err("provide a positive observation length and an optional browser mode and public key".into());
+    }
+    Ok((seconds, mirror))
+}
+
+fn write_browser_offer(mut output: impl Write, offer: Option<&BrowserMediaOffer>) -> io::Result<()> {
+    let offer = offer.map(|offer| {
+        let mut json = json!({
+            "endpoint": format!("https://{}{BROWSER_CONTROL_PATH}", offer.media.endpoint),
+            "certificate_sha256": hestia_crypto::hex::encode(&offer.certificate_sha256),
+            "ticket": hestia_crypto::hex::encode(&offer.media.ticket),
+        });
+        if let Some(url) = &offer.websocket_url {
+            json["websocket_url"] = json!(url.as_str());
+        }
+        json
+    });
+    writeln!(output, "{}", json!({ "browser_offer": offer }))?;
+    output.flush()
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let (Some(data_dir), Some(host_id), Some(app_id)) = (args.next(), args.next(), args.next()) else {
+        return Err(
+            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
+                .into(),
+        );
+    };
+    let (seconds, mirror) = parse_probe_options(args)?;
+    let data_dir = PathBuf::from(data_dir);
+    if !data_dir.join("identity.json").is_file() {
+        return Err("Hestia data directory has no existing paired-client identity".into());
+    }
+    let host_id = host_id.to_str().ok_or("host ID must be UTF-8")?;
+    let app_id = app_id.to_str().ok_or("app ID must be numeric")?.parse()?;
+    let client = HestiaClient::open(data_dir)?;
+    let settings = StreamSettings {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: CodecPreference::H264,
+        audio: AudioLayout::Stereo,
+        video_range: VideoRange::Sdr,
+        ..client.settings()
+    };
+    let launch = Instant::now();
+    let device = DeviceInfo::default();
+    let launched = match mirror {
+        MediaMirrorRequest::Browser(key) => {
+            client.launch_with_browser_media_mirror(host_id, app_id, &device, settings, key)?
+        }
+        MediaMirrorRequest::BrowserGamepad(key) => {
+            client.launch_with_browser_gamepad_mirror(host_id, app_id, &device, settings, key)?
+        }
+        _ => client.launch_with_media_mirror(host_id, app_id, &device, settings)?,
+    };
+    let launch_ready = launch.elapsed();
+    let host = client.stream_host(&launched);
+    let config = launched.stream_config(&[FORMAT])?;
+    let browser_status = if matches!(
+        mirror,
+        MediaMirrorRequest::Browser(_) | MediaMirrorRequest::BrowserGamepad(_)
+    ) {
+        let offer = launched.response.browser_media.as_ref();
+        write_browser_offer(io::stdout().lock(), offer)?;
+        Some(if offer.is_some() {
+            "browser offer issued"
+        } else {
+            "no browser offer"
+        })
+    } else {
+        None
+    };
+    println!("launch_ready_ms={}", elapsed_ms(Some(launch_ready)));
+    println!("launch_resumed={}", launched.response.resumed);
+    let control = client.nvhttp(&launched.host);
+    let offer = launched.response.webtransport_media;
+    let video = Arc::new(Track::default());
+    let opus = Arc::new(Track::default());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let window = Arc::new(OnceLock::new());
+    let video_sink = CountSink {
+        stats: video.clone(),
+        launch,
+        stopped: stopped.clone(),
+        window: window.clone(),
+    };
+    let audio_sink = CountSink {
+        stats: opus.clone(),
+        launch,
+        stopped: stopped.clone(),
+        window: window.clone(),
+    };
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let sampled_from = Instant::now();
+            let (stop, stopping) = oneshot::channel();
+            let mirror = browser_status
+                .is_none()
+                .then(|| tokio::spawn(observe_mirror(control, offer, launch, window.clone(), stopping)));
+            let (terminated, ended) = oneshot::channel();
+            let game = tokio::task::spawn_blocking(move || {
+                host.connect(
+                    config,
+                    Box::new(video_sink),
+                    Box::new(audio_sink),
+                    Arc::new(GameEvents(Mutex::new(Some(terminated)))),
+                )
+            })
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
+            .and_then(|result| result.map_err(Into::into));
+            let game_ready = game.as_ref().ok().map(|_| launch.elapsed());
+            let game_ended_early = if game_ready.is_some() {
+                let window = window.get_or_init(|| SampleWindow {
+                    start: Instant::now(),
+                    length: Duration::from_secs(seconds),
+                });
+                tokio::time::timeout(window.length, ended).await.is_ok()
+            } else {
+                false
+            };
+            let sampled_until = Instant::now();
+            stopped.store(true, Ordering::Relaxed);
+            let _ = stop.send(());
+            println!(
+                "observation_window_ms={}",
+                elapsed_ms(Some(sampled_until - sampled_from))
+            );
+            let steady = window.get().map(|window| {
+                let duration = (sampled_until - window.start).min(window.length);
+                (window.start, window.start + duration)
+            });
+            println!(
+                "steady_window_ms={}",
+                elapsed_ms(steady.map(|(start, end)| end - start))
+            );
+            if let Some(mirror) = mirror {
+                let (status, stats) = mirror.await?;
+                println!("webtransport_status={status}");
+                stats.print(steady);
+            } else if let Some(status) = browser_status {
+                println!("webtransport_status={status}");
+            }
+            println!("gamestream_rtsp_ready_ms={}", elapsed_ms(game_ready));
+            println!("gamestream_closed_early={game_ended_early}");
+            video.print("gamestream_video", steady);
+            opus.print("gamestream_opus", steady);
+            let game = game?;
+            tokio::task::spawn_blocking(move || game.stop()).await?;
+            Ok(())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_probe_accepts_an_enrolled_key_with_or_without_a_duration() {
+        let key = format!("04{}", "12".repeat(64));
+        let sample = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
+        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native));
+        assert_eq!(sample(&["7"]).unwrap(), (7, MediaMirrorRequest::Native));
+        let mut expected = [0x12; PUBLIC_KEY_LEN];
+        expected[0] = 4;
+        assert_eq!(
+            sample(&["--browser", &key]).unwrap(),
+            (5, MediaMirrorRequest::Browser(expected))
+        );
+        assert_eq!(
+            sample(&["7", "--browser", &key]).unwrap(),
+            (7, MediaMirrorRequest::Browser(expected))
+        );
+        assert_eq!(
+            sample(&["--browser-gamepad", &key]).unwrap(),
+            (5, MediaMirrorRequest::BrowserGamepad(expected))
+        );
+        assert!(sample(&["--browser"]).is_err());
+        assert!(sample(&["--browser", "04"]).is_err());
+        assert!(sample(&["--browser", &"12".repeat(65)]).is_err());
+        assert!(sample(&["0", "--browser", &key]).is_err());
+        assert!(sample(&["7", "--browser", &key, "extra"]).is_err());
+    }
+
+    #[test]
+    fn browser_handoff_keeps_the_pinned_address_and_serializes_an_absent_offer() {
+        let mut output = Vec::new();
+        write_browser_offer(&mut output, None).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+            json!({"browser_offer": null})
+        );
+        output.clear();
+        let offer = BrowserMediaOffer {
+            media: WebTransportMediaOffer {
+                endpoint: "[2001:db8::1]:47990".parse().unwrap(),
+                ticket: [0xab; 16],
+            },
+            certificate_sha256: [0x34; 32],
+            websocket_url: None,
+        };
+        write_browser_offer(&mut output, Some(&offer)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+            json!({"browser_offer": {
+                "endpoint": "https://[2001:db8::1]:47990/hestia/browser/control",
+                "certificate_sha256": "34".repeat(32),
+                "ticket": "ab".repeat(16)
+            }})
+        );
+
+        let offer = BrowserMediaOffer {
+            websocket_url: "wss://fallback.example:8443/hestia/browser/control".parse().ok(),
+            ..offer
+        };
+        output.clear();
+        write_browser_offer(&mut output, Some(&offer)).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            record["browser_offer"]["websocket_url"],
+            "wss://fallback.example:8443/hestia/browser/control"
+        );
+    }
+
+    #[test]
+    fn cadence_uses_only_the_shared_sampling_window() {
+        let launch = Instant::now();
+        let window = SampleWindow {
+            start: launch + Duration::from_millis(100),
+            length: Duration::from_millis(300),
+        };
+        let track = Track::default();
+        for millis in [20, 99, 100, 116, 166, 266, 400, 410] {
+            track.record_at(10, launch + Duration::from_millis(millis), launch, Some(&window));
+        }
+        let stats = track.0.lock().unwrap();
+        assert_eq!(stats.first, Some(Duration::from_millis(20)));
+        assert_eq!(stats.units, 8);
+        assert_eq!(stats.bytes, 80);
+        assert_eq!(stats.cadence.units, 4);
+        assert_eq!(stats.cadence.first, Some(window.start));
+        assert_eq!(stats.cadence.last, Some(launch + Duration::from_millis(266)));
+        assert_eq!(stats.cadence.percentile(50), Some(Duration::from_millis(50)));
+        assert_eq!(stats.cadence.percentile(95), Some(Duration::from_millis(100)));
+        assert_eq!(stats.cadence.gaps_ge_50_ms, 2);
+        assert_eq!(stats.cadence.gaps_ge_100_ms, 1);
+    }
+
+    #[test]
+    fn cadence_handles_empty_samples_and_retains_the_exact_longest_gap() {
+        let mut stats = Cadence::default();
+        assert_eq!(stats.percentile(95), None);
+        let start = Instant::now();
+        stats.record(start);
+        assert_eq!(stats.percentile(95), None);
+        let longest = Duration::from_micros(1_510_500);
+        stats.record(start + longest);
+        assert_eq!(stats.percentile(95), Some(Duration::from_secs(1)));
+        assert_eq!(stats.longest, Some(longest));
+        assert_eq!(stats.gaps_ge_100_ms, 1);
+    }
+}
