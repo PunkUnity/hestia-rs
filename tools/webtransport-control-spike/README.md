@@ -532,7 +532,12 @@ buffer sources.
 
 Use `--expect-transport quic` or `--expect-transport websocket` to require
 an authenticated browser media session on that transport and both encoded
-tracks. With `--playout` the check requires decoded video and audio as well.
+tracks. With the playout check enabled, it requires video to reach the canvas
+and decoded audio to reach the Web Audio scheduler. Add the
+`--expect-audio-signal` flag when the host intentionally plays a tone or
+other nonquiet audio. The silent test sink observes digital samples above the
+probe threshold. The audio-signal check also works without a transport
+assertion.
 Use `--expect-transport gamestream` to require a host with no browser offer
 and a GameStream session that receives both tracks. On failure the JSON keeps
 the observed metrics and includes a `validation_error`. Add `--websocket-only`
