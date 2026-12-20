@@ -189,11 +189,50 @@ During the sustained interruption, WebTransport continued to report an
 attached session. Its last video and audio arrived a median of 1.52 s and
 1.61 s before the corresponding GameStream tracks ended. This case needs the
 tail measurement because intervals between consecutive arrivals cover only
-the part before the route was cut. The probe kept both receivers active
-throughout the launch. Switching a single presentation pipeline and timing
-recovery on a physical device remain separate validation steps.
+the part before the route was cut. The probe decoded each path separately
+in this comparison.
 
 [Native paired probe](https://github.com/PunkUnity/hestia-rs/pull/7)
+
+#### Native handoff with a shared decoder
+
+The native paired probe's `--failover` mode uses one H.264 decoder and one
+stereo Opus decoder. It prefers WebTransport after the first complete
+keyframe. After 250 ms without mirror video, it requests a GameStream
+keyframe if the current GameStream picture is predictive. The next
+complete GameStream keyframe switches both tracks. WebTransport can recover
+in the background while the decoder keeps using GameStream.
+
+The replay repeated each profile twice using the same two-second 320×180
+clip, 60 fps H.264, and five-millisecond Opus packets. The relay interrupted
+only the WebTransport UDP route, beginning 500 ms after the first GameStream
+media traffic. The prerecorded GameStream keyframes arrived every 500 ms.
+The fixture could verify handoff at a keyframe, while a live encoder's IDR
+response time still needs measurement.
+
+| WebTransport interruption | Median ICMP RTT | Decoded pictures / Opus packets | Median switch gap, video / Opus |
+| --- | ---: | ---: | ---: |
+| None | 102.8 ms | 120 / 399–400 | No switch |
+| 350 ms | 101.8 ms | 90 / 297–301 | 512 / 517 ms |
+| Through the end of the clip | 101.4 ms | 90–91 / 296–305 | 507 / 513 ms |
+| 350 ms | 2.8 ms | 89–90 / 295–302 | 538 / 531 ms |
+
+Both uninterrupted trials used WebTransport throughout. All six outage
+trials submitted video and audio from GameStream after the switch and
+recorded zero decoder errors or video backlog drops. The relay continued
+to pass GameStream packets during each outage and passed WebTransport
+packets again after the two short-outage profiles.
+
+The packaged Hermes fixture with its listener disabled also sent 74 video
+units and 1,538 nonquiet Opus packets through GameStream. The optimized
+headless decoder produced 66 pictures and decoded all 1,538 audio packets.
+It recorded eight video backlog drops and zero decode errors. The
+unoptimized software decoder did not keep up with that host fixture.
+
+The replay keeps both receivers active. It measures gaps at decoder submission
+and reports decoded output for the selected stream. Physical playback and
+display timing, alternative codecs, and the effect of carrying both routes
+need separate validation.
 
 ### Browser delivery on a shaped 1080p60 link
 

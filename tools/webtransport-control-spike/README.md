@@ -381,6 +381,21 @@ startup and uses a headless presenter. It never saves or plays the decoded
 audio. Run a separate count-only sample to measure transport cadence with the
 decoder work disabled.
 
+### Exercise one decoder pair with GameStream fallback
+
+Add `--failover` to the native software-decode invocation. Once WebTransport
+delivers a keyframe, the probe feeds its H.264 and stereo Opus into one decoder
+pair. During an unavailable offer or a 250 ms video stall, it takes the next
+GameStream keyframe and resets the Opus decoder when changing sources.
+GameStream continues for the rest of that launch even if WebTransport recovers.
+
+Both receivers stay active, so the fixture consumes bandwidth on both routes.
+The report counts units submitted from each route, decoded H.264 pictures and
+Opus packets, and the gap between the last WebTransport and first GameStream
+submission for each track. The gap excludes decode and presentation. An
+unavailable gap means the probe did not submit units on both routes. This mode
+uses a headless presenter and keeps the regular Hestia stream settings intact.
+
 ## Receive a browser-owned media offer
 
 The WASM export `browser_receive_media` accepts the browser endpoint, certificate

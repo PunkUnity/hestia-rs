@@ -1,5 +1,8 @@
 //! Observe the optional Hermes media mirror alongside the same GameStream launch.
 
+#[path = "paired-media/failover.rs"]
+mod failover;
+
 #[path = "paired-media/opus_probe.rs"]
 mod opus_probe;
 
@@ -30,6 +33,7 @@ use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, timeout};
 use webtransport_control_spike::paired_endpoint::{Result, connect};
 
+use failover::{Playback, Route};
 use opus_probe::OpusProbe;
 
 const WIDTH: u32 = 1920;
@@ -197,6 +201,7 @@ impl CountSink {
 struct VideoProbe {
     counter: CountSink,
     decoder: Option<Box<dyn VideoSink>>,
+    playback: Option<Playback>,
 }
 
 impl VideoSink for VideoProbe {
@@ -220,7 +225,9 @@ impl VideoSink for VideoProbe {
     }
 
     fn attach_keyframe_requester(&mut self, requester: KeyframeRequester) {
-        if let Some(decoder) = self.decoder.as_mut() {
+        if let Some(playback) = &self.playback {
+            playback.set_keyframe_requester(requester);
+        } else if let Some(decoder) = self.decoder.as_mut() {
             decoder.attach_keyframe_requester(requester);
         }
     }
@@ -230,6 +237,9 @@ impl VideoSink for VideoProbe {
             return SubmitResult::Ok;
         }
         self.counter.record(frame.data.len());
+        if let Some(playback) = &self.playback {
+            return playback.video(Route::GameStream, frame);
+        }
         self.decoder
             .as_mut()
             .map_or(SubmitResult::Ok, |decoder| decoder.submit(frame))
@@ -286,17 +296,25 @@ impl SoftwareDecode {
 struct AudioProbe {
     counter: CountSink,
     decoder: OpusProbe,
+    playback: Option<Playback>,
 }
 
 impl AudioSink for AudioProbe {
     fn setup(&mut self, format: &AudioFormat) -> std::result::Result<(), String> {
+        if self.playback.is_some() && *format != AudioFormat::stereo() {
+            return Err("the failover probe requires matching stereo Opus on both routes".into());
+        }
         self.decoder.setup(format)
     }
 
     fn submit(&mut self, opus: &[u8]) {
         if !opus.is_empty() && !self.counter.stopped.load(Ordering::Relaxed) {
             self.counter.record(opus.len());
-            self.decoder.record(opus);
+            if let Some(playback) = &self.playback {
+                playback.opus(Route::GameStream, opus);
+            } else {
+                self.decoder.record(opus);
+            }
         }
     }
 }
@@ -328,6 +346,7 @@ struct Mirror {
     decoder: Option<Box<dyn VideoSink>>,
     decoder_keyframe_pending: Arc<AtomicBool>,
     opus_decoder: OpusProbe,
+    playback: Option<Playback>,
 }
 
 impl Mirror {
@@ -368,10 +387,10 @@ impl Mirror {
                     }) {
                         self.video_source_us.get_or_insert(frame.timestamp_us);
                         self.video.record(frame.bytes.len(), launch, window);
-                        if let Some(decoder) = self.decoder.as_mut() {
+                        if self.decoder.is_some() || self.playback.is_some() {
                             let keyframe =
                                 hestia_core::stream::video::is_keyframe_bitstream(&frame.bytes, FORMAT.codec);
-                            let result = decoder.submit(EncodedFrame {
+                            let frame = EncodedFrame {
                                 frame_number: frame.number,
                                 keyframe,
                                 data: frame.bytes,
@@ -379,7 +398,14 @@ impl Mirror {
                                 idr_requested_at: None,
                                 loss_detected_at: None,
                                 host_latency: None,
-                            });
+                            };
+                            let result = if let Some(playback) = &self.playback {
+                                playback.video(Route::WebTransport, frame)
+                            } else {
+                                self.decoder
+                                    .as_mut()
+                                    .map_or(SubmitResult::Ok, |decoder| decoder.submit(frame))
+                            };
                             if result == SubmitResult::NeedKeyframe {
                                 self.decoder_keyframe_pending.store(true, Ordering::Relaxed);
                             }
@@ -402,7 +428,11 @@ impl Mirror {
                         } => {
                             self.opus_source_us.get_or_insert(timestamp_us);
                             self.opus.record(packet.len(), launch, window);
-                            self.opus_decoder.record(&packet);
+                            if let Some(playback) = &self.playback {
+                                playback.opus(Route::WebTransport, &packet);
+                            } else {
+                                self.opus_decoder.record(&packet);
+                            }
                         }
                         AudioPlayout::Gap { .. } => self.opus_gaps += 1,
                     }
@@ -420,9 +450,11 @@ async fn observe_mirror(
     window: Arc<OnceLock<SampleWindow>>,
     mut stop: oneshot::Receiver<()>,
     mut decoder: Option<Box<dyn VideoSink>>,
+    playback: Option<Playback>,
 ) -> (&'static str, Mirror) {
     let mut stats = Mirror {
         opus_decoder: OpusProbe::new(decoder.is_some()),
+        playback,
         ..Mirror::default()
     };
     let Some(offer) = offer else {
@@ -496,7 +528,9 @@ async fn observe_mirror(
     ("attached", stats)
 }
 
-fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<(u64, MediaMirrorRequest, Option<NonZeroU32>)> {
+type ProbeOptions = (u64, MediaMirrorRequest, Option<NonZeroU32>, bool);
+
+fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOptions> {
     let mut args = args.peekable();
     let seconds = match args.next_if(|arg| !arg.as_encoded_bytes().starts_with(b"--")) {
         Some(arg) => arg.to_str().ok_or("invalid observation length")?.parse::<u64>()?,
@@ -508,8 +542,10 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<(u64, Med
 
     let mut mirror = MediaMirrorRequest::Native;
     let mut bitrate = None;
+    let mut failover = false;
     while let Some(option) = args.next() {
         match option.to_str() {
+            Some("--failover") if !failover => failover = true,
             Some("--bitrate-kbps") if bitrate.is_none() => {
                 let value = args.next().ok_or("missing bitrate in kbps")?;
                 bitrate = Some(value.to_str().ok_or("invalid bitrate in kbps")?.parse()?);
@@ -530,7 +566,10 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<(u64, Med
             _ => return Err(format!("unexpected or repeated option {}", option.to_string_lossy()).into()),
         }
     }
-    Ok((seconds, mirror, bitrate))
+    if failover && mirror != MediaMirrorRequest::Native {
+        return Err("--failover requires the native media probe".into());
+    }
+    Ok((seconds, mirror, bitrate, failover))
 }
 
 fn write_browser_offer(mut output: impl Write, offer: Option<&BrowserMediaOffer>) -> io::Result<()> {
@@ -553,13 +592,20 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let (Some(data_dir), Some(host_id), Some(app_id)) = (args.next(), args.next(), args.next()) else {
         return Err(
-            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
+            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--failover] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
                 .into(),
         );
     };
-    let (seconds, mirror, bitrate) = parse_probe_options(args)?;
-    let game_decode = SoftwareDecode::new(mirror)?;
-    let mirror_decode = SoftwareDecode::new(mirror)?;
+    let (seconds, mirror, bitrate, failover) = parse_probe_options(args)?;
+    if failover && !cfg!(feature = "software-decode") {
+        return Err("--failover requires a build with the software-decode feature".into());
+    }
+    let mut game_decode = SoftwareDecode::new(mirror)?;
+    let mirror_decode = if failover {
+        SoftwareDecode::default()
+    } else {
+        SoftwareDecode::new(mirror)?
+    };
     let data_dir = PathBuf::from(data_dir);
     if !data_dir.join("identity.json").is_file() {
         return Err("Hestia data directory has no existing paired-client identity".into());
@@ -614,6 +660,12 @@ fn main() -> Result<()> {
     println!("stream_bitrate_kbps={}", config.bitrate_kbps);
     let control = client.nvhttp(&launched.host);
     let offer = launched.response.webtransport_media;
+    let playback = if failover {
+        let decoder = game_decode.sink.take().ok_or("no native software decoder")?;
+        Some(Playback::new(decoder, offer.is_some())?)
+    } else {
+        None
+    };
     let video = Arc::new(Track::default());
     let opus = Arc::new(Track::default());
     let stopped = Arc::new(AtomicBool::new(false));
@@ -626,6 +678,7 @@ fn main() -> Result<()> {
             window: window.clone(),
         },
         decoder: game_decode.sink,
+        playback: playback.clone(),
     };
     let opus_decoder = OpusProbe::new(video_sink.decoder.is_some());
     let opus_metrics = opus_decoder.metrics();
@@ -637,6 +690,7 @@ fn main() -> Result<()> {
             window: window.clone(),
         },
         decoder: opus_decoder,
+        playback: playback.clone(),
     };
 
     tokio::runtime::Builder::new_current_thread()
@@ -646,14 +700,24 @@ fn main() -> Result<()> {
             let sampled_from = Instant::now();
             let (stop, stopping) = oneshot::channel();
             let mirror = browser_status.is_none().then(|| {
-                tokio::spawn(observe_mirror(
-                    control,
-                    offer,
-                    launch,
-                    window.clone(),
-                    stopping,
-                    mirror_decode.sink,
-                ))
+                let window = window.clone();
+                let playback = playback.clone();
+                tokio::spawn(async move {
+                    let report = observe_mirror(
+                        control,
+                        offer,
+                        launch,
+                        window,
+                        stopping,
+                        mirror_decode.sink,
+                        playback.clone(),
+                    )
+                    .await;
+                    if let Some(playback) = playback {
+                        playback.mirror_ended();
+                    }
+                    report
+                })
             });
             let (terminated, ended) = oneshot::channel();
             let game = tokio::task::spawn_blocking(move || {
@@ -708,8 +772,11 @@ fn main() -> Result<()> {
             if let Some(metrics) = opus_metrics {
                 metrics.print("gamestream_opus");
             }
+            if let Some(playback) = &playback {
+                playback.finish();
+            }
             if let Some(report) = game_decode.report {
-                report("gamestream_video");
+                report(if failover { "playback_video" } else { "gamestream_video" });
             }
             if let Some(report) = mirror_decode.report {
                 report("webtransport_video");
@@ -726,21 +793,21 @@ mod tests {
     fn browser_probe_accepts_an_enrolled_key_with_or_without_a_duration() {
         let key = format!("04{}", "12".repeat(64));
         let sample = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
-        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native, None));
-        assert_eq!(sample(&["7"]).unwrap(), (7, MediaMirrorRequest::Native, None));
+        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native, None, false));
+        assert_eq!(sample(&["7"]).unwrap(), (7, MediaMirrorRequest::Native, None, false));
         let mut expected = [0x12; PUBLIC_KEY_LEN];
         expected[0] = 4;
         assert_eq!(
             sample(&["--browser", &key]).unwrap(),
-            (5, MediaMirrorRequest::Browser(expected), None)
+            (5, MediaMirrorRequest::Browser(expected), None, false)
         );
         assert_eq!(
             sample(&["7", "--browser", &key]).unwrap(),
-            (7, MediaMirrorRequest::Browser(expected), None)
+            (7, MediaMirrorRequest::Browser(expected), None, false)
         );
         assert_eq!(
             sample(&["--browser-gamepad", &key]).unwrap(),
-            (5, MediaMirrorRequest::BrowserGamepad(expected), None)
+            (5, MediaMirrorRequest::BrowserGamepad(expected), None, false)
         );
         assert!(sample(&["--browser"]).is_err());
         assert!(sample(&["--browser", "04"]).is_err());
@@ -756,18 +823,31 @@ mod tests {
         let parse = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
         assert_eq!(
             parse(&["--bitrate-kbps", "6000"]).unwrap(),
-            (5, MediaMirrorRequest::Native, NonZeroU32::new(6000))
+            (5, MediaMirrorRequest::Native, NonZeroU32::new(6000), false)
         );
         let mut browser = [0x12; PUBLIC_KEY_LEN];
         browser[0] = 4;
         assert_eq!(
             parse(&["15", "--bitrate-kbps", "16000", "--browser", &key]).unwrap(),
-            (15, MediaMirrorRequest::Browser(browser), NonZeroU32::new(16000))
+            (15, MediaMirrorRequest::Browser(browser), NonZeroU32::new(16000), false)
         );
         assert!(parse(&["--bitrate-kbps", "0"]).is_err());
         assert!(parse(&["--bitrate-kbps", "-1"]).is_err());
         assert!(parse(&["--bitrate-kbps"]).is_err());
         assert!(parse(&["--bitrate-kbps", "6000", "--bitrate-kbps", "16000"]).is_err());
+    }
+
+    #[test]
+    fn failover_is_opt_in_and_only_available_for_the_native_probe() {
+        let parse = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
+        let key = format!("04{}", "12".repeat(64));
+        assert_eq!(
+            parse(&["--failover"]).unwrap(),
+            (5, MediaMirrorRequest::Native, None, true)
+        );
+        assert!(parse(&["--failover", "--failover"]).is_err());
+        assert!(parse(&["--failover", "--browser", &key]).is_err());
+        assert!(parse(&["--browser", &key, "--failover"]).is_err());
     }
 
     #[test]
