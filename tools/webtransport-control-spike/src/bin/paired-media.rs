@@ -1,7 +1,8 @@
 //! Observe the optional Hermes media mirror alongside the same GameStream launch.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -357,32 +358,41 @@ async fn observe_mirror(
     ("attached", stats)
 }
 
-fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<(u64, MediaMirrorRequest)> {
+fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<(u64, MediaMirrorRequest, Option<NonZeroU32>)> {
     let mut args = args.peekable();
-    let is_browser = |arg: &OsStr| arg == "--browser" || arg == "--browser-gamepad";
-    let seconds = match args.next_if(|arg| !is_browser(arg)) {
+    let seconds = match args.next_if(|arg| !arg.as_encoded_bytes().starts_with(b"--")) {
         Some(arg) => arg.to_str().ok_or("invalid observation length")?.parse::<u64>()?,
         None => 5,
     };
-    let mirror = if let Some(option) = args.next_if(|arg| is_browser(arg)) {
-        let key = args.next().ok_or("missing browser public key")?;
-        let key = key.to_str().ok_or("invalid browser public key")?;
-        let key: [u8; PUBLIC_KEY_LEN] = hestia_crypto::hex::decode(key)
-            .and_then(|value| value.try_into().ok())
-            .filter(|value: &[u8; PUBLIC_KEY_LEN]| value[0] == 4)
-            .ok_or("expected an uncompressed P-256 browser public key in hex")?;
-        if option == "--browser-gamepad" {
-            MediaMirrorRequest::BrowserGamepad(key)
-        } else {
-            MediaMirrorRequest::Browser(key)
-        }
-    } else {
-        MediaMirrorRequest::Native
-    };
-    if seconds == 0 || args.next().is_some() {
-        return Err("provide a positive observation length and an optional browser mode and public key".into());
+    if seconds == 0 {
+        return Err("provide a positive observation length".into());
     }
-    Ok((seconds, mirror))
+
+    let mut mirror = MediaMirrorRequest::Native;
+    let mut bitrate = None;
+    while let Some(option) = args.next() {
+        match option.to_str() {
+            Some("--bitrate-kbps") if bitrate.is_none() => {
+                let value = args.next().ok_or("missing bitrate in kbps")?;
+                bitrate = Some(value.to_str().ok_or("invalid bitrate in kbps")?.parse()?);
+            }
+            Some("--browser" | "--browser-gamepad") if mirror == MediaMirrorRequest::Native => {
+                let key = args.next().ok_or("missing browser public key")?;
+                let key = key.to_str().ok_or("invalid browser public key")?;
+                let key: [u8; PUBLIC_KEY_LEN] = hestia_crypto::hex::decode(key)
+                    .and_then(|value| value.try_into().ok())
+                    .filter(|value: &[u8; PUBLIC_KEY_LEN]| value[0] == 4)
+                    .ok_or("expected an uncompressed P-256 browser public key in hex")?;
+                mirror = if option == "--browser-gamepad" {
+                    MediaMirrorRequest::BrowserGamepad(key)
+                } else {
+                    MediaMirrorRequest::Browser(key)
+                };
+            }
+            _ => return Err(format!("unexpected or repeated option {}", option.to_string_lossy()).into()),
+        }
+    }
+    Ok((seconds, mirror, bitrate))
 }
 
 fn write_browser_offer(mut output: impl Write, offer: Option<&BrowserMediaOffer>) -> io::Result<()> {
@@ -405,11 +415,11 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let (Some(data_dir), Some(host_id), Some(app_id)) = (args.next(), args.next(), args.next()) else {
         return Err(
-            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
+            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
                 .into(),
         );
     };
-    let (seconds, mirror) = parse_probe_options(args)?;
+    let (seconds, mirror, bitrate) = parse_probe_options(args)?;
     let data_dir = PathBuf::from(data_dir);
     if !data_dir.join("identity.json").is_file() {
         return Err("Hestia data directory has no existing paired-client identity".into());
@@ -417,7 +427,7 @@ fn main() -> Result<()> {
     let host_id = host_id.to_str().ok_or("host ID must be UTF-8")?;
     let app_id = app_id.to_str().ok_or("app ID must be numeric")?.parse()?;
     let client = HestiaClient::open(data_dir)?;
-    let settings = StreamSettings {
+    let mut settings = StreamSettings {
         width: 1920,
         height: 1080,
         fps: 60,
@@ -426,6 +436,10 @@ fn main() -> Result<()> {
         video_range: VideoRange::Sdr,
         ..client.settings()
     };
+    if let Some(bitrate) = bitrate {
+        settings.bitrate_kbps = bitrate.get();
+    }
+    let requested_bitrate_kbps = settings.bitrate_kbps;
     let launch = Instant::now();
     let device = DeviceInfo::default();
     let launched = match mirror {
@@ -456,6 +470,8 @@ fn main() -> Result<()> {
     };
     println!("launch_ready_ms={}", elapsed_ms(Some(launch_ready)));
     println!("launch_resumed={}", launched.response.resumed);
+    println!("requested_bitrate_kbps={requested_bitrate_kbps}");
+    println!("stream_bitrate_kbps={}", config.bitrate_kbps);
     let control = client.nvhttp(&launched.host);
     let offer = launched.response.webtransport_media;
     let video = Arc::new(Track::default());
@@ -546,27 +562,48 @@ mod tests {
     fn browser_probe_accepts_an_enrolled_key_with_or_without_a_duration() {
         let key = format!("04{}", "12".repeat(64));
         let sample = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
-        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native));
-        assert_eq!(sample(&["7"]).unwrap(), (7, MediaMirrorRequest::Native));
+        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native, None));
+        assert_eq!(sample(&["7"]).unwrap(), (7, MediaMirrorRequest::Native, None));
         let mut expected = [0x12; PUBLIC_KEY_LEN];
         expected[0] = 4;
         assert_eq!(
             sample(&["--browser", &key]).unwrap(),
-            (5, MediaMirrorRequest::Browser(expected))
+            (5, MediaMirrorRequest::Browser(expected), None)
         );
         assert_eq!(
             sample(&["7", "--browser", &key]).unwrap(),
-            (7, MediaMirrorRequest::Browser(expected))
+            (7, MediaMirrorRequest::Browser(expected), None)
         );
         assert_eq!(
             sample(&["--browser-gamepad", &key]).unwrap(),
-            (5, MediaMirrorRequest::BrowserGamepad(expected))
+            (5, MediaMirrorRequest::BrowserGamepad(expected), None)
         );
         assert!(sample(&["--browser"]).is_err());
         assert!(sample(&["--browser", "04"]).is_err());
         assert!(sample(&["--browser", &"12".repeat(65)]).is_err());
         assert!(sample(&["0", "--browser", &key]).is_err());
         assert!(sample(&["7", "--browser", &key, "extra"]).is_err());
+        assert!(sample(&["--browser", &key, "--browser-gamepad", &key]).is_err());
+    }
+
+    #[test]
+    fn bitrate_can_be_selected_with_native_and_browser_launches() {
+        let key = format!("04{}", "12".repeat(64));
+        let parse = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
+        assert_eq!(
+            parse(&["--bitrate-kbps", "6000"]).unwrap(),
+            (5, MediaMirrorRequest::Native, NonZeroU32::new(6000))
+        );
+        let mut browser = [0x12; PUBLIC_KEY_LEN];
+        browser[0] = 4;
+        assert_eq!(
+            parse(&["15", "--bitrate-kbps", "16000", "--browser", &key]).unwrap(),
+            (15, MediaMirrorRequest::Browser(browser), NonZeroU32::new(16000))
+        );
+        assert!(parse(&["--bitrate-kbps", "0"]).is_err());
+        assert!(parse(&["--bitrate-kbps", "-1"]).is_err());
+        assert!(parse(&["--bitrate-kbps"]).is_err());
+        assert!(parse(&["--bitrate-kbps", "6000", "--bitrate-kbps", "16000"]).is_err());
     }
 
     #[test]

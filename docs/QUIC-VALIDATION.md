@@ -93,6 +93,36 @@ Separate runs used headless software decode. One unshaped LAN trial delivered
 GameStream comparison still needs matched encodes and physical presentation
 timing.
 
+#### A lower encoder rate and smaller keyframe bursts
+
+A second receive-only comparison used the same motion source and a video
+buffering verifier (VBV) to vary the encoded rate and the first IDR's size.
+The simulated link again used roughly 100 ms RTT and a 40 ms downlink queue.
+The columns count video units delivered by the browser receiver in each
+two-second trial.
+
+| Downlink | Encoder buffer | Measured video rate | First IDR | QUIC CUBIC | QUIC BBR | WebSocket |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 Mbps | wide | 6.07 Mbps | 104,686 B | 82, 85 | 33, 120, 90 | 120, 120 |
+| 10 Mbps | tight | 5.90 Mbps | 20,543 B | 90, 87 | 109, 120, 120 | 120, 120 |
+| 24 Mbps | tight | 15.75 Mbps | 50,277 B | 91, 87 | 119, 89 | 100, 104 |
+
+The 6 Mbps encodes restored delivery on the 10 Mbps profile. WebSocket
+delivered all video and Opus in both repeats for each encoder buffer. The
+tighter buffer reduced the first IDR from 104,686 to 20,543 bytes. Opus
+delivery with the tight buffer was 98 and 99 packets for CUBIC and 99,
+100, and 99 for BBR. Pre-run RTT averaged 101–106 ms in 19 trials and
+156 ms in one tight-buffer BBR trial. The wide- and tight-buffer BBR
+groups each include a third run at roughly 101 ms. The 24 Mbps comparison
+reduced both the opening IDR and the measured average rate compared with
+the earlier encode.
+
+The paired probe can request a bitrate for a matched live run and records
+both the requested value and the client's GameStream configuration.
+These tests still use prerecorded media and headless reception. Live
+capture, input-to-present latency, and a congestion-controller choice
+remain open.
+
 ### Paired browser status over WSS
 
 The fallback fixture reused Hestia's QUIC browser challenge and status

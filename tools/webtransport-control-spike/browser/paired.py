@@ -43,9 +43,13 @@ class PairedRun:
         with self.lock:
             if self.probe is not None:
                 raise ValueError("a launch has already been requested")
+            bitrate = (
+                ["--bitrate-kbps", str(self.args.bitrate_kbps)]
+                if self.args.bitrate_kbps is not None else []
+            )
             self.probe = subprocess.Popen([
                 self.args.probe.resolve(), self.args.data_dir.resolve(), self.args.host_id,
-                str(self.args.app_id), str(self.args.seconds),
+                str(self.args.app_id), str(self.args.seconds), *bitrate,
                 "--browser-gamepad" if self.args.gamepad else "--browser", public_key,
             ], stdout=subprocess.PIPE, text=True)
         first_line = self.probe.stdout.readline()
@@ -210,6 +214,7 @@ def main():
     parser.add_argument("--headed", action="store_true", help="show Chromium for a physical controller test")
     parser.add_argument("--audio-worklet", action="store_true", help="render timestamped audio on an AudioWorklet")
     parser.add_argument("--seconds", type=int, default=15)
+    parser.add_argument("--bitrate-kbps", type=int, help="requested stream bitrate for a sample")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 1 <= args.seconds <= 2_147_000:
         parser.error("provide a valid port and a positive capture duration")
@@ -221,6 +226,10 @@ def main():
         parser.error("--playout requires sample")
     if args.gamepad and args.command != "sample":
         parser.error("--gamepad requires sample")
+    if args.bitrate_kbps is not None and (
+        args.command != "sample" or not 1 <= args.bitrate_kbps <= 0xffff_ffff
+    ):
+        parser.error("--bitrate-kbps requires sample and a positive bitrate in kbps")
     if args.command == "sample" and any(
         value is None for value in (args.probe, args.bindings, args.data_dir, args.host_id, args.app_id)
     ):
