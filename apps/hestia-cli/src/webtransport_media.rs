@@ -16,11 +16,10 @@ use hestia_core::stream::{
 use hestia_webtransport::media::{
     AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
 };
-use hestia_webtransport::native::connect_paired;
-use hestia_webtransport::{MediaTicket, attach_media, request_keyframe};
+use hestia_webtransport::native::{KeyframeRequests, connect_paired};
+use hestia_webtransport::{MediaTicket, attach_media};
 use tokio::sync::oneshot;
-use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval_at, timeout};
+use tokio::time::timeout;
 
 pub(super) const MIRROR_FORMAT: VideoFormat = VideoFormat {
     codec: VideoCodec::H264,
@@ -28,7 +27,6 @@ pub(super) const MIRROR_FORMAT: VideoFormat = VideoFormat {
     yuv444: false,
 };
 const ATTACH_TIMEOUT: Duration = Duration::from_millis(750);
-const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 
 type SharedVideo = Arc<Mutex<RoutedVideo>>;
 type SharedAudio = Arc<Mutex<RoutedAudio>>;
@@ -399,9 +397,7 @@ async fn receive(
 
     let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
     let mut opus = OpusReorderBuffer::for_live_stream();
-    let mut requests = JoinSet::new();
-    let mut retry = interval_at(tokio::time::Instant::now() + KEYFRAME_RETRY, KEYFRAME_RETRY);
-    retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut keyframes = KeyframeRequests::after_attach();
     let mut decoder_needs_keyframe = false;
     loop {
         let (closed, game_video) = {
@@ -411,15 +407,11 @@ async fn receive(
         if closed || (game_video && audio.is_none_or(|audio| lock(audio).uses_game_stream())) {
             break;
         }
+        keyframes.set_needed(!game_video && (decoder_needs_keyframe || assembler.needs_keyframe()));
         tokio::select! {
-            _ = requests.join_next(), if !requests.is_empty() => {}
-            _ = retry.tick() => {
-                if requests.is_empty() && (decoder_needs_keyframe || assembler.needs_keyframe()) {
+            sent = keyframes.advance(&session) => {
+                if sent {
                     decoder_needs_keyframe = false;
-                    let session = session.clone();
-                    requests.spawn(async move {
-                        let _ = timeout(KEYFRAME_RETRY, request_keyframe(&session)).await;
-                    });
                 }
             }
             data = session.recv_datagram() => {
@@ -445,9 +437,13 @@ async fn receive(
                 }
                 let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, VideoCodec::H264);
                 while let Some(picture) = assembler.take_next_recovering(keyframe) {
+                    let is_keyframe = keyframe(&picture.bytes);
+                    if is_keyframe {
+                        decoder_needs_keyframe = false;
+                    }
                     let frame = EncodedFrame {
                         frame_number: picture.number,
-                        keyframe: keyframe(&picture.bytes),
+                        keyframe: is_keyframe,
                         data: picture.bytes,
                         received_at: Instant::now(),
                         idr_requested_at: None,

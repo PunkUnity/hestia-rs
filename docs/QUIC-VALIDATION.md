@@ -334,6 +334,30 @@ playback validation. The original video-only option also completed a
 direct loopback run, with 94 WebTransport pictures decoded and all 400
 Opus packets decoded through the direct GameStream audio path.
 
+#### Native keyframe feedback after a short outage
+
+The CLI and native probe schedule keyframe feedback when the frame
+assembler detects a gap or the decoder asks for a keyframe. Attachment
+still gives the initial request 500 ms, and subsequent requests respect
+the host's 250 ms floor and the receiver's 500 ms retry interval.
+
+An isolated 60 fps H.264 replay alternated four original CLI runs with
+four updated CLI runs. The relay blocked QUIC for 70 ms beginning 500 ms
+after GameStream media started. Unloaded mean ICMP RTT across runs ranged
+from 3.1 to 9.9 ms. The synthetic encoder restarted its prerecorded GOP
+when it received a keyframe request. In the three trials per build that
+reached that feedback path, it received the first request at frame 57
+with the polling code and at frames 34 to 37 with gap-driven feedback.
+Each build also had one short-outage trial without feedback reaching the
+encoder. The updated CLI stayed on WebTransport in three of four trials,
+and the polling build switched to GameStream in all four.
+
+In a separate 700 ms cut, the updated CLI submitted 30 WebTransport
+pictures and 60 GameStream pictures. The relay dropped 27 QUIC packets
+while 59 GameStream packets crossed during the cut. All nine runs
+recorded zero decode errors. The synthetic encoder and short replay
+leave recovery timing with a live hardware encoder open.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
