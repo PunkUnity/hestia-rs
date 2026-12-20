@@ -36,6 +36,7 @@ const RELIABLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const EXPIRY_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 const VIDEO_QUEUE_CAPACITY: usize = 4;
 const AUDIO_QUEUE_CAPACITY: usize = 8;
+const LIVE_VIDEO_DATAGRAM_BURST: usize = 8;
 
 struct Packet {
     sequence: u32,
@@ -371,17 +372,10 @@ impl EncodedSender {
                         packet.payload.as_ref().as_ref(),
                         repair,
                     )?;
-                    for fragment in fragments {
-                        let best_effort = fragment[0] == VIDEO_REPAIR_DATAGRAM;
-                        if deadline.is_some_and(|expire| Instant::now() >= expire) {
-                            if best_effort {
-                                continue;
-                            }
-                            return crate::Result::Ok(false);
-                        }
-                        send_checked_datagram(session, fragment, best_effort, allowed, counters).await?;
-                    }
-                    Ok(true)
+                    send_video_datagrams(fragments, deadline, |fragment, best_effort| {
+                        send_checked_datagram(session, fragment, best_effort, allowed, counters)
+                    })
+                    .await
                 };
                 if submit_before_deadline(deadline, submit).await? == Some(true) {
                     self.counters
@@ -481,6 +475,29 @@ async fn send_reliable_track(
     Ok(())
 }
 
+async fn send_video_datagrams<F: Future<Output = crate::Result<()>>>(
+    fragments: impl Iterator<Item = Vec<u8>>,
+    deadline: Option<Instant>,
+    mut send: impl FnMut(Vec<u8>, bool) -> F,
+) -> crate::Result<bool> {
+    for (index, fragment) in fragments.enumerate() {
+        if deadline.is_some() && index != 0 && index.is_multiple_of(LIVE_VIDEO_DATAGRAM_BURST) {
+            // A ready QUIC send can otherwise fill its queue in one poll.
+            // Yield to the Opus future before submitting the next video burst.
+            tokio::task::yield_now().await;
+        }
+        let best_effort = fragment[0] == VIDEO_REPAIR_DATAGRAM;
+        if deadline.is_some_and(|expire| Instant::now() >= expire) {
+            if best_effort {
+                continue;
+            }
+            return Ok(false);
+        }
+        send(fragment, best_effort).await?;
+    }
+    Ok(true)
+}
+
 async fn submit_before_deadline<T>(
     deadline: Option<Instant>,
     submit: impl Future<Output = crate::Result<T>>,
@@ -547,6 +564,23 @@ mod tests {
             submit_before_deadline(next_deadline, async { Ok(42) }).await.unwrap(),
             Some(42)
         );
+    }
+
+    #[tokio::test]
+    async fn live_video_gives_opus_a_turn_during_an_immediately_ready_burst() {
+        let submitted = std::cell::Cell::new(0);
+        let total = 3 * LIVE_VIDEO_DATAGRAM_BURST;
+        let fragments = std::iter::repeat_with(|| vec![crate::media::VIDEO_DATAGRAM]).take(total);
+        let deadline = Some(Instant::now() + Duration::from_secs(1));
+        let video = send_video_datagrams(fragments, deadline, |_, _| {
+            submitted.set(submitted.get() + 1);
+            std::future::ready(Ok(()))
+        });
+        let opus = async { submitted.get() };
+        let (completed, video_before_opus) = tokio::join!(biased; video, opus);
+        assert!(completed.unwrap());
+        assert_eq!(video_before_opus, LIVE_VIDEO_DATAGRAM_BURST);
+        assert_eq!(submitted.get(), total);
     }
 
     struct TrackedPayload {

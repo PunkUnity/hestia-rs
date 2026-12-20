@@ -299,6 +299,21 @@ Chromium replay decoded all 120 pictures and 400 Opus packets with
 zero host Opus expiries. Its playout reported 242 audio scheduling
 misses. Audible continuity and end-to-end timing remain open.
 
+#### Video submission bursts and Opus scheduling
+
+The live QUIC sender yields after eight video datagrams when a frame
+has more fragments to send. Video and Opus still share the same
+connection. The yield lets the Opus task run while QUIC continues to
+accept video datagrams immediately.
+
+A sender test submitted a 24-datagram frame to a ready transport
+and observed the Opus task run after the first eight datagrams.
+In a paced Chromium replay the receiver repaired the erased opening
+fragment and decoded all 120 pictures and 400 Opus packets.
+The host counted zero Opus expiries, and Chromium reported 231
+audio scheduling misses. Hardware playback and latency under load
+remain open.
+
 #### Opt-in video in the native CLI
 
 The regular `hestia stream` command can request a paired H.264 SDR
