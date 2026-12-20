@@ -639,15 +639,27 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
     const UPDATE_PERIOD: Duration = Duration::from_micros(8_333);
     const UPDATES: i16 = 120;
 
-    async fn sample(with_media: bool, delay: Duration) -> Result<()> {
+    async fn sample(with_media: bool, delay: Duration, downlink_mbps: u32, bbr: bool) -> Result<()> {
         let key = browser_key();
         let key_bytes = key.public_key().as_ref().try_into()?;
-        let listener = bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        use web_transport::quinn::quinn::{TransportConfig, congestion::BbrConfig};
+
+        let mut transport = TransportConfig::default();
+        if bbr {
+            transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
+        }
+        let (cert, key_pair) = tls_identity()?;
+        let listener = BrowserListener::bind_with_transport(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            cert.der().clone(),
+            PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+            transport,
+        )?;
         let local = listener.local_addr()?;
         let relay = if delay.is_zero() {
             None
         } else {
-            Some(udp_delay::Relay::start(local, delay).await?)
+            Some(udp_delay::Relay::start(local, delay, downlink_mbps).await?)
         };
         let request = request(relay.as_ref().map_or(local, |relay| relay.endpoint), ORIGIN_URL);
         let pin = listener.certificate_hash();
@@ -725,6 +737,8 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
             Result::Ok(())
         };
         let mut video_datagrams = 0;
+        let mut video_units = 0;
+        let mut assembler = VideoFrameAssembler::default();
         let mut opus_datagrams = 0;
         let receive_media = async {
             loop {
@@ -733,7 +747,17 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
                     Err(error) => return Result::Err(error.into()),
                 };
                 match datagram.first() {
-                    Some(&VIDEO_DATAGRAM) => video_datagrams += 1,
+                    Some(&VIDEO_DATAGRAM | &hestia_webtransport::media::VIDEO_REPAIR_DATAGRAM) => {
+                        if datagram[0] == VIDEO_DATAGRAM {
+                            video_datagrams += 1;
+                        }
+                        if let Err(error) = assembler.insert_recovering(&datagram) {
+                            return Result::Err(error.into());
+                        }
+                        while assembler.take_next_recovering(|_| true).is_some() {
+                            video_units += 1;
+                        }
+                    }
                     Some(&OPUS_DATAGRAM) => opus_datagrams += 1,
                     _ => (),
                 }
@@ -761,8 +785,18 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
         delays.sort_unstable();
         assert!(delays[0] >= delay);
         let ms = |p: usize| delays[(p * delays.len()).div_ceil(100) - 1].as_secs_f64() * 1_000.0;
+        writer.finish()?;
+        session.close(0, "timing sample complete");
+        let _ = stop.send(());
+        server.await?;
+        let dropped = if let Some(relay) = relay {
+            relay.finish().await?
+        } else {
+            0
+        };
+        let controller = if bbr { "bbr" } else { "cubic" };
         println!(
-            "one_way_ms={} media={with_media} updates={} video_datagrams={video_datagrams} opus_datagrams={opus_datagrams} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+            "controller={controller} downlink_mbps={downlink_mbps} downlink_dropped={dropped} video_units={video_units} one_way_ms={} media={with_media} updates={} video_datagrams={video_datagrams} opus_datagrams={opus_datagrams} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
             delay.as_millis(),
             delays.len(),
             ms(50),
@@ -770,19 +804,19 @@ async fn gamepad_timing_with_and_without_media() -> Result<()> {
             ms(99),
             ms(100)
         );
-        writer.finish()?;
-        session.close(0, "timing sample complete");
-        let _ = stop.send(());
-        server.await?;
-        if let Some(relay) = relay {
-            relay.finish().await?;
-        }
         Ok(())
     }
 
     for delay in [Duration::ZERO, Duration::from_millis(50)] {
-        timeout(Duration::from_secs(10), sample(false, delay)).await??;
-        timeout(Duration::from_secs(10), sample(true, delay)).await??;
+        timeout(Duration::from_secs(10), sample(false, delay, 0, false)).await??;
+        timeout(Duration::from_secs(10), sample(true, delay, 0, false)).await??;
+    }
+    for bbr in [false, true] {
+        timeout(
+            Duration::from_secs(10),
+            sample(true, Duration::from_millis(50), 12, bbr),
+        )
+        .await??;
     }
     Ok(())
 }
