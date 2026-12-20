@@ -406,6 +406,8 @@ In the 84-picture run, the producer queue rejected two additional video
 units. The fixture injected an IDR only for the first gap. All eight QUIC
 gap trials decoded 100 Opus packets. The WebSocket controls observed
 the first request at about 33 ms both before and after the change.
-All eight ordinary QUIC and WebSocket runs decoded 120 pictures and
-100 Opus packets, with no sender queue rejection or expiry. Physical
-LAN and WAN game-capture validation remains open.
+All six ordinary baseline runs and the ordinary candidate QUIC run decoded
+120 pictures and 100 Opus packets without a queue rejection or video expiry.
+The ordinary candidate WebSocket run decoded 76 pictures and 90 Opus packets.
+Its producer queue rejected 17 video units and 10 Opus packets, and four more
+video units expired. Physical LAN and WAN game-capture validation remains open.
