@@ -411,3 +411,27 @@ All six ordinary baseline runs and the ordinary candidate QUIC run decoded
 The ordinary candidate WebSocket run decoded 76 pictures and 90 Opus packets.
 Its producer queue rejected 17 video units and 10 Opus packets, and four more
 video units expired. Physical LAN and WAN game-capture validation remains open.
+
+### Consecutive sender-side video losses
+
+A second loss during the 250 ms sender cooldown remains pending. The next
+video unit after the interval allows one deferred keyframe request. This
+applies to skipped sequences and expired video units on both transports.
+
+The paired Chromium fixture omitted two units, at sequences 10 and 18,
+and returned a prepared IDR each time it observed a request. The same
+two-endpoint link measured about 101–104 ms RTT. Each row covers three runs.
+The times measure from the second omission to the producer observing the
+request.
+
+| Transport | Requests observed after the second gap before the change | With a deferred request |
+| --- | --- | --- |
+| QUIC | 320, 333, 400 ms | 160, 167, 173 ms |
+| WebSocket | 252 ms, 317 ms, one run without a second request | 150, 150, 167 ms |
+
+Some runs also had producer queue rejections. One QUIC candidate run
+observed a request only after the second omission and decoded 76 pictures
+and 80 Opus packets. The producer reported 19 video and 20 Opus queue
+rejections in that run. These measurements describe the sender's recovery
+signal under a controlled loss. Decoder and presentation performance with
+live capture remains to be measured.

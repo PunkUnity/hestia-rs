@@ -21,7 +21,7 @@ use crate::media::{
 pub(crate) const ACTIVE_AUTH_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const LIVE_VIDEO_MAX_AGE: Duration = Duration::from_millis(100);
 const RELIABLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
-const EXPIRY_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
+const SENDER_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 const VIDEO_QUEUE_CAPACITY: usize = 4;
 const AUDIO_QUEUE_CAPACITY: usize = 8;
 
@@ -246,24 +246,31 @@ impl EncodedSource {
 struct VideoRecovery {
     next_sequence: Option<u32>,
     last_request: Option<Instant>,
+    // A loss during the cooldown is retried when video continues.
+    pending: bool,
 }
 
 impl VideoRecovery {
     fn observe(&mut self, sequence: u32, now: Instant, requested: &AtomicBool) {
-        if self
+        self.pending |= self
             .next_sequence
             .replace(sequence.wrapping_add(1))
-            .is_some_and(|next| next != sequence)
-        {
-            self.request_keyframe(now, requested);
-        }
+            .is_some_and(|next| next != sequence);
+        self.request_if_due(now, requested);
     }
 
-    fn request_keyframe(&mut self, now: Instant, requested: &AtomicBool) {
-        if self
-            .last_request
-            .is_none_or(|last| now.duration_since(last) >= EXPIRY_KEYFRAME_INTERVAL)
+    fn note_loss(&mut self, now: Instant, requested: &AtomicBool) {
+        self.pending = true;
+        self.request_if_due(now, requested);
+    }
+
+    fn request_if_due(&mut self, now: Instant, requested: &AtomicBool) {
+        if self.pending
+            && self
+                .last_request
+                .is_none_or(|last| now.duration_since(last) >= SENDER_KEYFRAME_INTERVAL)
         {
+            self.pending = false;
             self.last_request = Some(now);
             requested.store(true, Ordering::Relaxed);
         }
@@ -414,7 +421,7 @@ impl EncodedSender {
                 }
 
                 self.counters.expired_video_units.fetch_add(1, Ordering::Relaxed);
-                recovery.request_keyframe(Instant::now(), &self.keyframe_requested);
+                recovery.note_loss(Instant::now(), &self.keyframe_requested);
             }
             crate::Result::Ok(())
         };
@@ -459,7 +466,7 @@ async fn send_reliable_track(
             recovery.observe(packet.sequence, started, keyframe_requested);
             if age >= LIVE_VIDEO_MAX_AGE {
                 counters.expired_video_units.fetch_add(1, Ordering::Relaxed);
-                recovery.request_keyframe(started, keyframe_requested);
+                recovery.note_loss(started, keyframe_requested);
                 continue;
             }
         }
@@ -537,11 +544,34 @@ mod tests {
 
         let soon = now + Duration::from_millis(100);
         recovery.observe(4, soon, &requested);
-        recovery.request_keyframe(soon, &requested);
+        recovery.note_loss(soon, &requested);
         assert!(!requested.load(Ordering::Relaxed));
 
-        recovery.observe(6, now + EXPIRY_KEYFRAME_INTERVAL, &requested);
+        recovery.observe(6, now + SENDER_KEYFRAME_INTERVAL, &requested);
         assert!(requested.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn video_recovery_requests_one_deferred_keyframe_after_the_cooldown() {
+        let mut recovery = VideoRecovery::default();
+        let requested = AtomicBool::new(false);
+        let now = Instant::now();
+
+        recovery.observe(10, now, &requested);
+        recovery.observe(12, now, &requested);
+        assert!(requested.swap(false, Ordering::Relaxed));
+
+        let during_cooldown = now + Duration::from_millis(100);
+        recovery.observe(14, during_cooldown, &requested);
+        recovery.note_loss(during_cooldown, &requested);
+        recovery.observe(15, during_cooldown, &requested);
+        assert!(!requested.load(Ordering::Relaxed));
+
+        let after_cooldown = now + SENDER_KEYFRAME_INTERVAL;
+        recovery.observe(16, after_cooldown, &requested);
+        assert!(requested.swap(false, Ordering::Relaxed));
+        recovery.observe(17, after_cooldown + SENDER_KEYFRAME_INTERVAL, &requested);
+        assert!(!requested.load(Ordering::Relaxed));
     }
 
     struct TrackedPayload {
