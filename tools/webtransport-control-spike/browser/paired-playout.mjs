@@ -49,7 +49,7 @@ export async function createPairedPlayout(canvas, videoWorker, audioWorklet) {
                         data.copyTo(samples, { planeIndex, format: "f32-planar" });
                         return samples;
                     });
-                    realtime.audio(Math.round(data.timestamp * SAMPLE_RATE / 1_000_000), ...channels);
+                    realtime.audio(data.timestamp, ...channels);
                     audioDecoded++;
                 } catch (error) {
                     audioError = error;
@@ -91,7 +91,12 @@ export async function createPairedPlayout(canvas, videoWorker, audioWorklet) {
         audio(timestampUs, payload) {
             if (audioError) throw audioError;
             start(timestampUs);
-            if (audioWorklet && timestampUs / 1000 + MAX_OPUS_PACKET_MS <= realtime.playbackMs()) {
+            // The worklet can render part of a late block. Buffer sources
+            // discard the whole block once its start time has passed.
+            const expired = audioWorklet
+                ? timestampUs / 1000 + MAX_OPUS_PACKET_MS <= realtime.playbackMs()
+                : realtime.audioStartPassed(timestampUs);
+            if (expired) {
                 audioExpiredBeforeDecode++;
                 return;
             }
