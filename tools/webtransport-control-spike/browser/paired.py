@@ -182,6 +182,7 @@ def run(args):
                         "keyOnly": args.command == "key", "seconds": args.seconds,
                         "playout": args.playout, "videoWorker": args.video_worker,
                         "audioWorklet": args.audio_worklet, "gamepad": args.gamepad,
+                        "websocketOnly": args.websocket_only,
                     }
                 elif self.path == "/offer" and args.command == "sample" and KEY.fullmatch(data):
                     record = state.offer(data.decode("ascii"))
@@ -241,6 +242,7 @@ def main():
     parser.add_argument("--app-id", type=int)
     parser.add_argument("--expect-transport", choices=("quic", "websocket", "gamestream"),
                         help="fail the sample unless this transport delivers both video and Opus")
+    parser.add_argument("--websocket-only", action="store_true", help="use the advertised WSS endpoint directly")
     parser.add_argument("--playout", action="store_true", help="decode and schedule browser video and audio")
     parser.add_argument("--video-worker", action="store_true", help="decode and draw video in a dedicated worker")
     parser.add_argument("--gamepad", action="store_true", help="request one browser controller on this launch")
@@ -256,6 +258,8 @@ def main():
         parser.error("--audio-worklet requires --playout")
     if args.expect_transport is not None and args.command != "sample":
         parser.error("--expect-transport requires sample")
+    if args.websocket_only and args.command != "sample":
+        parser.error("--websocket-only requires sample")
     if args.playout and args.command != "sample":
         parser.error("--playout requires sample")
     if args.gamepad and args.command != "sample":

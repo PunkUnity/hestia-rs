@@ -78,6 +78,8 @@ async function run() {
     const { default: init, browser_receive_media } = await import("/webtransport_control_spike.js");
     await init();
     const { browser_offer: offer } = await post("/offer", keyHex);
+    const websocket = websocketEndpoint(offer?.websocket_url);
+    if (config.websocketOnly && !websocket) throw new Error("The paired host did not offer WSS media");
     if (!offer) return { browser_media_status: "no offer" };
     const certificatePin = bytes(offer.certificate_sha256, 32);
     const ticket = bytes(offer.ticket, 16);
@@ -151,10 +153,9 @@ async function run() {
     };
     let selected;
     try {
-        const websocket = websocketEndpoint(offer.websocket_url);
         if (websocket) {
             selected = await connectBrowserTransport({
-                quic: globalThis.WebTransport && (() => new WebTransport(offer.endpoint, {
+                quic: !config.websocketOnly && globalThis.WebTransport && (() => new WebTransport(offer.endpoint, {
                     serverCertificateHashes: [{ algorithm: "sha-256", value: certificatePin }],
                 })),
                 websocket: () => new WebTransportWs(websocket, { protocols: ["hestia-v2"] }),

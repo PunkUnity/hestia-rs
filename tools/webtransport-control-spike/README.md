@@ -440,7 +440,9 @@ an authenticated browser media session on that transport and both encoded
 tracks. With `--playout` the check requires decoded video and audio as well.
 Use `--expect-transport gamestream` to require a host with no browser offer
 and a GameStream session that receives both tracks. On failure the JSON keeps
-the observed metrics and includes a `validation_error`.
+the observed metrics and includes a `validation_error`. Add `--websocket-only`
+to exercise the advertised WSS endpoint directly. The normal sample still
+races the approved endpoints.
 
 ## Sample a browser controller
 
