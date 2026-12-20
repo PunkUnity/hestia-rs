@@ -116,19 +116,46 @@ async function run() {
 
     const { default: init, browser_receive_media } = await import("/webtransport_control_spike.js");
     await init();
-    const { browser_offer: offer } = await post("/offer", keyHex);
-    const websocket = websocketEndpoint(offer?.websocket_url);
-    if (config.websocketOnly && !websocket) throw new Error("The paired host did not offer WSS media");
-    if (!offer) return { browser_media_status: "no offer" };
-    const certificatePin = bytes(offer.certificate_sha256, 32);
-    const ticket = bytes(offer.ticket, 16);
-
     const stats = {
         browser_media_status: "attach timeout",
         attach_ms: null,
         video: { units: 0, bytes: 0, first_ms: null, first_source_us: null, first_sequence: null },
         opus: { units: 0, bytes: 0, gaps: 0, first_ms: null, first_source_us: null, first_sequence: null },
     };
+    let playout;
+    try {
+        if (config.playout) {
+            const started = performance.now();
+            try {
+                const { createPairedPlayout } = await import("./paired-playout.mjs");
+                playout = await createPairedPlayout(document.querySelector("canvas"), config.videoWorker, config.audioWorklet);
+            } catch (error) {
+                stats.playout_error = String(error);
+            }
+            stats.playout_init_ms = performance.now() - started;
+        }
+
+        const { browser_offer: offer } = await post("/offer", keyHex);
+        const offerReceived = performance.now();
+        if (!offer && !config.websocketOnly) return { browser_media_status: "no offer" };
+        const sign = async challenge => new Uint8Array(await crypto.subtle.sign(
+            { name: "ECDSA", hash: "SHA-256" }, identity.privateKey, challenge,
+        ));
+        return await receiveBrowserMedia(config, offer, {
+            browser_receive_media, publicKey, sign, playout, stats, offerReceived,
+        });
+    } finally {
+        await playout?.close();
+    }
+}
+
+async function receiveBrowserMedia(config, offer, {
+    browser_receive_media, publicKey, sign, playout, stats, offerReceived,
+}) {
+    const websocket = websocketEndpoint(offer?.websocket_url);
+    if (config.websocketOnly && !websocket) throw new Error("The paired host did not offer WSS media");
+    const certificatePin = bytes(offer.certificate_sha256, 32);
+    const ticket = bytes(offer.ticket, 16);
     const record = (track, sequence, timestamp, payload) => {
         track.units++;
         track.bytes += payload.length;
@@ -146,15 +173,6 @@ async function run() {
             stats.gamepad = { status: "unavailable", error: String(error) };
         }
     }
-    let playout;
-    if (config.playout) {
-        try {
-            const { createPairedPlayout } = await import("./paired-playout.mjs");
-            playout = await createPairedPlayout(document.querySelector("canvas"), config.videoWorker, config.audioWorklet);
-        } catch (error) {
-            stats.playout_error = String(error);
-        }
-    }
     function schedule(track, ...args) {
         if (stats.playout_error) return;
         try {
@@ -168,12 +186,11 @@ async function run() {
     const started = performance.now();
     const stop = Promise.withResolvers();
     const timeout = setTimeout(stop.resolve, config.seconds * 1000 + 4000);
-    const sign = async challenge => new Uint8Array(await crypto.subtle.sign(
-        { name: "ECDSA", hash: "SHA-256" }, identity.privateKey, challenge,
-    ));
     const onReady = () => {
         stats.browser_media_status = "attached";
-        stats.attach_ms = performance.now() - started;
+        const attached = performance.now();
+        stats.attach_ms = attached - started;
+        stats.offer_response_to_attach_ms = attached - offerReceived;
         if (gamepad) {
             stats.gamepad.status = stats.browser_transport === "websocket"
                 ? "requires WebTransport"
@@ -234,8 +251,6 @@ async function run() {
             }
         } catch (error) {
             stats.playout_error = String(error);
-        } finally {
-            await playout.close();
         }
     }
     return stats;

@@ -499,7 +499,10 @@ The loopback check used a private PulseAudio null sink. The probe reports its
 audio route as `"MediaStream"` on Firefox or `"silent sink"` on Chromium.
 The MediaStream destination keeps the probe's PCM in the browser.
 If Web Audio stays suspended, the sample reports a playout error and
-still collects encoded transport metrics.
+still collects encoded transport metrics. The browser prepares playout before
+requesting the launch so the host's media offer begins after this setup.
+`playout_init_ms` measures local preparation. `offer_response_to_attach_ms`
+measures the time from the browser receiving the offer to media attachment.
 
 The driver asks the paired Hestia client to launch or resume a 1080p60
 H.264 SDR stereo session. It reads the first JSON record from the local
