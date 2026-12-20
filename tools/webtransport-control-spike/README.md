@@ -462,7 +462,7 @@ within its usual window. A jump beyond that window starts a new run at the recei
 timestamp. Callers can use that jump to rebase their audio schedule. Decoder
 configuration and audio and video playout belong to the caller.
 
-## Sample a paired launch from Chromium
+## Sample a paired launch from a browser
 
 Pass `--bitrate-kbps` to the browser runner to forward the same bitrate
 override to the paired probe.
@@ -477,7 +477,7 @@ python3 browser/paired.py key --profile target/paired-browser --port 5173
 
 Enroll the returned public key and origin in Hermes using
 `hestia_browser_webtransport_keys` and `hestia_browser_webtransport_origin`.
-The Chromium profile retains the private key in IndexedDB. Use the same
+The browser profile retains the private key in IndexedDB. Use the same
 profile and loopback port when launching the sample.
 
 ~~~sh
@@ -485,6 +485,19 @@ python3 browser/paired.py sample --profile target/paired-browser --port 5173 \
   --probe target/debug/paired-media --bindings target/browser \
   --data-dir "$HESTIA_DATA_DIR" --host-id HOST_ID --app-id APP_ID --seconds 15
 ~~~
+
+The runner defaults to Chromium. For Firefox, add `--browser-engine firefox`
+to both commands and choose a dedicated profile and port. Enroll the public key
+that Firefox generates. Use `--browser` to supply an executable path or a test
+wrapper. The browser profile must trust the WSS endpoint's certificate when
+testing that transport.
+
+For headless Firefox playout, the dedicated test profile must allow autoplay.
+For example, set `user_pref("media.autoplay.default", 0);` in the test profile's
+`user.js`. Firefox also needs a running audio backend for the Web Audio clock.
+The loopback check used a private PulseAudio null sink. The probe reports its
+audio route as `"MediaStream"` on Firefox or `"silent sink"` on Chromium.
+The MediaStream destination keeps the probe's PCM in the browser.
 
 The driver asks the paired Hestia client to launch or resume a 1080p60
 H.264 SDR stereo session. It reads the first JSON record from the local
@@ -511,9 +524,9 @@ the longest interval between completed canvas draws on a monotonic clock.
 The measurement spans the first through the last completed draw. Encoded-arrival
 counters remain available alongside the playback report.
 
-Add `--verify-video-repair` to a Chromium sample against a repair-capable
+Add `--verify-video-repair` to a QUIC sample against a repair-capable
 host with fragmented video. The fixture drops the first data fragment of
-one video unit after Chromium receives it. It succeeds when the shared WASM
+one video unit after the browser receives it. It succeeds when the shared WASM
 receiver emits that same video unit with the missing bytes restored.
 Combine this with `--playout` to exercise WebCodecs in the same sample.
 

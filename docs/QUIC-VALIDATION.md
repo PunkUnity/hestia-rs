@@ -1100,3 +1100,26 @@ arrival. Suppressing the other ten produced a single 4,800-frame audio gap.
 The Chromium QUIC repeat with the same twenty-packet omission also
 reported a 4,800-frame longest audio gap. The larger intervals between
 canvas draws in that headless run include rendering and scheduling delay.
+
+#### Firefox browser playback
+
+A local headless Firefox 162.0.1 profile enrolled a browser key and used the
+same paired offer, WASM receiver, H.264 and stereo Opus as Chromium. Firefox
+used an internal Web Audio MediaStream destination and a private PulseAudio
+null sink for the audio clock. The fixture used source-timestamp pacing, a
+trusted loopback WSS certificate, and 5 ms Opus packets. Each sample used a
+120-picture H.264 clip and 400 source Opus packets. Firefox used a 160×90 clip.
+The Chromium regression sample used a 320×180 clip.
+
+| Browser and path | H.264 units received | Canvas draws | Opus packets received | Audio blocks scheduled |
+| --- | ---: | ---: | ---: | ---: |
+| Firefox QUIC | 120 | 83 | 400 | 364 |
+| Firefox WSS | 62 | 14 | 332 | 40 |
+| Firefox QUIC with a fragment erased | 92 | 31 | 376 | 48 |
+| Chromium 156 WSS | 120 | 97 | 400 | 154 |
+
+Every sample observed nonquiet PCM in the worklet. The repair sample restored
+the erased fragment's exact bytes. The Firefox WSS sample had substantial
+receive and decoder drops. These are single loopback interoperability runs.
+Browser performance comparisons require repeated runs with matched inputs and
+host load. Safari and physical display and audio timing remain unmeasured.

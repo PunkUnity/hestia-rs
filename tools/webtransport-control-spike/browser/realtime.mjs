@@ -4,27 +4,33 @@ const START_BUFFER_SECONDS = 0.25;
 
 export async function createRealtimeProbe(draw, audioWorklet = false) {
     const context = new AudioContext({ sampleRate: 48_000, sinkId: { type: "none" } });
-    if (context.sinkId?.type !== "none") {
-        await context.close();
-        throw new Error("the test requires a silent audio sink");
-    }
+    let capture;
+    let output;
     let worklet;
+
+    async function closeAudio() {
+        worklet?.close();
+        for (const track of capture?.stream.getTracks() ?? []) track.stop();
+        await context.close();
+    }
+
     try {
+        if (context.sinkId?.type !== "none") capture = context.createMediaStreamDestination();
+        output = capture ?? context.destination;
         if (audioWorklet) {
             const { createAudioWorkletOutput } = await import("./realtime-audio-worklet.mjs");
-            worklet = await createAudioWorkletOutput(context);
+            worklet = await createAudioWorkletOutput(context, output);
         }
         await context.resume();
     } catch (error) {
-        worklet?.close();
-        await context.close();
+        await closeAudio();
         throw error;
     }
 
     const analyser = worklet ? null : context.createAnalyser();
     if (analyser) {
         analyser.fftSize = 256;
-        analyser.connect(context.destination);
+        analyser.connect(output);
     }
     const audioWindow = analyser && new Float32Array(analyser.fftSize);
     const video = draw ? createRealtimeVideo(draw, relativeMs) : null;
@@ -142,6 +148,7 @@ export async function createRealtimeProbe(draw, audioWorklet = false) {
             return {
                 ...videoStats,
                 firstVideoDrawMs,
+                audioSink: capture ? "MediaStream" : "silent sink",
                 ...audioStats,
                 audioOnsetMs: audioOnsetMs ?? null,
                 audioAfterVideoMs: audioOnsetMs === undefined || firstVideoDrawMs === null ? null : audioOnsetMs - firstVideoDrawMs
@@ -150,8 +157,7 @@ export async function createRealtimeProbe(draw, audioWorklet = false) {
         async close() {
             cancelAnimationFrame(tickId);
             video?.close();
-            worklet?.close();
-            await context.close();
+            await closeAudio();
         }
     };
 }
