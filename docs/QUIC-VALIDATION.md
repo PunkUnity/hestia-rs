@@ -1026,3 +1026,27 @@ replay kept the clip's duration and exposed capacity limits under load.
 The host producer rejected 11, 40, and 10 Opus packets in the three
 source-clock trials. The worst trial also saw 86 browser decoder-queue
 drops. These are headless loopback results with a silent output sink.
+
+#### One write per reliable Opus record
+
+The WSS sender writes the 16-byte record header with its Opus payload in
+one bounded buffer. QMux fits the completed record in one stream frame and
+one WebSocket message. The previous two writes created two stream frames
+and messages per packet. Video still submits its header and borrowed
+payload separately. The sender test checks the write boundaries and the
+sequence numbers, timestamps, and bytes delivered to both streams.
+
+The two sender variants ran the same source-paced 120-picture and
+400-packet loopback fixture. Chromium and the host each had their own
+CPU affinity. The browser used the same build and silent Web Audio sink
+for each run.
+
+| Opus writes per record | Opus received | Scheduled | Video received | Video drawn |
+| --- | --- | --- | --- | --- |
+| Two | 371, 400, 400 | 215, 2, 25 | 97, 120, 120 | 44, 45, 98 |
+| One | 388, 399, 384 | 69, 2, 232 | 98, 120, 113 | 38, 81, 79 |
+
+Every run drew video and scheduled decoded audio. One baseline run
+failed the nonquiet signal assertion. Chromium decoder drops and host
+producer drops varied across the trials. The results verify compatibility
+and the smaller write count. They leave the latency comparison open.
