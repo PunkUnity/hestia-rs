@@ -66,6 +66,8 @@ pub struct DmabufPicture {
     pub buffer_id: u64,
     /// P010 (16-bit samples, 10 used) instead of NV12.
     pub ten_bit: bool,
+    /// The host's HDR10 static metadata when the picture was decoded.
+    pub hdr_metadata: Option<hestia_stream::sink::HdrStaticMetadata>,
     /// Keeps the memory out of the decoder's reach while the picture lives.
     _owner: Arc<dyn std::any::Any + Send + Sync>,
 }
@@ -89,6 +91,7 @@ impl DmabufPicture {
             colorimetry,
             buffer_id,
             ten_bit: false,
+            hdr_metadata: None,
             _owner: owner,
         }
     }
@@ -243,6 +246,8 @@ pub struct P010Picture {
     pub width: u32,
     pub height: u32,
     pub colorimetry: Colorimetry,
+    /// The host's HDR10 static metadata when the picture was decoded.
+    pub hdr_metadata: Option<hestia_stream::sink::HdrStaticMetadata>,
 }
 
 #[cfg(target_os = "linux")]
@@ -272,6 +277,7 @@ impl P010Picture {
             width: width as u32,
             height: height as u32,
             colorimetry,
+            hdr_metadata: None,
         })
     }
 

@@ -57,6 +57,7 @@ use cros_codecs::libva::{
 };
 use cros_codecs::video_frame::{ReadMapping, VideoFrame, WriteMapping};
 use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
+use hestia_stream::sink::{HdrMetadataSource, HdrStaticMetadata};
 use hestia_stream::{EncodedFrame, VideoCodec, VideoFormat};
 use log::{info, warn};
 
@@ -1239,6 +1240,8 @@ pub struct VaapiDecoder {
     /// shows pictures.
     last_copy: Option<Instant>,
     stats: Option<Arc<DecodeStats>>,
+    /// The host's HDR10 static metadata (10-bit streams).
+    hdr_metadata: Option<HdrMetadataSource>,
 }
 
 /// Longest time pictures may go uncopied because newer frames are waiting:
@@ -1285,6 +1288,7 @@ impl VaapiDecoder {
             newer_waiting: false,
             last_copy: None,
             stats: None,
+            hdr_metadata: None,
             node,
             vendor: caps.vendor,
             codecs: caps.codecs,
@@ -1415,11 +1419,17 @@ impl VaapiDecoder {
                 .is_some_and(|gpu| if ten_bit { gpu.ten_bit_dmabuf() } else { gpu.dmabuf() })
     }
 
+    /// The host's HDR10 static metadata as it is now.
+    fn latest_hdr_metadata(&self) -> Option<HdrStaticMetadata> {
+        *self.hdr_metadata.as_ref()?.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Hands `output` on the way the renderer can take it.
     fn present(&mut self, output: Output, out: &mut DecodedFrame) -> Result<(), String> {
         let frame = output.frame.clone();
         let (width, height) = (frame.visible.width, frame.visible.height);
         let colorimetry = self.colorimetry;
+        let hdr_metadata = self.latest_hdr_metadata();
         let gpu = self.output.as_ref();
         let session = self.session.as_mut().ok_or("no VA-API session")?;
         if frame.memory.depth == Depth::Ten {
@@ -1429,15 +1439,17 @@ impl VaapiDecoder {
                 _ => Colorimetry::Bt2020Limited,
             };
             if !self.copy_only && gpu.is_some_and(|gpu| gpu.ten_bit_dmabuf()) {
+                let mut picture = frame.dmabuf(colorimetry);
+                picture.hdr_metadata = hdr_metadata;
                 out.width = width;
                 out.height = height;
-                out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(frame.dmabuf(colorimetry)));
+                out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(picture));
                 self.mode = OutputMode::ZeroCopy;
                 return Ok(());
             }
             if gpu.is_some_and(|gpu| gpu.ten_bit()) {
                 let pool = &self.planes;
-                let picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
+                let mut picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
                     P010Picture::copy_from_p010(
                         pool,
                         (y, uv),
@@ -1447,6 +1459,7 @@ impl VaapiDecoder {
                         colorimetry,
                     )
                 })??;
+                picture.hdr_metadata = hdr_metadata;
                 out.width = width;
                 out.height = height;
                 out.buffer = FrameBuffer::Native(NativePicture::P010(picture));
@@ -1608,6 +1621,10 @@ impl FrameDecoder for VaapiDecoder {
 
     fn attach_stats(&mut self, stats: Arc<DecodeStats>) {
         self.stats = Some(stats);
+    }
+
+    fn attach_hdr_metadata(&mut self, source: HdrMetadataSource) {
+        self.hdr_metadata = Some(source);
     }
 
     fn set_newer_frame_waiting(&mut self, waiting: bool) {

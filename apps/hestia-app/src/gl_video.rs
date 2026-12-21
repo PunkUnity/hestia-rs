@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
+use hestia_core::stream::sink::HdrStaticMetadata;
+#[cfg(target_os = "linux")]
 use hestia_frontend::gl_dmabuf::{DmabufImporter, DmabufReadFence};
 #[cfg(target_os = "linux")]
 use hestia_frontend::gl_hdr::TenBitPicture;
@@ -45,9 +47,19 @@ use crate::hdr_layer::HdrLayer;
 use crate::wl_surface::WindowSurface;
 
 /// The brightest HDR10 video is assumed to get when tone-mapping it for an
-/// SDR window (cd/m²): a common mastering peak.
+/// SDR window (cd/m²) when the host doesn't say: a common mastering peak.
 #[cfg(target_os = "linux")]
 const HDR10_PEAK_NITS: f32 = 1000.0;
+
+/// How bright HDR10 video gets (cd/m²) for the SDR tone map: the host's
+/// MaxCLL or mastering peak, else [`HDR10_PEAK_NITS`]. Never below SDR white,
+/// so the tone map doesn't brighten dim content.
+#[cfg(target_os = "linux")]
+fn peak_nits(metadata: Option<HdrStaticMetadata>) -> f32 {
+    metadata.and_then(|m| m.peak_nits()).map_or(HDR10_PEAK_NITS, |nits| {
+        f32::from(nits).clamp(hestia_frontend::gl_yuv::SDR_WHITE_NITS, 10_000.0)
+    })
+}
 
 /// A picture drawn into the pass's target: its size, the texture and
 /// whether it was reallocated. The error says whether only DMA-BUF import
@@ -278,7 +290,7 @@ impl Renderer {
                 if let Some(generation) = generation
                     && self.hdr.wanted(generation)
                 {
-                    match self.show_hdr(generation, TenBitPicture::Planes(&planes), None) {
+                    match self.show_hdr(generation, TenBitPicture::Planes(&planes), picture.hdr_metadata, None) {
                         // Nothing for the window to show: see `HDR_SHOWN`.
                         Ok(_) => {
                             if let Some(presentation) = self.gpu.active() {
@@ -295,7 +307,7 @@ impl Renderer {
                 }
                 let pass = self.pass.as_mut()?;
                 // The window is SDR: HDR10 is tone-mapped into it.
-                let drawn = pass.draw_p010_sdr(&planes, HDR10_PEAK_NITS);
+                let drawn = pass.draw_p010_sdr(&planes, peak_nits(picture.hdr_metadata));
                 if drawn.is_ok()
                     && let Some(presentation) = self.gpu.active()
                 {
@@ -325,20 +337,26 @@ impl Renderer {
         &mut self,
         generation: u64,
         picture: TenBitPicture<'_>,
+        metadata: Option<HdrStaticMetadata>,
         importer: Option<&DmabufImporter>,
     ) -> Result<Option<DmabufReadFence>, String> {
         let ui = self.weak.upgrade().ok_or("the window is gone")?;
         let window = ui.window();
         if self.hdr.layer.as_ref().is_none_or(|(g, _)| *g != generation) {
             self.hide_hdr();
-            self.hdr.layer = Some((generation, HdrLayer::new(window)?));
+            self.hdr.layer = Some((generation, HdrLayer::new(window, metadata)?));
         }
         let (_, layer) = self.hdr.layer.as_mut().ok_or("no HDR layer")?;
         let size = window.size();
         let scale = VideoScale::from_setting(ui.get_stream_video_scale());
-        let fence = layer.show(picture, (size.width, size.height), window.scale_factor(), scale, || {
-            importer.map(DmabufImporter::read_fence)
-        })?;
+        let fence = layer.show(
+            picture,
+            metadata,
+            (size.width, size.height),
+            window.scale_factor(),
+            scale,
+            || importer.map(DmabufImporter::read_fence),
+        )?;
         let fence = fence.transpose()?;
         if !ui.get_stream_hdr_video() {
             // The window goes clear over the video; its old picture goes.
@@ -386,7 +404,12 @@ impl Renderer {
         if let Some(generation) = generation
             && self.hdr.wanted(generation)
         {
-            match self.show_hdr(generation, TenBitPicture::Images(&images), Some(importer)) {
+            match self.show_hdr(
+                generation,
+                TenBitPicture::Images(&images),
+                picture.hdr_metadata,
+                Some(importer),
+            ) {
                 Ok(fence) => {
                     drop(imported);
                     self.hdr_fence = fence;
@@ -400,7 +423,7 @@ impl Renderer {
             }
         }
         let pass = self.pass.as_mut()?;
-        let drawn = pass.draw_p010_images_sdr(&images, HDR10_PEAK_NITS);
+        let drawn = pass.draw_p010_images_sdr(&images, peak_nits(picture.hdr_metadata));
         drop(imported);
         match drawn {
             Ok(drawn) => Some(Ok((size, drawn))),
