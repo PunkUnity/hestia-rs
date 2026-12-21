@@ -1194,6 +1194,12 @@ impl Controller {
                         "VA-API HDR10 offer",
                         hestia_media::vaapi::ten_bit_offer().unwrap_or_else(|| "not checked".into()),
                     );
+                    #[cfg(feature = "vulkan-video")]
+                    r.field(
+                        section,
+                        "Vulkan Video HDR10 offer",
+                        hestia_media::vulkan_video::ten_bit_offer().unwrap_or_else(|| "not checked".into()),
+                    );
                 }
                 r.field("Decoder totals", "decoded", decode.decoded.load(Ordering::Relaxed));
                 r.field("Decoder totals", "dropped", decode.dropped.load(Ordering::Relaxed));

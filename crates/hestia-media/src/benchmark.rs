@@ -116,8 +116,8 @@ pub enum CheckBackend {
 
 /// Exercises the GUI's reference decode trial with an explicit backend and
 /// codec. Hardware pictures must stay native. `ten_bit` decodes the 10-bit
-/// clip instead (720p, whatever `height` says; read back only: no renderer
-/// takes 10-bit pictures yet).
+/// clip instead (720p, whatever `height` says; VA-API reads it back, Vulkan
+/// Video copies it into P010 DMA-BUFs).
 pub fn check_reference(
     backend: CheckBackend,
     codec: VideoCodec,
@@ -159,7 +159,7 @@ pub fn check_reference(
         CheckBackend::VulkanVideo => {
             #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
             {
-                crate::vulkan_video::probe(colorimetry, Some(check_gpu_output()))
+                crate::vulkan_video::probe_for_check(colorimetry, check_gpu_output())
                     .ok_or("no working Vulkan Video device")?
             }
             #[cfg(not(all(target_os = "linux", feature = "vulkan-video")))]
@@ -173,8 +173,8 @@ pub fn check_reference(
             ten_bit: true,
             yuv444: false,
         };
-        if surface_output {
-            return Err("10-bit pictures are only read back for now: add --readback".into());
+        if matches!(backend, CheckBackend::Vaapi { readback: false }) {
+            return Err("VA-API checks 10-bit pictures read back: add --readback".into());
         }
         if !decoder.supports(format) {
             return Err(format!("{} does not decode {codec:?} in 10 bits", decoder.name()));

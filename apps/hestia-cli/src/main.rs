@@ -140,7 +140,7 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         fps: u32,
         /// Decode the 10-bit HDR10 clip (HEVC or AV1, 720p; VA-API with
-        /// --readback).
+        /// --readback, or Vulkan Video).
         #[arg(long)]
         ten_bit: bool,
     },
@@ -301,7 +301,11 @@ fn check_hdr() {
     println!(
         "EGL: the Hestia app checks for 10-bit window configs when its window opens (see its log and stream report)"
     );
-    println!("Streams: Hestia on Linux does not show HDR video yet; HDR requests stream in SDR");
+    #[cfg(target_os = "linux")]
+    println!("Vulkan Video: to try 10-bit decoding: hestia check-decode --backend vulkan-video --ten-bit --codec hevc");
+    println!(
+        "Streams: the Hestia app offers HDR10 with HDR (beta) on, a 10-bit decoder and a screen in HDR mode (see its stream report)"
+    );
 }
 
 fn run(cli: Cli) -> Result<()> {

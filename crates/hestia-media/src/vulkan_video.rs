@@ -10,6 +10,10 @@
 //! This is the route for NVIDIA, whose VA-API driver has to copy every
 //! picture through CPU memory, and it works the same on AMD and Intel.
 //!
+//! HEVC Main10 and AV1 10-bit (HDR10) decode the same way into P010
+//! buffers, offered only when the window shows 10-bit DMA-BUFs on an HDR
+//! screen; the renderer imports them as `R16` + `GR1616`.
+//!
 //! The copy is waited for on the decoder thread before the picture is handed
 //! over, so the renderer never samples a buffer the GPU is still writing.
 //! NVIDIA's EGL ignores implicit DMA-BUF fences, so this keeps every driver
@@ -21,12 +25,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ash::vk::{self, Handle};
 use hestia_ffmpeg_sys as ff;
+use hestia_stream::sink::{HdrMetadataSource, HdrStaticMetadata};
 use log::{info, warn};
 
 use crate::decode::FrameTiming;
@@ -51,10 +56,29 @@ const DECODE_AV1: u32 = 0x4;
 /// [`DmabufPicture::buffer_id`]s apart from VA-API's.
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1 << 56);
 
+/// Why this client does or doesn't offer HDR10 through Vulkan Video, for
+/// the stream report; `None` until a probe ran.
+static TEN_BIT_OFFER: Mutex<Option<String>> = Mutex::new(None);
+
+/// The last probe's HDR10 answer ("offered in [..]" / "not offered: why").
+pub fn ten_bit_offer() -> Option<String> {
+    TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 /// Opens FFmpeg's Vulkan device on the renderer's GPU and offers the codecs
 /// it decodes. `None` (with the reason logged) when there is no renderer to
 /// take DMA-BUFs, no Vulkan driver, or no Vulkan Video decode.
 pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option<DecoderChoice> {
+    open(colorimetry, output, false)
+}
+
+/// Like [`probe`] for `hestia check-decode`: 10-bit is offered whenever the
+/// device decodes it, with no window or HDR screen to show it on.
+pub fn probe_for_check(colorimetry: Colorimetry, output: Arc<GpuOutput>) -> Option<DecoderChoice> {
+    open(colorimetry, Some(output), true)
+}
+
+fn open(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>, check: bool) -> Option<DecoderChoice> {
     let output = output?;
     match Device::open(output.render_node().as_deref()) {
         Ok(device) => {
@@ -72,16 +96,55 @@ pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option
                 return None;
             }
             info!("Vulkan Video decoding on {} ({:?})", device.name, device.codecs);
-            Some((
-                Box::new(VulkanDecoder::new(Arc::new(device), colorimetry, output)),
-                formats,
-            ))
+            let shown = if check && !device.ten_bit.is_empty() {
+                Ok(())
+            } else {
+                can_show_ten_bit(&device.ten_bit, &output)
+            };
+            let answer = match &shown {
+                Ok(()) => format!("offered in {:?} (zero-copy)", device.ten_bit),
+                Err(missing) => format!("not offered: {missing}"),
+            };
+            info!("HDR video (Vulkan Video): {answer}");
+            if !check {
+                *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
+            }
+            let offer_ten_bit = shown.is_ok();
+            let formats = ten_bit_formats(&device.ten_bit, offer_ten_bit).chain(formats).collect();
+            let mut decoder = VulkanDecoder::new(Arc::new(device), colorimetry, output);
+            decoder.offer_ten_bit = offer_ten_bit;
+            decoder.check = check;
+            Some((Box::new(decoder), formats))
         }
         Err(e) => {
             info!("Vulkan Video unavailable: {e}");
             None
         }
     }
+}
+
+/// Whether 10-bit pictures from Vulkan Video can be shown as HDR here: a
+/// 10-bit decode, the window importing 10-bit DMA-BUFs (Vulkan Video never
+/// copies through CPU memory), and an HDR screen.
+fn can_show_ten_bit(ten_bit: &[VideoCodec], output: &GpuOutput) -> Result<(), String> {
+    if ten_bit.is_empty() {
+        Err("the Vulkan driver decodes no codec in 10 bits".into())
+    } else if !output.ten_bit() {
+        Err("the window's GPU renderer doesn't draw 10-bit pictures".into())
+    } else if !output.ten_bit_dmabuf() {
+        Err("the window's GPU renderer doesn't import 10-bit DMA-BUFs".into())
+    } else {
+        crate::wayland_colour::hdr_screen()
+    }
+}
+
+/// The 10-bit formats to offer (before the 8-bit ones), when offered.
+fn ten_bit_formats(ten_bit: &[VideoCodec], offered: bool) -> impl Iterator<Item = VideoFormat> + '_ {
+    ten_bit.iter().filter(move |_| offered).map(|&codec| VideoFormat {
+        codec,
+        ten_bit: true,
+        yuv444: false,
+    })
 }
 
 /// FFmpeg's Vulkan device and what this module needs from it.
@@ -95,6 +158,9 @@ struct Device {
     family: u32,
     queue: vk::Queue,
     codecs: Vec<VideoCodec>,
+    /// Of `codecs`, those it decodes in 10 bits (HEVC Main10, AV1 Main
+    /// 10-bit).
+    ten_bit: Vec<VideoCodec>,
     name: String,
 }
 
@@ -186,7 +252,8 @@ impl Device {
         .into_iter()
         .filter(|(bit, _)| decode & bit != 0)
         .map(|(_, codec)| codec)
-        .collect();
+        .collect::<Vec<_>>();
+        let ten_bit = ten_bit_codecs(&entry, ctx.inst, physical, &codecs);
         Ok(Self {
             hw,
             device,
@@ -195,6 +262,7 @@ impl Device {
             family,
             queue,
             codecs,
+            ten_bit,
             name,
         })
     }
@@ -234,6 +302,81 @@ impl Drop for Device {
         // The device belongs to FFmpeg; this only drops our reference.
         unsafe { ff::av_buffer_unref(&mut self.hw) };
     }
+}
+
+/// Of `codecs`, those `physical` decodes as 4:2:0 10-bit (HEVC Main10, AV1
+/// Main), asked through `vkGetPhysicalDeviceVideoCapabilitiesKHR`. Empty
+/// when the driver doesn't have the query.
+fn ten_bit_codecs(
+    entry: &ash::Entry,
+    instance: ff::VkInstance,
+    physical: vk::PhysicalDevice,
+    codecs: &[VideoCodec],
+) -> Vec<VideoCodec> {
+    let instance = vk::Instance::from_raw(instance as u64);
+    // SAFETY: a valid instance and a NUL-terminated name.
+    let query = unsafe { entry.get_instance_proc_addr(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr()) };
+    let Some(query) = query else {
+        return Vec::new();
+    };
+    // SAFETY: the loader returned this function under that name.
+    let query: vk::PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR = unsafe { std::mem::transmute(query) };
+    codecs
+        .iter()
+        .copied()
+        .filter(|&codec| {
+            let decodes = unsafe { decodes_ten_bit(query, physical, codec) };
+            if let Err(e) = decodes {
+                info!("Vulkan Video: no 10-bit {codec:?} ({e})");
+            }
+            decodes.is_ok()
+        })
+        .collect()
+}
+
+/// # Safety
+/// `query` must be the instance's `vkGetPhysicalDeviceVideoCapabilitiesKHR`.
+unsafe fn decodes_ten_bit(
+    query: vk::PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR,
+    physical: vk::PhysicalDevice,
+    codec: VideoCodec,
+) -> Result<(), vk::Result> {
+    let mut h265 = vk::VideoDecodeH265ProfileInfoKHR::default()
+        .std_profile_idc(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10);
+    let mut av1 = vk::VideoDecodeAV1ProfileInfoKHR::default()
+        .std_profile(vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN);
+    let mut h265_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
+    let mut av1_caps = vk::VideoDecodeAV1CapabilitiesKHR::default();
+    let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
+    let profile = vk::VideoProfileInfoKHR::default()
+        .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+        .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_10)
+        .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_10);
+    let caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode_caps);
+    let (profile, mut caps) = match codec {
+        VideoCodec::Hevc => (
+            profile
+                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+                .push_next(&mut h265),
+            caps.push_next(&mut h265_caps),
+        ),
+        VideoCodec::Av1 => (
+            profile
+                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
+                .push_next(&mut av1),
+            caps.push_next(&mut av1_caps),
+        ),
+        // H.264 High 10 isn't part of the stream protocol; PyroWave isn't
+        // decoded here.
+        _ => return Err(vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR),
+    };
+    // SAFETY: both chains live on this stack frame for the call.
+    unsafe { query(physical, &profile, &mut caps) }.result()?;
+    if decode_caps.flags.is_empty() {
+        // Neither a shared nor a separate output image: can't decode.
+        return Err(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
+    }
+    Ok(())
 }
 
 /// The index, in the loader's order, of the physical device whose DRM
@@ -291,8 +434,9 @@ fn av_error(code: c_int) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
 }
 
-/// NV12 layout of an output buffer: luma rows, then interleaved chroma rows,
-/// both `pitch` bytes apart.
+/// NV12 or P010 layout of an output buffer: luma rows, then interleaved
+/// chroma rows, both `pitch` bytes apart. P010 samples are 16 bits with the
+/// 10 used in the high bits, which is how Vulkan's `X6` formats store them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
     width: u32,
@@ -300,13 +444,25 @@ struct Layout {
     pitch: u32,
     chroma_offset: u64,
     size: u64,
+    ten_bit: bool,
 }
 
 impl Layout {
+    #[cfg(test)]
     fn nv12(width: u32, height: u32) -> Self {
+        Self::new(width, height, false)
+    }
+
+    #[cfg(test)]
+    fn p010(width: u32, height: u32) -> Self {
+        Self::new(width, height, true)
+    }
+
+    fn new(width: u32, height: u32, ten_bit: bool) -> Self {
         let width = width.next_multiple_of(2);
         let height = height.next_multiple_of(2);
-        let pitch = width.next_multiple_of(PITCH_ALIGN);
+        // A chroma row (width/2 pairs of two samples) is as long as a luma row.
+        let pitch = (width * Self::sample_bytes(ten_bit)).next_multiple_of(PITCH_ALIGN);
         let chroma_offset = u64::from(pitch) * u64::from(height);
         Self {
             width,
@@ -314,7 +470,24 @@ impl Layout {
             pitch,
             chroma_offset,
             size: chroma_offset + u64::from(pitch) * u64::from(height / 2),
+            ten_bit,
         }
+    }
+
+    fn sample_bytes(ten_bit: bool) -> u32 {
+        if ten_bit { 2 } else { 1 }
+    }
+
+    /// Bytes per texel of the luma plane (one sample) and the chroma plane
+    /// (a Cb/Cr pair).
+    fn texel_bytes(&self) -> (u32, u32) {
+        let sample = Self::sample_bytes(self.ten_bit);
+        (sample, 2 * sample)
+    }
+
+    /// The buffer's width in luma texels, as the renderer imports it.
+    fn coded_width(&self) -> u32 {
+        self.pitch / Self::sample_bytes(self.ten_bit)
     }
 }
 
@@ -392,14 +565,16 @@ impl Slot {
             pitch: self.layout.pitch,
             modifier: DRM_FORMAT_MOD_LINEAR,
         };
-        DmabufPicture::new(
+        let mut picture = DmabufPicture::new(
             self.clone(),
             vec![plane(0), plane(self.layout.chroma_offset)],
-            (self.layout.pitch, self.layout.height),
+            (self.layout.coded_width(), self.layout.height),
             (width, height),
             colorimetry,
             self.buffer_id,
-        )
+        );
+        picture.ten_bit = self.layout.ten_bit;
+        picture
     }
 }
 
@@ -462,7 +637,7 @@ impl Copier {
         }
     }
 
-    /// Copies the decoded NV12 image of `frame` into `slot` and waits for
+    /// Copies the decoded NV12 or P010 image of `frame` into `slot` and waits for
     /// the copy, keeping FFmpeg's view of the image (layout, access,
     /// timeline value) up to date.
     ///
@@ -535,12 +710,18 @@ impl Copier {
                         depth: 1,
                     })
             };
+            let (luma_bytes, chroma_bytes) = layout.texel_bytes();
             let regions = [
-                region(vk::ImageAspectFlags::PLANE_0, 0, 1, (layout.width, layout.height)),
+                region(
+                    vk::ImageAspectFlags::PLANE_0,
+                    0,
+                    luma_bytes,
+                    (layout.width, layout.height),
+                ),
                 region(
                     vk::ImageAspectFlags::PLANE_1,
                     layout.chroma_offset,
-                    2,
+                    chroma_bytes,
                     (layout.width / 2, layout.height / 2),
                 ),
             ];
@@ -662,9 +843,23 @@ unsafe extern "C" fn vulkan_format(
     ff::AVPixelFormat::AV_PIX_FMT_NONE
 }
 
-fn colorimetry_of(frame: &ff::AVFrame, fallback: Colorimetry) -> Colorimetry {
+fn colorimetry_of(frame: &ff::AVFrame, fallback: Colorimetry, ten_bit: bool) -> Colorimetry {
     use ff::AVColorSpace::*;
     let full = frame.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG;
+    // HDR10 is BT.2020 whatever the bitstream says (as for VA-API).
+    if ten_bit {
+        let full = full
+            || (frame.color_range == ff::AVColorRange::AVCOL_RANGE_UNSPECIFIED
+                && matches!(
+                    fallback,
+                    Colorimetry::Bt601Full | Colorimetry::Bt709Full | Colorimetry::Bt2020Full
+                ));
+        return if full {
+            Colorimetry::Bt2020Full
+        } else {
+            Colorimetry::Bt2020Limited
+        };
+    }
     match frame.colorspace {
         AVCOL_SPC_BT709 => {
             if full {
@@ -696,6 +891,11 @@ pub struct VulkanDecoder {
     pending: VecDeque<FrameTiming>,
     failed: Option<String>,
     stats: Option<Arc<DecodeStats>>,
+    /// HDR10 offered at probe (see [`can_show_ten_bit`]).
+    offer_ten_bit: bool,
+    /// Made for `hestia check-decode`: no window takes the pictures.
+    check: bool,
+    hdr_metadata: Option<HdrMetadataSource>,
 }
 
 // SAFETY: the FFmpeg contexts are only used by whichever thread holds the
@@ -715,7 +915,14 @@ impl VulkanDecoder {
             pending: VecDeque::new(),
             failed: None,
             stats: None,
+            offer_ten_bit: false,
+            check: false,
+            hdr_metadata: None,
         }
+    }
+
+    fn latest_hdr_metadata(&self) -> Option<HdrStaticMetadata> {
+        *self.hdr_metadata.as_ref()?.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn fail(&mut self, why: String) -> String {
@@ -753,8 +960,23 @@ impl VulkanDecoder {
             }
             return Ok(false);
         }
+        if frame.hw_frames_ctx.is_null() {
+            return Err(self.fail("FFmpeg returned a Vulkan picture without its frames context".into()));
+        }
+        // SAFETY: checked non-null; it holds the frames context.
+        let sw_format = unsafe { (*((*frame.hw_frames_ctx).data as *const ff::AVHWFramesContext)).sw_format };
+        let ten_bit = match sw_format {
+            ff::AVPixelFormat::AV_PIX_FMT_NV12 => false,
+            ff::AVPixelFormat::AV_PIX_FMT_P010LE => true,
+            other => return Err(self.fail(format!("FFmpeg decoded into {other:?}, not NV12 or P010"))),
+        };
+        if ten_bit && !self.check && !self.output.ten_bit_dmabuf() {
+            // Offered only when the window took 10-bit DMA-BUFs; it has
+            // stopped (a failed import), and there is no other way.
+            return Err(self.fail("the window cannot show 10-bit DMA-BUF pictures".into()));
+        }
         let (width, height) = (frame.width as u32, frame.height as u32);
-        let layout = Layout::nv12(width, height);
+        let layout = Layout::new(width, height, ten_bit);
         let slot = match self.slot(layout) {
             Ok(slot) => slot,
             Err(e) => {
@@ -767,10 +989,14 @@ impl VulkanDecoder {
         };
         let copier = self.copier.as_ref().ok_or("not configured")?;
         unsafe { copier.copy(frame, &slot) }.map_err(|e| self.fail(e))?;
-        let colorimetry = colorimetry_of(frame, self.colorimetry);
+        let colorimetry = colorimetry_of(frame, self.colorimetry, ten_bit);
+        let mut picture = slot.picture((width, height), colorimetry);
+        if ten_bit {
+            picture.hdr_metadata = self.latest_hdr_metadata();
+        }
         out.width = width;
         out.height = height;
-        out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(slot.picture((width, height), colorimetry)));
+        out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(picture));
         Ok(true)
     }
 }
@@ -781,7 +1007,10 @@ impl FrameDecoder for VulkanDecoder {
     }
 
     fn supports(&self, format: VideoFormat) -> bool {
-        !format.ten_bit && !format.yuv444 && self.device.codecs.contains(&format.codec)
+        if format.ten_bit {
+            return !format.yuv444 && self.offer_ten_bit && self.device.ten_bit.contains(&format.codec);
+        }
+        !format.yuv444 && self.device.codecs.contains(&format.codec)
     }
 
     fn configure(&mut self, format: VideoFormat, _width: u32, _height: u32, _fps: u32) -> Result<(), String> {
@@ -877,6 +1106,10 @@ impl FrameDecoder for VulkanDecoder {
         self.stats = Some(stats);
     }
 
+    fn attach_hdr_metadata(&mut self, source: HdrMetadataSource) {
+        self.hdr_metadata = Some(source);
+    }
+
     fn terminal_error(&self) -> Option<&str> {
         self.failed.as_deref()
     }
@@ -908,6 +1141,34 @@ mod tests {
         let odd = Layout::nv12(1365, 767);
         assert_eq!((odd.width, odd.height), (1366, 768));
         assert_eq!(odd.pitch % PITCH_ALIGN, 0);
+        assert_eq!(layout.texel_bytes(), (1, 2));
+        assert_eq!(layout.coded_width(), 2048);
+    }
+
+    #[test]
+    fn p010_layout_has_two_byte_samples_and_matching_rows() {
+        let layout = Layout::p010(3840, 2160);
+        // 3840 samples of 2 bytes; a chroma row is 1920 pairs of 4 bytes.
+        assert_eq!(layout.pitch, 7680);
+        assert_eq!(layout.texel_bytes(), (2, 4));
+        assert_eq!(layout.chroma_offset, 7680 * 2160);
+        assert_eq!(layout.size, 7680 * 2160 + 7680 * 1080);
+        assert_eq!(layout.coded_width(), 3840);
+        let odd = Layout::p010(1365, 767);
+        assert_eq!((odd.width, odd.height), (1366, 768));
+        assert_eq!(odd.pitch, 2816);
+        assert_eq!(odd.coded_width(), 1408);
+        // Buffers of the two depths never stand in for each other.
+        assert_ne!(Layout::p010(1920, 1080), Layout::nv12(1920, 1080));
+    }
+
+    #[test]
+    fn ten_bit_formats_come_only_when_offered() {
+        let codecs = [VideoCodec::Hevc, VideoCodec::Av1];
+        assert_eq!(ten_bit_formats(&codecs, false).count(), 0);
+        let offered = ten_bit_formats(&codecs, true).collect::<Vec<_>>();
+        assert_eq!(offered.len(), 2);
+        assert!(offered.iter().all(|f| f.ten_bit && !f.yuv444));
     }
 
     /// Needs a Vulkan driver: opening must either find the decode codecs
