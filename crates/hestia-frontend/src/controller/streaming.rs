@@ -751,7 +751,8 @@ impl Controller {
         #[cfg(target_os = "android")]
         let config = platform::configure_stream_network(config);
         hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut report::lock(&session_report));
-        let decoder_notice = vulkan_decode_notice(launched.settings.vulkan_decode, decoder.name());
+        let decoder_notice =
+            vulkan_decode_notice(launched.settings.vulkan_decode, launched.request.hdr, decoder.name());
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,
@@ -2039,10 +2040,16 @@ impl Controller {
 }
 
 /// The short notice when Vulkan Video decoding was asked for but another
-/// decoder runs (the log says why).
-fn vulkan_decode_notice(requested: bool, decoder: &str) -> Option<String> {
-    (requested && cfg!(target_os = "linux") && !decoder.starts_with("Vulkan Video"))
-        .then(|| format!("Vulkan Video decoding is unavailable here, so {decoder} decodes this stream."))
+/// decoder runs (the log says why). With HDR on, that is usually because
+/// the other one decodes 10-bit.
+fn vulkan_decode_notice(requested: bool, hdr: bool, decoder: &str) -> Option<String> {
+    (requested && cfg!(target_os = "linux") && !decoder.starts_with("Vulkan Video")).then(|| {
+        if hdr {
+            format!("Vulkan Video can't decode HDR here, so {decoder} decodes this stream.")
+        } else {
+            format!("Vulkan Video decoding is unavailable here, so {decoder} decodes this stream.")
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2050,13 +2057,18 @@ mod tests {
 
     #[test]
     fn a_vulkan_decode_fallback_gets_a_notice() {
-        assert_eq!(super::vulkan_decode_notice(false, "VA-API (hardware)"), None);
+        assert_eq!(super::vulkan_decode_notice(false, false, "VA-API (hardware)"), None);
         assert_eq!(
-            super::vulkan_decode_notice(true, "Vulkan Video (FFmpeg, hardware)"),
+            super::vulkan_decode_notice(true, true, "Vulkan Video (FFmpeg, hardware)"),
             None
         );
-        let notice = super::vulkan_decode_notice(true, "VA-API (hardware)");
+        let notice = super::vulkan_decode_notice(true, false, "VA-API (hardware)");
         assert_eq!(notice.is_some(), cfg!(target_os = "linux"));
+        let hdr = super::vulkan_decode_notice(true, true, "VA-API (hardware)");
+        assert_eq!(
+            hdr.is_some_and(|n| n.contains("can't decode HDR")),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
