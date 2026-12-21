@@ -118,6 +118,11 @@ Pictures come straight from the decoder's DMA-BUFs (P010 imported as
 picture, 8-bit included; 10-bit pictures are copied there too. With **Strict
 GPU-only**, 10-bit is offered only without a copy.
 
+Vulkan Video decoding doesn't decode 10-bit yet. With **Vulkan Video
+decoding** and HDR both on, VA-API decodes the stream when it offers 10-bit
+(under Strict GPU-only, only without a copy), and a short notice says so;
+otherwise Vulkan Video decodes it in SDR.
+
 The host's HDR10 static metadata (mastering display primaries and
 luminance, MaxCLL, MaxFALL) goes to the compositor with the surface's
 description, so it can map the content to the screen's own range. Only values
