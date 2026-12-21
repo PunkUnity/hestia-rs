@@ -67,6 +67,8 @@ pub mod vaapi;
 pub mod video_decoder;
 #[cfg(all(feature = "vulkan-video", target_os = "linux"))]
 pub mod vulkan_video;
+#[cfg(target_os = "linux")]
+pub mod wayland_colour;
 
 pub use audio_stats::AudioStats;
 pub use color::Colorimetry;

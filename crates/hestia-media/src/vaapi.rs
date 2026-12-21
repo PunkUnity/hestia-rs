@@ -551,6 +551,9 @@ impl VideoFrame for VaFrame {
 struct Capabilities {
     vendor: String,
     codecs: Vec<VideoCodec>,
+    /// Codecs it also decodes in 10 bits into P010 surfaces (HEVC Main10,
+    /// AV1 profile 0). Reported only: 10-bit streams are not decoded yet.
+    ten_bit: Vec<VideoCodec>,
 }
 
 impl Capabilities {
@@ -582,7 +585,52 @@ impl Capabilities {
             return Err(format!("{vendor}: no supported hardware profiles"));
         }
         Self::check_node_surface(&display, &vendor, node, 64, 64)?;
-        Ok(Self { vendor, codecs })
+        let ten_bit = Self::ten_bit(&display, &decodes);
+        Ok(Self {
+            vendor,
+            codecs,
+            ten_bit,
+        })
+    }
+
+    /// The codecs `display` decodes in 10 bits: the profile with the
+    /// decoding entry point, 10-bit 4:2:0 among its render target formats,
+    /// and a P010 surface that can be made.
+    fn ten_bit(display: &Rc<Display>, decodes: &dyn Fn(libva::VAProfile::Type) -> bool) -> Vec<VideoCodec> {
+        let ten_bit_target = |profile| {
+            let mut attributes = [libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
+                value: 0,
+            }];
+            decodes(profile)
+                && display
+                    .get_config_attributes(profile, libva::VAEntrypoint::VAEntrypointVLD, &mut attributes)
+                    .is_ok()
+                && attributes[0].value != libva::VA_ATTRIB_NOT_SUPPORTED
+                && attributes[0].value & libva::VA_RT_FORMAT_YUV420_10 != 0
+        };
+        let mut codecs = Vec::new();
+        if ten_bit_target(libva::VAProfile::VAProfileHEVCMain10) {
+            codecs.push(VideoCodec::Hevc);
+        }
+        if ten_bit_target(libva::VAProfile::VAProfileAV1Profile0) {
+            codecs.push(VideoCodec::Av1);
+        }
+        if !codecs.is_empty()
+            && display
+                .create_surfaces::<()>(
+                    libva::VA_RT_FORMAT_YUV420_10,
+                    Some(libva::VA_FOURCC_P010),
+                    64,
+                    64,
+                    Some(UsageHint::USAGE_HINT_DECODER),
+                    vec![()],
+                )
+                .is_err()
+        {
+            codecs.clear();
+        }
+        codecs
     }
 
     /// [`Self::check_surface`] in the node's mode. When imported memory fails
@@ -637,6 +685,46 @@ impl Capabilities {
     }
 }
 
+/// The 10-bit codecs of the device [`probe`] chose, once it has.
+static TEN_BIT: std::sync::OnceLock<Vec<VideoCodec>> = std::sync::OnceLock::new();
+
+/// The codecs the chosen VA-API device decodes in 10 bits, once [`probe`]
+/// picked one (for reports; 10-bit streams are not decoded yet).
+pub fn ten_bit_codecs() -> Option<&'static [VideoCodec]> {
+    TEN_BIT.get().map(Vec::as_slice)
+}
+
+/// Every render node's VA-API driver and its 8- and 10-bit decoding, one
+/// line each (`hestia check-hdr`).
+pub fn describe_devices() -> Vec<String> {
+    let nodes = render_nodes(None);
+    if nodes.is_empty() {
+        return vec!["no GPU render nodes in /dev/dri".into()];
+    }
+    nodes
+        .into_iter()
+        .map(|node| match catch_unwind(|| Capabilities::query(&node)) {
+            Ok(Ok(caps)) => format!(
+                "{}: {}: decodes {:?}; in 10 bits (P010): {}",
+                node.display(),
+                caps.vendor,
+                caps.codecs,
+                if caps.ten_bit.is_empty() {
+                    "none".to_owned()
+                } else {
+                    format!("{:?}", caps.ten_bit)
+                }
+            ),
+            Ok(Err(e)) => format!("{}: {e}", node.display()),
+            Err(panic) => format!(
+                "{}: probing panicked: {}",
+                node.display(),
+                panic_message(panic.as_ref())
+            ),
+        })
+        .collect()
+}
+
 /// Opens VA-API on the window renderer's GPU, or the first render node that
 /// works, and checks which codecs it decodes and that decoding into shared
 /// memory works there. `None` when nothing does: the caller uses software.
@@ -646,11 +734,13 @@ pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option
         match catch_unwind(|| Capabilities::query(&node)) {
             Ok(Ok(caps)) => {
                 info!(
-                    "VA-API on {}: {} decodes {:?}",
+                    "VA-API on {}: {} decodes {:?}; in 10 bits: {:?}",
                     node.display(),
                     caps.vendor,
-                    caps.codecs
+                    caps.codecs,
+                    caps.ten_bit
                 );
+                let _ = TEN_BIT.set(caps.ten_bit.clone());
                 let decoder = VaapiDecoder::new(node, caps, colorimetry, output);
                 let formats = decoder.formats();
                 return Some((Box::new(decoder), formats));

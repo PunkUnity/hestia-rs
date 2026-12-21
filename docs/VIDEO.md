@@ -351,6 +351,11 @@ and the screen's own delay after the refresh.
 * GStreamer decoders on real ARM boards (Raspberry Pi, RK3588): latency
   next to OpenH264, and DMA-BUF output instead of copied planes.
 * Verify BT.2020/PQ presentation on Linux and test HDR10 across Android TV decoders.
+  Linux shows no HDR video yet (HDR requests stream in SDR). `hestia check-hdr`
+  and the stream report's "HDR on this client" section show what this machine
+  would offer: the compositor's colour management (`wp_color_manager_v1`: PQ,
+  BT.2020, and whether each output is in HDR now), 10-bit EGL window configs,
+  and VA-API 10-bit (P010) decoding.
 
 ### PyroWave with Hermes
 

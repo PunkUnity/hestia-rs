@@ -124,6 +124,9 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         fps: u32,
     },
+    /// Report what this machine offers for HDR video: the compositor's colour
+    /// management and the GPU's 10-bit decoding (Linux).
+    CheckHdr,
     /// Test UDP media bandwidth on a paired Hermes host without launching a game.
     NetworkTest {
         host: String,
@@ -256,6 +259,29 @@ fn fetch_artwork(client: &hestia_core::nvhttp::NvHttpClient, apps: &[hestia_core
     found
 }
 
+/// `hestia check-hdr`: what each piece of the Linux HDR video path finds on
+/// this machine. Nothing is changed and no stream is needed.
+fn check_hdr() {
+    #[cfg(target_os = "linux")]
+    {
+        let compositor = match hestia_media::wayland_colour::ColourManagement::query() {
+            Ok(c) => c.summary(),
+            Err(e) => e,
+        };
+        println!("Compositor: {compositor}");
+    }
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    for line in hestia_media::vaapi::describe_devices() {
+        println!("VA-API: {line}");
+    }
+    #[cfg(not(all(target_os = "linux", feature = "vaapi")))]
+    println!("VA-API: not in this build");
+    println!(
+        "EGL: the Hestia app checks for 10-bit window configs when its window opens (see its log and stream report)"
+    );
+    println!("Streams: Hestia on Linux does not show HDR video yet; HDR requests stream in SDR");
+}
+
 fn run(cli: Cli) -> Result<()> {
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     // A plain scan doesn't need (or create) an identity.
@@ -287,6 +313,10 @@ fn run(cli: Cli) -> Result<()> {
             CheckCodec::Av1 => VideoCodec::Av1,
         };
         println!("{}", benchmark::check_reference(backend, codec, height, fps)?);
+        return Ok(());
+    }
+    if let Command::CheckHdr = cli.command {
+        check_hdr();
         return Ok(());
     }
     let client = HestiaClient::open(&data_dir)?;
@@ -508,6 +538,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::CheckDecode { .. } => unreachable!("handled before opening the client"),
+        Command::CheckHdr => unreachable!("handled before opening the client"),
         Command::NetworkTest {
             host,
             bitrate,

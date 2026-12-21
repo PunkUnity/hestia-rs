@@ -1139,6 +1139,35 @@ impl Controller {
                     "decoder",
                     *decode.decoder.lock().unwrap_or_else(|p| p.into_inner()),
                 );
+                #[cfg(target_os = "linux")]
+                {
+                    // What the HDR video path would find here (it isn't
+                    // used yet: HDR requests stream in SDR on Linux).
+                    let section = "HDR on this client";
+                    r.field(
+                        section,
+                        "compositor",
+                        hestia_media::wayland_colour::checked().unwrap_or("not checked"),
+                    );
+                    r.field(
+                        section,
+                        "10-bit window (EGL)",
+                        c.gpu_window
+                            .status
+                            .ten_bit_window()
+                            .unwrap_or_else(|| "not checked".into()),
+                    );
+                    #[cfg(feature = "vaapi")]
+                    r.field(
+                        section,
+                        "VA-API 10-bit decoding",
+                        match hestia_media::vaapi::ten_bit_codecs() {
+                            Some([]) => "none".to_owned(),
+                            Some(codecs) => format!("{codecs:?}"),
+                            None => "not checked".to_owned(),
+                        },
+                    );
+                }
                 r.field("Decoder totals", "decoded", decode.decoded.load(Ordering::Relaxed));
                 r.field("Decoder totals", "dropped", decode.dropped.load(Ordering::Relaxed));
                 r.field("Decoder totals", "errors", decode.errors.load(Ordering::Relaxed));
