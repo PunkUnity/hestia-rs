@@ -30,6 +30,10 @@ pub enum NativePicture {
     /// An NV12 picture in GPU memory, shared as a DMA-BUF (VA-API).
     #[cfg(target_os = "linux")]
     Dmabuf(DmabufPicture),
+    /// A 10-bit 4:2:0 picture (P010) in CPU memory, read back from a
+    /// hardware decoder (Linux).
+    #[cfg(target_os = "linux")]
+    P010(P010Picture),
 }
 
 /// One plane of a [`DmabufPicture`].
@@ -224,6 +228,83 @@ impl PlanarPicture {
     }
 }
 
+/// A 10-bit 4:2:0 picture in P010 layout: 16-bit little-endian samples
+/// with the value in their top 10 bits, the Y plane then interleaved UV,
+/// each tightly packed (chroma `ceil(width / 2)` pairs ×
+/// `ceil(height / 2)` rows). Its storage comes from, and goes back to, a
+/// [`PlanePool`].
+#[cfg(target_os = "linux")]
+pub struct P010Picture {
+    data: Vec<u8>,
+    pool: Arc<PlanePool>,
+    pub width: u32,
+    pub height: u32,
+    pub colorimetry: Colorimetry,
+}
+
+#[cfg(target_os = "linux")]
+impl P010Picture {
+    /// Copies a P010 picture out of a decoder's strided planes (bytes).
+    /// Fails, rather than panicking, when a plane is shorter than the size
+    /// and strides imply.
+    pub fn copy_from_p010(
+        pool: &Arc<PlanePool>,
+        (y, uv): (&[u8], &[u8]),
+        (y_stride, uv_stride): (usize, usize),
+        width: usize,
+        height: usize,
+        colorimetry: Colorimetry,
+    ) -> Result<Self, String> {
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        let (luma, chroma) = (2 * width * height, 4 * cw * ch);
+        let mut data = pool.take(luma + chroma);
+        let (dy, duv) = data.split_at_mut(luma);
+        if !(copy_plane(y, y_stride, 2 * width, dy) && copy_plane(uv, uv_stride, 4 * cw, duv)) {
+            pool.put(data);
+            return Err(format!("P010 planes too short for {width}x{height}"));
+        }
+        Ok(Self {
+            data,
+            pool: pool.clone(),
+            width: width as u32,
+            height: height as u32,
+            colorimetry,
+        })
+    }
+
+    /// The Y and interleaved UV planes as samples.
+    pub fn planes(&self) -> (std::borrow::Cow<'_, [u16]>, std::borrow::Cow<'_, [u16]>) {
+        let luma = 2 * self.width as usize * self.height as usize;
+        let (y, uv) = self.data.split_at(luma);
+        (samples(y), samples(uv))
+    }
+}
+
+/// Little-endian 16-bit samples, borrowed in place where the bytes are
+/// aligned for it on a little-endian machine, copied otherwise.
+#[cfg(target_os = "linux")]
+fn samples(bytes: &[u8]) -> std::borrow::Cow<'_, [u16]> {
+    // SAFETY: any bytes are valid u16s; `align_to` only hands out the
+    // aligned middle.
+    let (head, middle, tail) = unsafe { bytes.align_to::<u16>() };
+    if cfg!(target_endian = "little") && head.is_empty() && tail.is_empty() {
+        return std::borrow::Cow::Borrowed(middle);
+    }
+    std::borrow::Cow::Owned(
+        bytes
+            .chunks_exact(2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for P010Picture {
+    fn drop(&mut self) {
+        self.pool.put(std::mem::take(&mut self.data));
+    }
+}
+
 /// Rows per parallel task: enough work to outweigh scheduling.
 const ROWS_PER_TASK: usize = 64;
 
@@ -303,6 +384,9 @@ pub struct GpuRendererStatus {
     /// renderer found it (Linux; reported only).
     #[cfg(target_os = "linux")]
     ten_bit_window: Mutex<Option<String>>,
+    /// The renderer draws [`P010Picture`]s (Linux).
+    #[cfg(target_os = "linux")]
+    ten_bit: AtomicBool,
 }
 
 impl GpuRendererStatus {
@@ -316,6 +400,12 @@ impl GpuRendererStatus {
     #[cfg(target_os = "linux")]
     pub fn ten_bit_window(&self) -> Option<String> {
         self.ten_bit_window.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The renderer draws [`P010Picture`]s (or no longer does).
+    #[cfg(target_os = "linux")]
+    pub fn set_ten_bit(&self, draws: bool) {
+        self.ten_bit.store(draws, Ordering::Release);
     }
 
     /// The renderer can draw [`DmabufPicture`]s from buffers on its GPU
@@ -498,6 +588,12 @@ impl GpuOutput {
         self.available() && self.renderer.dmabuf.load(Ordering::Acquire)
     }
 
+    /// The renderer draws [`P010Picture`]s now.
+    #[cfg(target_os = "linux")]
+    pub fn ten_bit(&self) -> bool {
+        self.available() && self.renderer.ten_bit.load(Ordering::Acquire)
+    }
+
     /// The renderer's GPU, as a DRM render node, when it knows it.
     #[cfg(target_os = "linux")]
     pub fn render_node(&self) -> Option<PathBuf> {
@@ -539,6 +635,49 @@ mod tests {
         drop(picture);
         let again = PlanarPicture::copy_from(&pool, (&y, &u, &v), (4, 4, 4), 3, 3, Colorimetry::default()).unwrap();
         assert_eq!(again.data.as_ptr(), storage, "the dropped picture's storage is reused");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p010_planes_are_packed_as_samples() {
+        let pool = Arc::new(PlanePool::default());
+        let le = |samples: &[u16], pad: usize| {
+            let mut row: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            row.resize(row.len() + pad, 0xEE);
+            row
+        };
+        // 3x3: luma rows of 3 samples (6 bytes) at stride 8; chroma 2 rows
+        // of 2 pairs (8 bytes) at stride 10.
+        let y = [
+            le(&[64 << 6, 1 << 6, 2 << 6], 2),
+            le(&[3 << 6, 4 << 6, 5 << 6], 2),
+            le(&[6 << 6, 7 << 6, 940 << 6], 2),
+        ]
+        .concat();
+        let uv = [le(&[512 << 6, 512 << 6, 100 << 6, 900 << 6], 2), le(&[1, 2, 3, 4], 2)].concat();
+        let picture = P010Picture::copy_from_p010(&pool, (&y, &uv), (8, 10), 3, 3, Colorimetry::Bt2020Limited).unwrap();
+        let (py, puv) = picture.planes();
+        assert_eq!(
+            *py,
+            [
+                64 << 6,
+                1 << 6,
+                2 << 6,
+                3 << 6,
+                4 << 6,
+                5 << 6,
+                6 << 6,
+                7 << 6,
+                940 << 6
+            ]
+        );
+        assert_eq!(*puv, [512 << 6, 512 << 6, 100 << 6, 900 << 6, 1, 2, 3, 4]);
+        assert!(
+            P010Picture::copy_from_p010(&pool, (&y, &uv[..12]), (8, 10), 3, 3, Colorimetry::Bt2020Limited).is_err()
+        );
+        // Misaligned bytes are copied rather than borrowed.
+        let odd = [0u8, 0x40, 0x10, 0x80, 0x3A];
+        assert_eq!(*samples(&odd[1..]), [0x1040, 0x3A80]);
     }
 
     #[test]

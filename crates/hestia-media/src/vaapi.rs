@@ -62,7 +62,9 @@ use log::{info, warn};
 
 use crate::color::{Colorimetry, Yuv420, yuv420_to_rgba};
 use crate::decode::{DecodeStats, DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming};
-use crate::native_picture::{DmabufPicture, DmabufPlane, GpuOutput, NativePicture, PlanarPicture, PlanePool};
+use crate::native_picture::{
+    DmabufPicture, DmabufPlane, GpuOutput, NativePicture, P010Picture, PlanarPicture, PlanePool,
+};
 use crate::video_decoder::DecoderChoice;
 
 /// `DRM_FORMAT_NV12` (the same code as `VA_FOURCC_NV12`).
@@ -1364,10 +1366,33 @@ impl VaapiDecoder {
         let gpu = self.output.as_ref();
         let session = self.session.as_mut().ok_or("no VA-API session")?;
         if frame.memory.depth == Depth::Ten {
-            // No renderer takes 10-bit pictures yet: the top 8 bits of each
-            // sample, converted on the CPU. The values stay as the stream
-            // encodes them (PQ for HDR10), so HDR looks washed out; this is
-            // for checking the decoder, not for watching.
+            // 10-bit video is HDR10: BT.2020, whatever range the stream says.
+            let colorimetry = match colorimetry {
+                Colorimetry::Bt601Full | Colorimetry::Bt709Full | Colorimetry::Bt2020Full => Colorimetry::Bt2020Full,
+                _ => Colorimetry::Bt2020Limited,
+            };
+            if gpu.is_some_and(|gpu| gpu.ten_bit()) {
+                let pool = &self.planes;
+                let picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
+                    P010Picture::copy_from_p010(
+                        pool,
+                        (y, uv),
+                        (y_stride, uv_stride),
+                        width as usize,
+                        height as usize,
+                        colorimetry,
+                    )
+                })??;
+                out.width = width;
+                out.height = height;
+                out.buffer = FrameBuffer::Native(NativePicture::P010(picture));
+                self.mode = OutputMode::GpuColour;
+                return Ok(());
+            }
+            // Without a renderer that draws 10-bit pictures: the top 8 bits
+            // of each sample, converted on the CPU. The values stay as the
+            // stream encodes them (PQ for HDR10), so HDR looks washed out;
+            // this is for checking the decoder, not for watching.
             let pixels = out.reshape(width, height);
             session.read_back(&output, |y, y_stride, uv, uv_stride| {
                 let (w, h) = (width as usize, height as usize);

@@ -23,9 +23,9 @@ use std::time::Instant;
 
 #[cfg(target_os = "linux")]
 use hestia_frontend::gl_dmabuf::{DmabufImporter, DmabufReadFence};
-#[cfg(target_os = "linux")]
-use hestia_frontend::gl_yuv::Nv12Images;
 use hestia_frontend::gl_yuv::YuvPass;
+#[cfg(target_os = "linux")]
+use hestia_frontend::gl_yuv::{Nv12Images, P010Planes};
 use hestia_frontend::presentation::GpuWindow;
 #[cfg(target_os = "linux")]
 use hestia_frontend::presentation::Presentation;
@@ -37,6 +37,11 @@ use slint::{ComponentHandle, GraphicsAPI, RenderingState};
 use crate::AppWindow;
 #[cfg(target_os = "linux")]
 use crate::wl_surface::WindowSurface;
+
+/// The brightest HDR10 video is assumed to get when tone-mapping it for an
+/// SDR window (cd/m²): a common mastering peak.
+#[cfg(target_os = "linux")]
+const HDR10_PEAK_NITS: f32 = 1000.0;
 
 /// A picture drawn into the pass's target: its size, the texture and
 /// whether it was reallocated. The error says whether only DMA-BUF import
@@ -83,6 +88,8 @@ impl Renderer {
                     let found = hestia_frontend::gl_dmabuf::ten_bit_window_configs().unwrap_or_else(|e| e);
                     info!("HDR video: EGL: {found}");
                     self.gpu.status.set_ten_bit_window(found);
+                    // 10-bit (HDR10) pictures, shown tone-mapped to SDR.
+                    self.gpu.status.set_ten_bit(pass.draws_ten_bit());
                     hestia_media::wayland_colour::check_in_background();
                 }
                 #[cfg(target_os = "linux")]
@@ -154,6 +161,39 @@ impl Renderer {
                     })
                 });
                 Some(drawn.map(|drawn| (size, drawn)).map_err(|e| (e, true)))
+            }
+            #[cfg(target_os = "linux")]
+            FrameBuffer::Native(NativePicture::P010(picture)) => {
+                let size = (picture.width, picture.height);
+                let started = Instant::now();
+                let (y, uv) = picture.planes();
+                let (matrix, offset) = picture.colorimetry.gpu_conversion_at(10);
+                let planes = P010Planes {
+                    y: &y,
+                    uv: &uv,
+                    width: size.0,
+                    height: size.1,
+                    matrix,
+                    offset,
+                };
+                // The window is SDR: HDR10 is tone-mapped into it.
+                let drawn = pass.draw_p010_sdr(&planes, HDR10_PEAK_NITS);
+                if drawn.is_ok()
+                    && let Some(presentation) = self.gpu.active()
+                {
+                    presentation.gpu.planar_upload.record(started.elapsed());
+                }
+                match drawn {
+                    Ok(drawn) => Some(Ok((size, drawn))),
+                    Err(e) => {
+                        // Only 10-bit pictures go back to the decoder's CPU
+                        // path; this one is dropped, the rest of the GPU path
+                        // stays.
+                        self.gpu.status.set_ten_bit(false);
+                        warn!("10-bit video drawing failed, decoders convert it on the CPU instead: {e}");
+                        None
+                    }
+                }
             }
             _ => None,
         }

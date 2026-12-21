@@ -323,6 +323,77 @@ void main() {
     frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
 }";
 
+// PQ (SMPTE ST 2084) R'G'B' in BT.2020, as the 10-bit pass writes it, to
+// SDR for the window: PQ to light, BT.2020 to BT.709 primaries, the
+// brightest channel rolled off with the BT.2390 EETF (in PQ, from the
+// source's peak to SDR white), then the sRGB curve. `u_white` is the light
+// level that becomes SDR white (BT.2408's 203 cd/m² graphics white).
+const TONE_MAP_FRAGMENT_BODY: &str = "
+precision highp sampler2D;
+uniform sampler2D u_hdr;
+uniform float u_source_pq;
+uniform float u_white;
+uniform float u_white_pq;
+in vec2 v_uv;
+out vec4 frag_color;
+const float M1 = 0.1593017578125;
+const float M2 = 78.84375;
+const float C1 = 0.8359375;
+const float C2 = 18.8515625;
+const float C3 = 18.6875;
+vec3 pq_to_light(vec3 e) {
+    vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / M2));
+    return 10000.0 * pow(max(p - C1, 0.0) / (C2 - C3 * p), vec3(1.0 / M1));
+}
+float light_to_pq(float l) {
+    float y = pow(clamp(l / 10000.0, 0.0, 1.0), M1);
+    return pow((C1 + C2 * y) / (1.0 + C3 * y), M2);
+}
+float eetf(float e) {
+    float e1 = min(e / u_source_pq, 1.0);
+    float top = u_white_pq / u_source_pq;
+    float knee = max(1.5 * top - 0.5, 0.0);
+    if (e1 <= knee) {
+        return e;
+    }
+    float t = (e1 - knee) / (1.0 - knee);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (-2.0 * t3 + 3.0 * t2) * top;
+    return e2 * u_source_pq;
+}
+vec3 srgb(vec3 l) {
+    return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), l));
+}
+void main() {
+    const mat3 BT2020_TO_BT709 = mat3(
+        1.6605, -0.1246, -0.0182,
+        -0.5876, 1.1329, -0.1006,
+        -0.0728, -0.0083, 1.1187);
+    vec3 light = max(BT2020_TO_BT709 * pq_to_light(texture(u_hdr, v_uv).rgb), 0.0);
+    float peak = max(max(light.r, light.g), light.b);
+    if (peak > 0.0 && u_source_pq > u_white_pq) {
+        float mapped = pq_to_light(vec3(eetf(light_to_pq(peak)))).r;
+        light *= mapped / peak;
+    }
+    frag_color = vec4(srgb(clamp(light / u_white, 0.0, 1.0)), 1.0);
+}";
+
+/// The light level SDR white stands for when HDR video is shown in SDR
+/// (BT.2408 graphics white), in cd/m².
+pub const SDR_WHITE_NITS: f32 = 203.0;
+
+/// The PQ (SMPTE ST 2084) signal for `nits` cd/m².
+pub fn pq_from_nits(nits: f32) -> f32 {
+    const M1: f64 = 0.1593017578125;
+    const M2: f64 = 78.84375;
+    const C1: f64 = 0.8359375;
+    const C2: f64 = 18.8515625;
+    const C3: f64 = 18.6875;
+    let y = (f64::from(nits) / 10000.0).clamp(0.0, 1.0).powf(M1);
+    ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2) as f32
+}
+
 /// Whether the context lists `name` (indexed strings on OpenGL 3 and
 /// OpenGL ES 3, the single string otherwise).
 unsafe fn has_gl_extension(gl: &Gl, name: &str) -> bool {
@@ -405,6 +476,17 @@ struct Objects {
     /// The 10-bit program, planes and target, made for the first P010
     /// picture.
     p010: Option<P010Objects>,
+    /// The PQ-to-SDR program, made for the first 10-bit picture shown in
+    /// SDR.
+    tone_map: Option<ToneMapObjects>,
+}
+
+#[derive(Default)]
+struct ToneMapObjects {
+    program: GLuint,
+    u_source_pq: GLint,
+    u_white: GLint,
+    u_white_pq: GLint,
 }
 
 #[derive(Default)]
@@ -499,6 +581,70 @@ impl YuvPass {
             let result = self.draw_p010_saved(planes);
             saved.restore(&self.gl);
             result
+        }
+    }
+
+    /// Converts a 10-bit HDR10 (PQ, BT.2020) picture for an SDR window:
+    /// [`Self::draw_p010`], then tone-mapped into the RGBA target
+    /// [`Self::draw`] uses; returns like it. `source_peak_nits` is the
+    /// brightest the content gets (its mastering peak or MaxCLL; 1000 when
+    /// unknown): brighter than [`SDR_WHITE_NITS`] rolls off toward white.
+    pub fn draw_p010_sdr(&mut self, planes: &P010Planes<'_>, source_peak_nits: f32) -> Result<(GLuint, bool), String> {
+        let (hdr, _) = self.draw_p010(planes)?;
+        // SAFETY: the context is current; `hdr` is the pass's own 10-bit
+        // target, just drawn.
+        unsafe {
+            let gl = &self.gl;
+            let saved = SavedState::save(gl);
+            let result = self.tone_map_saved(hdr, (planes.width, planes.height), source_peak_nits);
+            saved.restore(&self.gl);
+            result
+        }
+    }
+
+    unsafe fn tone_map_saved(
+        &mut self,
+        hdr: GLuint,
+        size: (u32, u32),
+        source_peak_nits: f32,
+    ) -> Result<(GLuint, bool), String> {
+        unsafe {
+            let (gl, Some(o)) = (&self.gl, self.objects.as_mut()) else {
+                return Err("no GL objects".into());
+            };
+            if o.tone_map.is_none() {
+                o.tone_map = Some(create_tone_map_objects(gl, self.header)?);
+            }
+            let resized = resize_target(gl, o, size)?;
+            let Some(t) = o.tone_map.as_ref() else {
+                return Err("no tone-mapping objects".into());
+            };
+            (gl.glActiveTexture)(GL_TEXTURE0);
+            if let Some(bind_sampler) = gl.glBindSampler {
+                bind_sampler(0, 0);
+            }
+            (gl.glBindTexture)(GL_TEXTURE_2D, hdr);
+            (gl.glBindFramebuffer)(GL_FRAMEBUFFER, o.fbo);
+            (gl.glViewport)(0, 0, size.0 as GLsizei, size.1 as GLsizei);
+            for cap in DISABLED_CAPS {
+                (gl.glDisable)(cap);
+            }
+            (gl.glColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.glUseProgram)(t.program);
+            let peak = if source_peak_nits.is_finite() && source_peak_nits > 0.0 {
+                source_peak_nits
+            } else {
+                1000.0
+            };
+            (gl.glUniform1f)(t.u_source_pq, pq_from_nits(peak));
+            (gl.glUniform1f)(t.u_white, SDR_WHITE_NITS);
+            (gl.glUniform1f)(t.u_white_pq, pq_from_nits(SDR_WHITE_NITS));
+            (gl.glBindVertexArray)(o.vao);
+            (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+            match (gl.glGetError)() {
+                GL_NO_ERROR => Ok((o.target, resized)),
+                e => Err(format!("GL error {e:#x} tone-mapping the 10-bit video")),
+            }
         }
     }
 
@@ -871,6 +1017,9 @@ impl YuvPass {
             if let Some(p) = &o.p010 {
                 delete_p010_objects(gl, p);
             }
+            if let Some(t) = &o.tone_map {
+                (gl.glDeleteProgram)(t.program);
+            }
             if let Some(n) = o.nv12 {
                 (gl.glDeleteProgram)(n.program);
                 (gl.glDeleteTextures)(2, n.textures.as_ptr());
@@ -1111,6 +1260,28 @@ unsafe fn create_p010_objects(gl: &Gl, header: &str) -> Result<P010Objects, Stri
             e => {
                 delete_p010_objects(gl, &p);
                 Err(format!("GL error {e:#x} setting up the 10-bit video pass"))
+            }
+        }
+    }
+}
+
+/// The PQ-to-SDR program; it samples texture unit 0.
+unsafe fn create_tone_map_objects(gl: &Gl, header: &str) -> Result<ToneMapObjects, String> {
+    unsafe {
+        let program = link(gl, header, TONE_MAP_FRAGMENT_BODY)?;
+        let t = ToneMapObjects {
+            program,
+            u_source_pq: (gl.glGetUniformLocation)(program, c"u_source_pq".as_ptr()),
+            u_white: (gl.glGetUniformLocation)(program, c"u_white".as_ptr()),
+            u_white_pq: (gl.glGetUniformLocation)(program, c"u_white_pq".as_ptr()),
+        };
+        (gl.glUseProgram)(program);
+        (gl.glUniform1i)((gl.glGetUniformLocation)(program, c"u_hdr".as_ptr()), 0);
+        match (gl.glGetError)() {
+            GL_NO_ERROR => Ok(t),
+            e => {
+                (gl.glDeleteProgram)(program);
+                Err(format!("GL error {e:#x} setting up the HDR-to-SDR pass"))
             }
         }
     }
@@ -1665,6 +1836,122 @@ mod gl_tests {
     }
 
     /// Draws P010 pictures and reads the 10-bit target back.
+    /// The tone map in f64, for comparing with the shader: a grey (equal
+    /// R'G'B') PQ signal `e` to its 8-bit sRGB level.
+    fn tone_map_reference(e: f64, source_peak: f64) -> f64 {
+        const M1: f64 = 0.1593017578125;
+        const M2: f64 = 78.84375;
+        const C1: f64 = 0.8359375;
+        const C2: f64 = 18.8515625;
+        const C3: f64 = 18.6875;
+        let light = |e: f64| {
+            let p = e.clamp(0.0, 1.0).powf(1.0 / M2);
+            10000.0 * ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)
+        };
+        let pq = |nits: f64| f64::from(pq_from_nits(nits as f32));
+        let white = f64::from(SDR_WHITE_NITS);
+        let (source, white_pq) = (pq(source_peak), pq(white));
+        let mut nits = light(e);
+        if nits > 0.0 && source > white_pq {
+            let e1 = (pq(nits) / source).min(1.0);
+            let top = white_pq / source;
+            let knee = (1.5 * top - 0.5).max(0.0);
+            if e1 > knee {
+                let t = (e1 - knee) / (1.0 - knee);
+                let e2 = (2.0 * t.powi(3) - 3.0 * t * t + 1.0) * knee
+                    + (t.powi(3) - 2.0 * t * t + t) * (1.0 - knee)
+                    + (-2.0 * t.powi(3) + 3.0 * t * t) * top;
+                nits = light(e2 * source);
+            }
+        }
+        let l = (nits / white).clamp(0.0, 1.0);
+        let srgb = if l <= 0.0031308 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        srgb * 255.0
+    }
+
+    #[test]
+    fn tone_map_reference_keeps_its_ends() {
+        assert_eq!(tone_map_reference(0.0, 1000.0), 0.0);
+        // The source's peak becomes SDR white; nothing goes past it.
+        assert!((tone_map_reference(f64::from(pq_from_nits(1000.0)), 1000.0) - 255.0).abs() < 0.5);
+        assert!((tone_map_reference(1.0, 1000.0) - 255.0).abs() < 0.5);
+        // Darker than the knee is untouched: 100 cd/m² is about half SDR white.
+        let hundred = tone_map_reference(f64::from(pq_from_nits(100.0)), 1000.0);
+        assert!((hundred - 0.733 * 255.0).abs() < 1.5, "{hundred}");
+        // Content no brighter than SDR white is not rolled off.
+        let white = tone_map_reference(f64::from(pq_from_nits(203.0)), 203.0);
+        assert!((white - 255.0).abs() < 0.5, "{white}");
+    }
+
+    /// A grey ramp in HDR10 through `draw_p010_sdr`, compared with
+    /// [`tone_map_reference`].
+    fn check_tone_map(egl: &Egl, label: &str) {
+        let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
+        let mut pass = YuvPass::new(&get).unwrap_or_else(|e| panic!("{label}: {e}"));
+        if !pass.draws_ten_bit() {
+            return;
+        }
+        let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let gl = Gl::load(&get).unwrap();
+        let (w, h) = (64usize, 2usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        // Limited-range luma codes 64..=940 across the row; neutral chroma.
+        let codes: Vec<u16> = (0..w * h).map(|i| 64 + ((i % w) * 876 / (w - 1)) as u16).collect();
+        let y: Vec<u16> = codes.iter().map(|c| c << 6).collect();
+        let uv: Vec<u16> = [512u16 << 6, 512 << 6].repeat(cw * ch);
+        let (matrix, offset) = hestia_media::Colorimetry::Bt2020Limited.gpu_conversion_at(10);
+        let planes = P010Planes {
+            y: &y,
+            uv: &uv,
+            width: w as u32,
+            height: h as u32,
+            matrix,
+            offset,
+        };
+        for peak in [1000.0, 4000.0, 150.0] {
+            let (target, _) = pass
+                .draw_p010_sdr(&planes, peak)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(target != 0);
+            let mut out = vec![0u8; w * h * 4];
+            unsafe {
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
+                read(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    out.as_mut_ptr().cast(),
+                );
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            }
+            for (i, px) in out.chunks_exact(4).enumerate() {
+                let e = f64::from(codes[i] - 64) / 876.0;
+                let want = tone_map_reference(e, f64::from(peak));
+                for (c, &got) in px[..3].iter().enumerate() {
+                    assert!(
+                        (f64::from(got) - want).abs() <= 2.0,
+                        "{label}: peak {peak}, code {} channel {c}: {got} vs {want:.1}",
+                        codes[i]
+                    );
+                }
+            }
+            assert_eq!(&out[..3], &[0, 0, 0], "{label}: black stays black");
+            assert_eq!(
+                &out[(w - 1) * 4..(w - 1) * 4 + 3],
+                &[255, 255, 255],
+                "{label}: peak {peak} is white"
+            );
+        }
+        pass.delete();
+    }
+
     fn check_p010(egl: &Egl, label: &str) {
         let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
         let mut pass = YuvPass::new(&get).unwrap_or_else(|e| panic!("{label}: {e}"));
@@ -1817,6 +2104,7 @@ mod gl_tests {
                 );
                 check_context(&egl, label);
                 check_p010(&egl, label);
+                check_tone_map(&egl, label);
                 check_nv12(&egl, context, label);
                 tested += 1;
             } else {
