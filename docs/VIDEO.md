@@ -142,6 +142,10 @@ stream starts, 10-bit video is tone-mapped into the window (BT.2390, from the
 host's MaxCLL or mastering peak, or 1000 cd/m² when it sends neither, to SDR
 white at 203 cd/m²).
 
+A host whose own screen isn't in HDR mode sends SDR in the 10-bit stream and
+says so. That video is drawn in the window with the stream's own colours, with
+no HDR surface or tone map, and a notice says the host is sending SDR.
+
 ### VA-API (Linux)
 
 `hestia-media`'s `vaapi` module, built with the `vaapi` feature (on by

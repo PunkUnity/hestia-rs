@@ -57,7 +57,7 @@ use cros_codecs::libva::{
 };
 use cros_codecs::video_frame::{ReadMapping, VideoFrame, WriteMapping};
 use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
-use hestia_stream::sink::{HdrMetadataSource, HdrStaticMetadata};
+use hestia_stream::sink::{HdrMetadataSource, HostHdr};
 use hestia_stream::{EncodedFrame, VideoCodec, VideoFormat};
 use log::{info, warn};
 
@@ -1419,9 +1419,12 @@ impl VaapiDecoder {
                 .is_some_and(|gpu| if ten_bit { gpu.ten_bit_dmabuf() } else { gpu.dmabuf() })
     }
 
-    /// The host's HDR10 static metadata as it is now.
-    fn latest_hdr_metadata(&self) -> Option<HdrStaticMetadata> {
-        *self.hdr_metadata.as_ref()?.lock().unwrap_or_else(|p| p.into_inner())
+    /// The host's HDR mode and static metadata as they are now.
+    fn host_hdr(&self) -> HostHdr {
+        self.hdr_metadata
+            .as_ref()
+            .map(|source| *source.lock().unwrap_or_else(|p| p.into_inner()))
+            .unwrap_or_default()
     }
 
     /// Hands `output` on the way the renderer can take it.
@@ -1429,17 +1432,16 @@ impl VaapiDecoder {
         let frame = output.frame.clone();
         let (width, height) = (frame.visible.width, frame.visible.height);
         let colorimetry = self.colorimetry;
-        let hdr_metadata = self.latest_hdr_metadata();
+        let host = self.host_hdr();
+        let hdr_metadata = host.metadata;
         let gpu = self.output.as_ref();
         let session = self.session.as_mut().ok_or("no VA-API session")?;
         if frame.memory.depth == Depth::Ten {
-            // 10-bit video is HDR10: BT.2020, whatever range the stream says.
-            let colorimetry = match colorimetry {
-                Colorimetry::Bt601Full | Colorimetry::Bt709Full | Colorimetry::Bt2020Full => Colorimetry::Bt2020Full,
-                _ => Colorimetry::Bt2020Limited,
-            };
+            let sdr = !host.pq();
+            let colorimetry = colorimetry.for_ten_bit(sdr);
             if !self.copy_only && gpu.is_some_and(|gpu| gpu.ten_bit_dmabuf()) {
                 let mut picture = frame.dmabuf(colorimetry);
+                picture.sdr = sdr;
                 picture.hdr_metadata = hdr_metadata;
                 out.width = width;
                 out.height = height;
@@ -1459,6 +1461,7 @@ impl VaapiDecoder {
                         colorimetry,
                     )
                 })??;
+                picture.sdr = sdr;
                 picture.hdr_metadata = hdr_metadata;
                 out.width = width;
                 out.height = height;

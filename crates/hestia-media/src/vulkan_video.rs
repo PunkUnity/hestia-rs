@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use ash::vk::{self, Handle};
 use hestia_ffmpeg_sys as ff;
-use hestia_stream::sink::{HdrMetadataSource, HdrStaticMetadata};
+use hestia_stream::sink::{HdrMetadataSource, HostHdr};
 use log::{info, warn};
 
 use crate::decode::FrameTiming;
@@ -921,8 +921,11 @@ impl VulkanDecoder {
         }
     }
 
-    fn latest_hdr_metadata(&self) -> Option<HdrStaticMetadata> {
-        *self.hdr_metadata.as_ref()?.lock().unwrap_or_else(|p| p.into_inner())
+    fn host_hdr(&self) -> HostHdr {
+        self.hdr_metadata
+            .as_ref()
+            .map(|source| *source.lock().unwrap_or_else(|p| p.into_inner()))
+            .unwrap_or_default()
     }
 
     fn fail(&mut self, why: String) -> String {
@@ -989,10 +992,15 @@ impl VulkanDecoder {
         };
         let copier = self.copier.as_ref().ok_or("not configured")?;
         unsafe { copier.copy(frame, &slot) }.map_err(|e| self.fail(e))?;
-        let colorimetry = colorimetry_of(frame, self.colorimetry, ten_bit);
+        let host = self.host_hdr();
+        let sdr = ten_bit && !host.pq();
+        // SDR in a 10-bit stream has the colours the bitstream signals, as
+        // 8-bit video does.
+        let colorimetry = colorimetry_of(frame, self.colorimetry, ten_bit && !sdr);
         let mut picture = slot.picture((width, height), colorimetry);
         if ten_bit {
-            picture.hdr_metadata = self.latest_hdr_metadata();
+            picture.sdr = sdr;
+            picture.hdr_metadata = host.metadata;
         }
         out.width = width;
         out.height = height;

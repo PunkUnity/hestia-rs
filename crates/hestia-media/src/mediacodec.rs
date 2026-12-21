@@ -1315,7 +1315,7 @@ impl FrameDecoder for MediaCodecDecoder {
                 && self.config.is_some_and(|(format, _, _, _)| format.ten_bit)
                 && let Some(source) = &self.hdr_metadata
             {
-                let metadata = *source.lock().unwrap_or_else(|p| p.into_inner());
+                let metadata = source.lock().unwrap_or_else(|p| p.into_inner()).metadata;
                 running.update_hdr_metadata(metadata);
             }
         }

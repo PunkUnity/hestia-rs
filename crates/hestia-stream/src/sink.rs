@@ -68,8 +68,27 @@ impl HdrStaticMetadata {
     }
 }
 
-/// The latest static metadata from the host. Each stream has its own source.
-pub type HdrMetadataSource = Arc<Mutex<Option<HdrStaticMetadata>>>;
+/// What the host last said in its HDR mode message, which hosts send at the
+/// start of each encode session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostHdr {
+    /// `None` until the host says.
+    pub enabled: Option<bool>,
+    pub metadata: Option<HdrStaticMetadata>,
+}
+
+impl HostHdr {
+    /// Whether 10-bit video is HDR10 (PQ, BT.2020). A host whose screen isn't
+    /// in HDR mode still sends 10-bit video when asked, but SDR, in the
+    /// colours the client asked for; until the host says, it's taken as HDR10.
+    pub fn pq(&self) -> bool {
+        self.enabled != Some(false)
+    }
+}
+
+/// The host's latest HDR mode and static metadata. Each stream has its own
+/// source.
+pub type HdrMetadataSource = Arc<Mutex<HostHdr>>;
 
 /// One complete access unit, reassembled and FEC-recovered.
 #[derive(Debug, Clone)]
@@ -183,6 +202,23 @@ pub trait AudioSink: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_bit_video_is_pq_unless_the_host_says_hdr_is_off() {
+        assert!(HostHdr::default().pq());
+        let on = HostHdr {
+            enabled: Some(true),
+            metadata: None,
+        };
+        assert!(on.pq());
+        assert!(
+            !HostHdr {
+                enabled: Some(false),
+                ..on
+            }
+            .pq()
+        );
+    }
 
     #[test]
     fn hdr_static_metadata_reads_its_fields() {

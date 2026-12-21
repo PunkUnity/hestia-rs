@@ -94,8 +94,11 @@ impl StreamSession {
         }
         control
             .run_with_events(move |event| {
-                if let (Some(source), ControlEvent::HdrMode { metadata, .. }) = (&hdr_metadata, &event) {
-                    *source.lock().unwrap_or_else(|p| p.into_inner()) = *metadata;
+                if let (Some(source), ControlEvent::HdrMode { enabled, metadata }) = (&hdr_metadata, &event) {
+                    *source.lock().unwrap_or_else(|p| p.into_inner()) = crate::sink::HostHdr {
+                        enabled: Some(*enabled),
+                        metadata: *metadata,
+                    };
                 }
                 let _ = control_feedback.send(SessionFeedback::Control(event));
             })
@@ -457,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn host_hdr_metadata_reaches_only_a_ten_bit_sink() {
+    fn host_hdr_mode_reaches_only_a_ten_bit_sink() {
         struct HdrSink(Arc<Mutex<Option<HdrMetadataSource>>>);
 
         impl VideoSink for HdrSink {
@@ -476,8 +479,8 @@ mod tests {
 
         let key = [0x31; 16];
         let metadata = crate::sink::HdrStaticMetadata([42; 24]);
-        for ten_bit in [true, false] {
-            let host = MockHost::start_hdr(key, metadata.0);
+        for (ten_bit, enabled) in [(true, true), (true, false), (false, true)] {
+            let host = MockHost::start_hdr(key, (enabled, metadata.0));
             let mut config = test_config(&host, key);
             if ten_bit {
                 config.server_codec_modes = 0x200; // HEVC Main 10.
@@ -499,15 +502,18 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|event| matches!(event, StreamEvent::HdrMode(true)))
+                .any(|event| matches!(event, StreamEvent::HdrMode(on) if *on == enabled))
             {
                 assert!(Instant::now() < deadline, "host HDR mode event missing");
                 std::thread::sleep(Duration::from_millis(10));
             }
             let source = sink_metadata.lock().unwrap().clone();
             assert_eq!(
-                source.and_then(|source| *source.lock().unwrap()),
-                ten_bit.then_some(metadata)
+                source.map(|source| *source.lock().unwrap()),
+                ten_bit.then_some(crate::sink::HostHdr {
+                    enabled: Some(enabled),
+                    metadata: enabled.then_some(metadata)
+                })
             );
         }
     }

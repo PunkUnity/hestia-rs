@@ -42,7 +42,9 @@ impl MockHost {
         Self::spawn(Ipv4Addr::LOCALHOST.into(), key, frames, packet_size, false, None, false)
     }
 
-    pub fn start_hdr(key: [u8; 16], hdr: [u8; 24]) -> Self {
+    /// Sends its HDR mode, `hdr` being whether it is on and its static
+    /// metadata, once the stream starts.
+    pub fn start_hdr(key: [u8; 16], hdr: (bool, [u8; 24])) -> Self {
         Self::spawn(
             Ipv4Addr::LOCALHOST.into(),
             key,
@@ -70,7 +72,7 @@ impl MockHost {
         frames: Vec<Vec<u8>>,
         packet_size: usize,
         terminate_after_video: bool,
-        hdr: Option<[u8; 24]>,
+        hdr: Option<(bool, [u8; 24])>,
         protected_media: bool,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -254,9 +256,9 @@ impl MockHost {
                                 if let Some((ptype, payload)) = control::open(&key, &data, b'C') {
                                     if ptype == control::PT_START_B && !started {
                                         started = true;
-                                        if let Some(hdr) = hdr {
-                                            let mut payload = vec![1];
-                                            payload.extend_from_slice(&hdr);
+                                        if let Some((enabled, metadata)) = hdr {
+                                            let mut payload = vec![u8::from(enabled)];
+                                            payload.extend_from_slice(&metadata);
                                             send(&mut out_seq, control::PT_HDR_MODE, &payload, from);
                                         }
                                         let _ = start_tx.send(());

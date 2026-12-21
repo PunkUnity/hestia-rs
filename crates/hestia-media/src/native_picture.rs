@@ -66,6 +66,9 @@ pub struct DmabufPicture {
     pub buffer_id: u64,
     /// P010 (16-bit samples, 10 used) instead of NV12.
     pub ten_bit: bool,
+    /// 10-bit video the host sent as SDR (its HDR mode is off): drawn with
+    /// `colorimetry`'s matrix like 8-bit video, never as PQ.
+    pub sdr: bool,
     /// The host's HDR10 static metadata when the picture was decoded.
     pub hdr_metadata: Option<hestia_stream::sink::HdrStaticMetadata>,
     /// Keeps the memory out of the decoder's reach while the picture lives.
@@ -91,6 +94,7 @@ impl DmabufPicture {
             colorimetry,
             buffer_id,
             ten_bit: false,
+            sdr: false,
             hdr_metadata: None,
             _owner: owner,
         }
@@ -246,6 +250,9 @@ pub struct P010Picture {
     pub width: u32,
     pub height: u32,
     pub colorimetry: Colorimetry,
+    /// 10-bit video the host sent as SDR (its HDR mode is off): drawn with
+    /// `colorimetry`'s matrix like 8-bit video, never as PQ.
+    pub sdr: bool,
     /// The host's HDR10 static metadata when the picture was decoded.
     pub hdr_metadata: Option<hestia_stream::sink::HdrStaticMetadata>,
 }
@@ -277,6 +284,7 @@ impl P010Picture {
             width: width as u32,
             height: height as u32,
             colorimetry,
+            sdr: false,
             hdr_metadata: None,
         })
     }

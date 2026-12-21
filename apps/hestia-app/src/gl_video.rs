@@ -61,6 +61,13 @@ fn peak_nits(metadata: Option<HdrStaticMetadata>) -> f32 {
     })
 }
 
+/// The tone map's source peak for a 10-bit picture: `None` (no tone map) for
+/// SDR the host sent in a 10-bit stream.
+#[cfg(target_os = "linux")]
+fn tone_map_peak(sdr: bool, metadata: Option<HdrStaticMetadata>) -> Option<f32> {
+    (!sdr).then(|| peak_nits(metadata))
+}
+
 /// A picture drawn into the pass's target: its size, the texture and
 /// whether it was reallocated. The error says whether only DMA-BUF import
 /// failed (the rest of the GPU path still works).
@@ -288,6 +295,7 @@ impl Renderer {
                 };
                 let generation = self.gpu.active().map(|p| p.generation);
                 if let Some(generation) = generation
+                    && !picture.sdr
                     && self.hdr.wanted(generation)
                 {
                     match self.show_hdr(generation, TenBitPicture::Planes(&planes), picture.hdr_metadata, None) {
@@ -307,7 +315,7 @@ impl Renderer {
                 }
                 let pass = self.pass.as_mut()?;
                 // The window is SDR: HDR10 is tone-mapped into it.
-                let drawn = pass.draw_p010_sdr(&planes, peak_nits(picture.hdr_metadata));
+                let drawn = pass.draw_p010_sdr(&planes, tone_map_peak(picture.sdr, picture.hdr_metadata));
                 if drawn.is_ok()
                     && let Some(presentation) = self.gpu.active()
                 {
@@ -402,6 +410,7 @@ impl Renderer {
         };
         let generation = self.gpu.active().map(|p| p.generation);
         if let Some(generation) = generation
+            && !picture.sdr
             && self.hdr.wanted(generation)
         {
             match self.show_hdr(
@@ -423,7 +432,7 @@ impl Renderer {
             }
         }
         let pass = self.pass.as_mut()?;
-        let drawn = pass.draw_p010_images_sdr(&images, peak_nits(picture.hdr_metadata));
+        let drawn = pass.draw_p010_images_sdr(&images, tone_map_peak(picture.sdr, picture.hdr_metadata));
         drop(imported);
         match drawn {
             Ok(drawn) => Some(Ok((size, drawn))),

@@ -341,6 +341,7 @@ uniform sampler2D u_hdr;
 uniform float u_source_pq;
 uniform float u_white;
 uniform float u_white_pq;
+uniform bool u_pq;
 in vec2 v_uv;
 out vec4 frag_color;
 const float M1 = 0.1593017578125;
@@ -373,6 +374,11 @@ vec3 srgb(vec3 l) {
     return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), l));
 }
 void main() {
+    if (!u_pq) {
+        // Already SDR (10-bit video the host sent as SDR).
+        frag_color = vec4(texture(u_hdr, v_uv).rgb, 1.0);
+        return;
+    }
     const mat3 BT2020_TO_BT709 = mat3(
         1.6605, -0.1246, -0.0182,
         -0.5876, 1.1329, -0.1006,
@@ -542,6 +548,7 @@ struct ToneMapObjects {
     u_source_pq: GLint,
     u_white: GLint,
     u_white_pq: GLint,
+    u_pq: GLint,
 }
 
 #[derive(Default)]
@@ -647,7 +654,13 @@ impl YuvPass {
     /// [`Self::draw`] uses; returns like it. `source_peak_nits` is the
     /// brightest the content gets (its mastering peak or MaxCLL; 1000 when
     /// unknown): brighter than [`SDR_WHITE_NITS`] rolls off toward white.
-    pub fn draw_p010_sdr(&mut self, planes: &P010Planes<'_>, source_peak_nits: f32) -> Result<(GLuint, bool), String> {
+    /// `None` for a picture that is SDR already (10-bit video the host sent
+    /// as SDR): it is copied as it is.
+    pub fn draw_p010_sdr(
+        &mut self,
+        planes: &P010Planes<'_>,
+        source_peak_nits: Option<f32>,
+    ) -> Result<(GLuint, bool), String> {
         let (hdr, _) = self.draw_p010(planes)?;
         // SAFETY: the context is current; `hdr` is the pass's own 10-bit
         // target, just drawn.
@@ -664,7 +677,7 @@ impl YuvPass {
         &mut self,
         hdr: GLuint,
         size: (u32, u32),
-        source_peak_nits: f32,
+        source_peak_nits: Option<f32>,
     ) -> Result<(GLuint, bool), String> {
         unsafe {
             let (gl, Some(o)) = (&self.gl, self.objects.as_mut()) else {
@@ -689,11 +702,10 @@ impl YuvPass {
             }
             (gl.glColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             (gl.glUseProgram)(t.program);
-            let peak = if source_peak_nits.is_finite() && source_peak_nits > 0.0 {
-                source_peak_nits
-            } else {
-                1000.0
-            };
+            (gl.glUniform1i)(t.u_pq, GLint::from(source_peak_nits.is_some()));
+            let peak = source_peak_nits
+                .filter(|nits| nits.is_finite() && *nits > 0.0)
+                .unwrap_or(1000.0);
             (gl.glUniform1f)(t.u_source_pq, pq_from_nits(peak));
             (gl.glUniform1f)(t.u_white, SDR_WHITE_NITS);
             (gl.glUniform1f)(t.u_white_pq, pq_from_nits(SDR_WHITE_NITS));
@@ -911,7 +923,7 @@ impl YuvPass {
     pub fn draw_p010_images_sdr(
         &mut self,
         picture: &Nv12Images,
-        source_peak_nits: f32,
+        source_peak_nits: Option<f32>,
     ) -> Result<(GLuint, bool), String> {
         let (hdr, _) = self.draw_p010_images(picture)?;
         // SAFETY: as in `draw_p010_sdr`.
@@ -1502,6 +1514,7 @@ unsafe fn create_tone_map_objects(gl: &Gl, header: &str) -> Result<ToneMapObject
             u_source_pq: (gl.glGetUniformLocation)(program, c"u_source_pq".as_ptr()),
             u_white: (gl.glGetUniformLocation)(program, c"u_white".as_ptr()),
             u_white_pq: (gl.glGetUniformLocation)(program, c"u_white_pq".as_ptr()),
+            u_pq: (gl.glGetUniformLocation)(program, c"u_pq".as_ptr()),
         };
         (gl.glUseProgram)(program);
         (gl.glUniform1i)((gl.glGetUniformLocation)(program, c"u_hdr".as_ptr()), 0);
@@ -2183,7 +2196,7 @@ mod gl_tests {
         // The same size again: no reallocation; and the SDR tone map of it.
         assert!(!pass.draw_p010_images(&picture).unwrap().1, "{label}: target kept");
         let (sdr, _) = pass
-            .draw_p010_images_sdr(&picture, 1000.0)
+            .draw_p010_images_sdr(&picture, Some(1000.0))
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         assert!(sdr != 0, "{label}: tone-mapped target");
         pass.delete();
@@ -2299,7 +2312,7 @@ mod gl_tests {
         };
         for peak in [1000.0, 4000.0, 150.0] {
             let (target, _) = pass
-                .draw_p010_sdr(&planes, peak)
+                .draw_p010_sdr(&planes, Some(peak))
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert!(target != 0);
             let mut out = vec![0u8; w * h * 4];
@@ -2333,6 +2346,41 @@ mod gl_tests {
                 &[255, 255, 255],
                 "{label}: peak {peak} is white"
             );
+        }
+        // SDR in a 10-bit stream: its own matrix, then copied as it is.
+        let (matrix, offset) = hestia_media::Colorimetry::Bt709Limited.gpu_conversion_at(10);
+        let sdr = P010Planes {
+            matrix,
+            offset,
+            ..planes
+        };
+        let (target, _) = pass
+            .draw_p010_sdr(&sdr, None)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(target != 0);
+        let mut out = vec![0u8; w * h * 4];
+        unsafe {
+            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
+            read(
+                0,
+                0,
+                w as GLsizei,
+                h as GLsizei,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                out.as_mut_ptr().cast(),
+            );
+            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+        }
+        for (i, px) in out.chunks_exact(4).enumerate() {
+            let want = f64::from(codes[i] - 64) / 876.0 * 255.0;
+            for (c, &got) in px[..3].iter().enumerate() {
+                assert!(
+                    (f64::from(got) - want).abs() <= 1.5,
+                    "{label}: SDR code {} channel {c}: {got} vs {want:.1}",
+                    codes[i]
+                );
+            }
         }
         pass.delete();
     }

@@ -28,6 +28,17 @@ pub enum Colorimetry {
 }
 
 impl Colorimetry {
+    /// The colours of a 10-bit picture decoded for a session that asked for
+    /// these: HDR10 is BT.2020 whatever the stream signals (at the asked
+    /// range), and SDR (`sdr`, the host's HDR mode off) keeps them.
+    pub fn for_ten_bit(self, sdr: bool) -> Self {
+        match self {
+            _ if sdr => self,
+            Self::Bt601Full | Self::Bt709Full | Self::Bt2020Full => Self::Bt2020Full,
+            Self::Bt601Limited | Self::Bt709Limited | Self::Bt2020Limited => Self::Bt2020Limited,
+        }
+    }
+
     /// Decodes an `encoderCscMode` value (BT.2020 maps to BT.709 for SDR output).
     pub fn from_csc_mode(mode: u32) -> Self {
         let full = mode & 1 != 0;
@@ -450,6 +461,14 @@ fn yuv420_rows(src: &Yuv420<'_>, colorimetry: Colorimetry, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_bit_video_is_bt2020_only_when_the_host_sends_hdr() {
+        assert_eq!(Colorimetry::Bt601Limited.for_ten_bit(false), Colorimetry::Bt2020Limited);
+        assert_eq!(Colorimetry::Bt709Full.for_ten_bit(false), Colorimetry::Bt2020Full);
+        assert_eq!(Colorimetry::Bt601Limited.for_ten_bit(true), Colorimetry::Bt601Limited);
+        assert_eq!(Colorimetry::Bt709Full.for_ten_bit(true), Colorimetry::Bt709Full);
+    }
 
     fn convert(y: u8, u: u8, v: u8, c: Colorimetry) -> [u8; 4] {
         let (yp, up, vp) = ([y; 6], [u; 4], [v; 4]);
