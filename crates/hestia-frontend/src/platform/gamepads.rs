@@ -12,6 +12,7 @@ mod controllers {
     use std::sync::{Mutex, RwLock};
 
     use super::{GamepadInfo, GamepadState, MotionSensor, capabilities};
+    use hestia_core::stream::input::ControllerModel;
 
     use crate::gamepad::{Controllers, Recording};
 
@@ -71,11 +72,27 @@ mod controllers {
     pub(super) static DEVICE_MOTION: AtomicU16 = AtomicU16::new(0);
 
     pub(super) fn borrow_motion(mut info: GamepadInfo, device: u16) -> GamepadInfo {
-        if info.capabilities & (capabilities::ACCELEROMETER | capabilities::GYROSCOPE) == 0 {
-            info.capabilities |= device;
+        if device == 0 || info.capabilities & (capabilities::ACCELEROMETER | capabilities::GYROSCOPE) != 0 {
+            return info;
+        }
+        info.capabilities |= device;
+        // An Xbox controller has no motion sensors, so a host that copies the
+        // controller's type would make one and drop the readings. Without a
+        // type, the host picks a controller with motion (Hermes and Sunshine:
+        // a DualSense). A model chosen in settings still wins.
+        let xbox = matches!(
+            info.model,
+            Some(ControllerModel::Xbox360 | ControllerModel::XboxOne | ControllerModel::XboxSeries)
+        ) || (info.model.is_none() && info.family == XBOX_FAMILY);
+        if xbox {
+            info.model = None;
+            info.family = 0;
         }
         info
     }
+
+    /// Moonlight's LI_CTYPE_XBOX.
+    const XBOX_FAMILY: u8 = 1;
 
     pub(super) fn active() -> bool {
         ACTIVE.load(Ordering::Relaxed)
@@ -518,4 +535,39 @@ fn a_controller_keeps_its_own_motion_sensors() {
     assert_eq!(claims(capabilities::RUMBLE, device), capabilities::RUMBLE | device);
     assert_eq!(claims(capabilities::GYROSCOPE, device), capabilities::GYROSCOPE);
     assert_eq!(claims(capabilities::RUMBLE, 0), capabilities::RUMBLE);
+}
+
+#[test]
+fn an_xbox_controller_borrowing_motion_lets_the_host_pick_a_motion_controller() {
+    use hestia_core::stream::input::ControllerModel;
+    let device = capabilities::ACCELEROMETER | capabilities::GYROSCOPE;
+    let borrow = |model, family| {
+        let info = controllers::borrow_motion(
+            GamepadInfo {
+                model,
+                family,
+                ..GamepadInfo::default()
+            },
+            device,
+        );
+        (info.model, info.family)
+    };
+    // Xbox by model or by vendor: no type, so the host's motion rule applies.
+    assert_eq!(borrow(Some(ControllerModel::XboxSeries), 1), (None, 0));
+    assert_eq!(borrow(None, 1), (None, 0));
+    // Others keep theirs.
+    assert_eq!(
+        borrow(Some(ControllerModel::DualSense), 2),
+        (Some(ControllerModel::DualSense), 2)
+    );
+    assert_eq!(borrow(None, 3), (None, 3));
+    // Nothing lent: unchanged.
+    let kept = controllers::borrow_motion(
+        GamepadInfo {
+            family: 1,
+            ..GamepadInfo::default()
+        },
+        0,
+    );
+    assert_eq!(kept.family, 1);
 }
