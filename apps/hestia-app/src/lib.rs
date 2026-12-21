@@ -16,6 +16,8 @@ mod desktop_input;
 mod gl_video;
 #[cfg(target_os = "android")]
 mod gpu_render;
+#[cfg(target_os = "linux")]
+mod hdr_layer;
 mod menu_sounds;
 mod slint_ui;
 mod theme_file;

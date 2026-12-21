@@ -89,7 +89,7 @@ fn has_extension(list: *const c_char, name: &str) -> bool {
 }
 
 /// Looks `name` up in an already loaded `libEGL.so.1`.
-unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
+pub(crate) unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
     // SAFETY: `lib` is a dlopen handle; the caller names the right type.
     let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
     (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
