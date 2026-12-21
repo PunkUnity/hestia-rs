@@ -123,6 +123,10 @@ enum Command {
         height: u32,
         #[arg(long, default_value_t = 60)]
         fps: u32,
+        /// Decode the 10-bit HDR10 clip (HEVC or AV1, 720p; VA-API with
+        /// --readback).
+        #[arg(long)]
+        ten_bit: bool,
     },
     /// Report what this machine offers for HDR video: the compositor's colour
     /// management and the GPU's 10-bit decoding (Linux).
@@ -274,6 +278,8 @@ fn check_hdr() {
     for line in hestia_media::vaapi::describe_devices() {
         println!("VA-API: {line}");
     }
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    println!("VA-API: to try 10-bit decoding: hestia check-decode --backend vaapi --readback --ten-bit --codec hevc");
     #[cfg(not(all(target_os = "linux", feature = "vaapi")))]
     println!("VA-API: not in this build");
     println!(
@@ -294,6 +300,7 @@ fn run(cli: Cli) -> Result<()> {
         codec,
         height,
         fps,
+        ten_bit,
     } = cli.command
     {
         use hestia_media::VideoCodec;
@@ -312,7 +319,7 @@ fn run(cli: Cli) -> Result<()> {
             CheckCodec::Hevc => VideoCodec::Hevc,
             CheckCodec::Av1 => VideoCodec::Av1,
         };
-        println!("{}", benchmark::check_reference(backend, codec, height, fps)?);
+        println!("{}", benchmark::check_reference(backend, codec, height, fps, ten_bit)?);
         return Ok(());
     }
     if let Command::CheckHdr = cli.command {

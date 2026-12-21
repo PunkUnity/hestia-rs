@@ -407,6 +407,14 @@ RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --codec h264 --h
 RUST_LOG=info timeout 15s env HESTIA_VAAPI_SURFACES=driver ./hestia check-decode --backend vaapi --codec h264 --height 1080 --fps 60
 ~~~
 
+10-bit (HEVC Main10, AV1 10-bit) decodes a bundled 720p HDR10 clip into P010
+surfaces and reads it back; hosts are not offered 10-bit streams yet:
+
+~~~sh
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --readback --ten-bit --codec hevc
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --readback --ten-bit --codec av1
+~~~
+
 Run each VA-API case for H.264, HEVC and AV1 where the target driver advertises
 the corresponding SDR profile. Confirm the driver and, for VA-API, the render
 node in the log. Test automatic surface selection and forced driver-owned

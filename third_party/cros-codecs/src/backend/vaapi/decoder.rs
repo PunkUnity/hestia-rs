@@ -235,16 +235,24 @@ impl<V: VideoFrame> VaapiBackend<V> {
         let coded = stream_params.coded_size();
         let visible = Resolution::from(stream_params.visible_rect());
         let profile = stream_params.va_profile()?;
+        // Hestia RS: 8-bit and 10-bit 4:2:0 (NV12 and P010 surfaces, the
+        // latter reported as `I010`), from the stream's own RT format.
+        let rt_format = stream_params.rt_format()?;
+        let format = match rt_format {
+            libva::VA_RT_FORMAT_YUV420 => DecodedFormat::NV12,
+            libva::VA_RT_FORMAT_YUV420_10 => DecodedFormat::I010,
+            other => return Err(anyhow!("unsupported VA RT format {other:#x}").into()),
+        };
         // Create the first context from the actual stream parameters. A dummy
         // 16x16 H.264 context is rejected by some VA drivers and is unrelated
         // to the negotiated codec (e.g. HEVC or AV1).
-        // TODO: Handle context re-use and RT formats beyond NV12.
+        // TODO: Handle context re-use.
         let config = self
             .display
             .create_config(
                 vec![libva::VAConfigAttrib {
                     type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
-                    value: libva::VA_RT_FORMAT_YUV420,
+                    value: rt_format,
                 }],
                 profile,
                 libva::VAEntrypoint::VAEntrypointVLD,
@@ -267,6 +275,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
                 )
             })?;
         // Keep the old context and stream info intact if reconfiguration fails.
+        self.stream_info.format = format;
         self.stream_info.display_resolution = visible;
         self.stream_info.coded_resolution = coded;
         self.stream_info.min_num_frames = stream_params.min_num_surfaces();
