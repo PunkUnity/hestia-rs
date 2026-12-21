@@ -118,10 +118,16 @@ Pictures come straight from the decoder's DMA-BUFs (P010 imported as
 picture, 8-bit included; 10-bit pictures are copied there too. With **Strict
 GPU-only**, 10-bit is offered only without a copy.
 
-Vulkan Video decoding doesn't decode 10-bit yet. With **Vulkan Video
-decoding** and HDR both on, VA-API decodes the stream when it offers 10-bit
-(under Strict GPU-only, only without a copy), and a short notice says so;
-otherwise Vulkan Video decodes it in SDR.
+With **Vulkan Video decoding (beta)** on, Vulkan Video decodes HEVC Main10
+and AV1 10-bit when the driver says it can
+(`vkGetPhysicalDeviceVideoCapabilitiesKHR` with a 10-bit 4:2:0 profile) and
+the same conditions hold. Each picture is copied on the GPU into a P010
+DMA-BUF, as 8-bit pictures go into NV12 ones; nothing goes through CPU
+memory, so it counts under Strict GPU-only. This is the GPU-only HDR route
+on NVIDIA. The stream report's "Vulkan Video HDR10 offer" row says what it
+found. Where Vulkan Video offers no 10-bit and VA-API does, VA-API decodes
+HDR streams (under Strict GPU-only, only without a copy) and a short notice
+says so; otherwise Vulkan Video decodes it in SDR.
 
 The host's HDR10 static metadata (mastering display primaries and
 luminance, MaxCLL, MaxFALL) goes to the compositor with the surface's
@@ -459,6 +465,14 @@ surfaces and reads it back (streams offer 10-bit as in "HDR on Linux" above):
 ~~~sh
 RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --readback --ten-bit --codec hevc
 RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --readback --ten-bit --codec av1
+~~~
+
+Vulkan Video decodes the same clips into P010 DMA-BUFs (no HDR screen
+needed for the check):
+
+~~~sh
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vulkan-video --ten-bit --codec hevc
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vulkan-video --ten-bit --codec av1
 ~~~
 
 Run each VA-API case for H.264, HEVC and AV1 where the target driver advertises
