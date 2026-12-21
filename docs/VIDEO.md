@@ -118,9 +118,18 @@ Pictures come straight from the decoder's DMA-BUFs (P010 imported as
 picture, 8-bit included; 10-bit pictures are copied there too. With **Strict
 GPU-only**, 10-bit is offered only without a copy.
 
+The host's HDR10 static metadata (mastering display primaries and
+luminance, MaxCLL, MaxFALL) goes to the compositor with the surface's
+description, so it can map the content to the screen's own range. Only values
+the compositor accepts are sent: it must advertise mastering metadata for the
+primaries and luminance, primaries must lie within BT.2020 (or within 0.002 of
+it, as DCI-P3's red does), and MaxFALL must not exceed MaxCLL. The surface is
+described again when the host's metadata changes.
+
 If the HDR surface can't be made, or the screen leaves HDR mode before the
-stream starts, 10-bit video is tone-mapped into the window (BT.2390, from a
-1000 cd/m² peak to SDR white at 203 cd/m²).
+stream starts, 10-bit video is tone-mapped into the window (BT.2390, from the
+host's MaxCLL or mastering peak, or 1000 cd/m² when it sends neither, to SDR
+white at 203 cd/m²).
 
 ### VA-API (Linux)
 
@@ -387,8 +396,7 @@ and the screen's own delay after the refresh.
   what this machine offers: the compositor's colour management
   (`wp_color_manager_v1`: PQ, BT.2020, and whether each output is in HDR now),
   10-bit EGL window configs, VA-API 10-bit (P010) decoding and whether HDR10
-  was offered. Linux HDR uses a 1000 cd/m² peak for its SDR tone map until the
-  host's HDR10 metadata is passed through.
+  was offered.
 
 ### PyroWave with Hermes
 
