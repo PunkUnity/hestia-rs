@@ -19,7 +19,7 @@ use std::ffi::{CStr, c_void};
 use std::ptr::{self, NonNull};
 
 use crate::gl_dmabuf::symbol;
-use crate::gl_yuv::{P010Planes, VideoScale, YuvPass};
+use crate::gl_yuv::{Nv12Images, P010Planes, VideoScale, YuvPass};
 
 type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
@@ -151,6 +151,14 @@ impl Drop for Current {
     }
 }
 
+/// A 10-bit picture for [`TenBitSurface::show`].
+pub enum TenBitPicture<'a> {
+    /// Copied into memory.
+    Planes(&'a P010Planes<'a>),
+    /// A decoder's P010 planes as EGL images (`R16`, `GR1616`): no copy.
+    Images(&'a Nv12Images),
+}
+
 /// A 10-bit EGL window surface on a Wayland surface, with its own GL
 /// context and video pass. Use it on the thread that made it, with the
 /// window's EGL display alive.
@@ -275,10 +283,18 @@ impl TenBitSurface {
         }
     }
 
-    /// Converts `planes` and shows them in a `window`-sized buffer (pixels),
-    /// placed as `scale` says; the swap commits the surface. Puts back
+    /// Converts `picture` and shows it in a `window`-sized buffer (pixels),
+    /// placed as `scale` says; the swap commits the surface. `after_draw`
+    /// runs with this surface's context current once the picture is drawn
+    /// (a DMA-BUF's read fence goes there); its result is returned. Puts back
     /// whatever context was current.
-    pub fn show(&mut self, planes: &P010Planes<'_>, window: (u32, u32), scale: VideoScale) -> Result<(), String> {
+    pub fn show<R>(
+        &mut self,
+        picture: TenBitPicture<'_>,
+        window: (u32, u32),
+        scale: VideoScale,
+        after_draw: impl FnOnce() -> R,
+    ) -> Result<R, String> {
         let window = (window.0.max(1), window.1.max(1));
         let _saved = Current::save(self.fns);
         let fns = self.fns;
@@ -296,15 +312,19 @@ impl TenBitSurface {
             }
         }
         let pass = self.pass.as_mut().ok_or("no 10-bit video pass")?;
-        pass.draw_p010(planes)?;
+        match picture {
+            TenBitPicture::Planes(planes) => pass.draw_p010(planes)?,
+            TenBitPicture::Images(images) => pass.draw_p010_images(images)?,
+        };
         pass.present_ten_bit(window, scale)?;
+        let after = after_draw();
         // SAFETY: as above.
         unsafe {
             if (fns.swap_buffers)(self.display, self.surface) == 0 {
                 return Err(format!("swapping the 10-bit surface failed ({:#x})", (fns.get_error)()));
             }
         }
-        Ok(())
+        Ok(after)
     }
 }
 

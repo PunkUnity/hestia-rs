@@ -20,8 +20,8 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 
-use hestia_frontend::gl_hdr::TenBitSurface;
-use hestia_frontend::gl_yuv::{P010Planes, VideoScale};
+use hestia_frontend::gl_hdr::{TenBitPicture, TenBitSurface};
+use hestia_frontend::gl_yuv::VideoScale;
 use log::info;
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{
@@ -254,13 +254,15 @@ impl HdrLayer {
 
     /// Shows a picture across the window (`physical` pixels, `scale` per
     /// logical pixel), placed as `video_scale` says; the swap commits it.
-    pub(crate) fn show(
+    /// `after_draw` as in [`TenBitSurface::show`].
+    pub(crate) fn show<R>(
         &mut self,
-        planes: &P010Planes<'_>,
+        picture: TenBitPicture<'_>,
         physical: (u32, u32),
         scale: f32,
         video_scale: VideoScale,
-    ) -> Result<(), String> {
+        after_draw: impl FnOnce() -> R,
+    ) -> Result<R, String> {
         let logical = logical_size(physical, scale);
         if logical != self.logical {
             if !size_surface(&self.surface, self.viewport.as_ref(), physical, logical) {
@@ -268,10 +270,10 @@ impl HdrLayer {
             }
             self.logical = logical;
         }
-        self.gl.show(planes, physical, video_scale)?;
+        let after = self.gl.show(picture, physical, video_scale, after_draw)?;
         // Nothing is expected here; keeps the queue from growing.
         let _ = self.queue.dispatch_pending(&mut self.state);
-        Ok(())
+        Ok(after)
     }
 }
 

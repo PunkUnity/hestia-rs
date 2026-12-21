@@ -541,14 +541,16 @@ impl VaFrame {
                 }
             })
             .collect();
-        DmabufPicture::new(
+        let mut picture = DmabufPicture::new(
             self.clone(),
             planes,
             (memory.coded.width, memory.coded.height),
             (self.visible.width, self.visible.height),
             colorimetry,
             memory.buffer_id,
-        )
+        );
+        picture.ten_bit = memory.depth == Depth::Ten;
+        picture
     }
 }
 
@@ -1353,9 +1355,12 @@ impl VaapiDecoder {
     /// Whether pictures leave by a copy rather than as DMA-BUFs. 10-bit
     /// pictures always do: the renderer imports NV12 only.
     fn copies(&self) -> bool {
+        let ten_bit = self.format.is_some_and(|f| f.ten_bit);
         self.copy_only
-            || self.format.is_some_and(|f| f.ten_bit)
-            || !self.output.as_ref().is_some_and(|gpu| gpu.dmabuf())
+            || !self
+                .output
+                .as_ref()
+                .is_some_and(|gpu| if ten_bit { gpu.ten_bit_dmabuf() } else { gpu.dmabuf() })
     }
 
     /// Hands `output` on the way the renderer can take it.
@@ -1371,6 +1376,13 @@ impl VaapiDecoder {
                 Colorimetry::Bt601Full | Colorimetry::Bt709Full | Colorimetry::Bt2020Full => Colorimetry::Bt2020Full,
                 _ => Colorimetry::Bt2020Limited,
             };
+            if !self.copy_only && gpu.is_some_and(|gpu| gpu.ten_bit_dmabuf()) {
+                out.width = width;
+                out.height = height;
+                out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(frame.dmabuf(colorimetry)));
+                self.mode = OutputMode::ZeroCopy;
+                return Ok(());
+            }
             if gpu.is_some_and(|gpu| gpu.ten_bit()) {
                 let pool = &self.planes;
                 let picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
