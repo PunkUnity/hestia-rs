@@ -166,7 +166,18 @@ impl Device {
             release(hw);
             return Err(format!("{name} has no queue that can copy"));
         };
-        let queue = unsafe { device.get_device_queue(family, 0) };
+        // FFmpeg may create its queues with flags (internally synchronised
+        // queues, where the driver has them); such a queue must be fetched
+        // with vkGetDeviceQueue2 and the same flags, or the handle is invalid.
+        let queue_info = vk::DeviceQueueInfo2::default()
+            .flags(vk::DeviceQueueCreateFlags::from_raw(ctx.queue_flags))
+            .queue_family_index(family)
+            .queue_index(0);
+        let queue = unsafe { device.get_device_queue2(&queue_info) };
+        if queue == vk::Queue::null() {
+            release(hw);
+            return Err(format!("{name} gave no queue {family}:0"));
+        }
         let codecs = [
             (DECODE_H264, VideoCodec::H264),
             (DECODE_H265, VideoCodec::Hevc),
