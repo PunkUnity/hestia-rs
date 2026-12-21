@@ -90,6 +90,38 @@ colour information. When the host also sends HDR10 mastering metadata on
 the control stream, Hestia passes it to the running Android decoder. Decoder
 support for this update varies. A rejected update leaves playback running.
 
+### HDR on Linux (beta)
+
+In **Settings → High Definition Media**, **HDR (beta)** asks the host for
+HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
+10-bit only when all of these hold when the stream starts:
+
+* the VA-API driver decodes the codec in 10 bits;
+* the window's GPU renderer draws 10-bit pictures (16-bit textures);
+* the compositor has colour management (`wp_color_manager_v1`) that takes PQ
+  BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
+  Display → Enable HDR).
+
+Otherwise the stream is SDR and a short notice says 10-bit wasn't
+negotiated; the log and the stream report's "HDR on this client" section
+say which piece was missing ("VA-API HDR10 offer").
+
+HDR10 video goes on a 10-bit Wayland surface below the window, tagged PQ
+BT.2020 for the compositor, which maps it to the screen. The window draws
+nothing over the picture except its overlays (stats, menu, notices), so they
+stay on top and input stays with the window. The surface is desynchronised:
+each picture reaches the compositor as soon as it is drawn. The picture is
+placed as **Video scale** says; zoom and pan don't apply to HDR video.
+
+Pictures come straight from the decoder's DMA-BUFs (P010 imported as
+`R16` and `GR1616`), with no copy. The NVIDIA VA-API driver copies every
+picture, 8-bit included; 10-bit pictures are copied there too. With **Strict
+GPU-only**, 10-bit is offered only without a copy.
+
+If the HDR surface can't be made, or the screen leaves HDR mode before the
+stream starts, 10-bit video is tone-mapped into the window (BT.2390, from a
+1000 cd/m² peak to SDR white at 203 cd/m²).
+
 ### VA-API (Linux)
 
 `hestia-media`'s `vaapi` module, built with the `vaapi` feature (on by
@@ -351,11 +383,12 @@ and the screen's own delay after the refresh.
 * GStreamer decoders on real ARM boards (Raspberry Pi, RK3588): latency
   next to OpenH264, and DMA-BUF output instead of copied planes.
 * Verify BT.2020/PQ presentation on Linux and test HDR10 across Android TV decoders.
-  Linux shows no HDR video yet (HDR requests stream in SDR). `hestia check-hdr`
-  and the stream report's "HDR on this client" section show what this machine
-  would offer: the compositor's colour management (`wp_color_manager_v1`: PQ,
-  BT.2020, and whether each output is in HDR now), 10-bit EGL window configs,
-  and VA-API 10-bit (P010) decoding.
+  `hestia check-hdr` and the stream report's "HDR on this client" section show
+  what this machine offers: the compositor's colour management
+  (`wp_color_manager_v1`: PQ, BT.2020, and whether each output is in HDR now),
+  10-bit EGL window configs, VA-API 10-bit (P010) decoding and whether HDR10
+  was offered. Linux HDR uses a 1000 cd/m² peak for its SDR tone map until the
+  host's HDR10 metadata is passed through.
 
 ### PyroWave with Hermes
 
@@ -408,7 +441,7 @@ RUST_LOG=info timeout 15s env HESTIA_VAAPI_SURFACES=driver ./hestia check-decode
 ~~~
 
 10-bit (HEVC Main10, AV1 10-bit) decodes a bundled 720p HDR10 clip into P010
-surfaces and reads it back; hosts are not offered 10-bit streams yet:
+surfaces and reads it back (streams offer 10-bit as in "HDR on Linux" above):
 
 ~~~sh
 RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --readback --ten-bit --codec hevc

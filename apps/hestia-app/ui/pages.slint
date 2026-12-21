@@ -2218,8 +2218,8 @@ export component SettingsPage inherits Page {
                     Group {
                         title: "High Definition Media";
                         SwitchRow {
-                            label: "HDR";
-                            hint: root.android ? "Standard HDR. Turn all video modes off for SDR." : "Standard HDR. Turn off for SDR.";
+                            label: root.android ? "HDR" : "HDR (beta)";
+                            hint: root.android ? "Standard HDR. Turn all video modes off for SDR." : "HDR10 when a screen is in HDR mode. Turn off for SDR.";
                             checked: root.video-range == 1 || (!root.android && root.video-range > 1);
                             controlled: true;
                             want-focus: root.at(6);

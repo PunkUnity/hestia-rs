@@ -1161,8 +1161,8 @@ impl Controller {
                 );
                 #[cfg(target_os = "linux")]
                 {
-                    // What the HDR video path would find here (it isn't
-                    // used yet: HDR requests stream in SDR on Linux).
+                    // What the HDR video path found here: 10-bit is offered
+                    // only with HDR on, a 10-bit decoder and an HDR screen.
                     let section = "HDR on this client";
                     r.field(
                         section,
@@ -1186,6 +1186,12 @@ impl Controller {
                             Some(codecs) => format!("{codecs:?}"),
                             None => "not checked".to_owned(),
                         },
+                    );
+                    #[cfg(feature = "vaapi")]
+                    r.field(
+                        section,
+                        "VA-API HDR10 offer",
+                        hestia_media::vaapi::ten_bit_offer().unwrap_or_else(|| "not checked".into()),
                     );
                 }
                 r.field("Decoder totals", "decoded", decode.decoded.load(Ordering::Relaxed));

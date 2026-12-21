@@ -72,6 +72,11 @@ pub fn select_decoder_for_renderer(
         let (mut decoder, formats) = probe_hardware(colorimetry)
             .ok_or_else(|| "Strict GPU-only is on, and no hardware video decoder is available".to_owned())?;
         decoder.require_gpu_output()?;
+        // 10-bit formats it would have to copy go.
+        let formats = formats
+            .into_iter()
+            .filter(|&f| !f.ten_bit || decoder.supports(f))
+            .collect();
         return Ok((decoder, formats));
     }
     if hardware && let Some(decoder) = probe_hardware(colorimetry) {
