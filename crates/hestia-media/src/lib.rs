@@ -63,11 +63,15 @@ mod pacing;
 pub mod picture_mailbox;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod pyrowave;
+#[cfg(target_os = "linux")]
+mod pyrowave_dmabuf;
 #[cfg(feature = "openh264")]
 pub mod software_h264;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi;
 pub mod video_decoder;
+#[cfg(target_os = "linux")]
+mod vk_gpu;
 #[cfg(all(feature = "vulkan-video", target_os = "linux"))]
 pub mod vulkan_video;
 #[cfg(target_os = "linux")]

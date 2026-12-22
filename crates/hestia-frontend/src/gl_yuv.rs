@@ -228,8 +228,8 @@ pub struct Nv12Images {
     /// Luma (`R8`) and interleaved chroma (`GR88`) EGL images; for 10-bit
     /// pictures `R16` and `GR1616`.
     pub images: [*mut c_void; 2],
-    /// V on its own (`R16`), for 10-bit pictures whose chroma isn't
-    /// interleaved: the chroma image above is then U (`R16`).
+    /// V on its own, for pictures whose chroma isn't interleaved: the chroma
+    /// image above is then U (both `R8`, or `R16` in 10 bits).
     pub v: Option<*mut c_void>,
     /// The picture's size; the target texture gets this size.
     pub width: u32,
@@ -298,10 +298,13 @@ void main() {
 
 // Luma from one texture, both chroma samples from the other (GR88: U in red,
 // V in green). The images can be larger than the picture: `u_scale` keeps
-// the sampling inside it.
+// the sampling inside it. With `u_split`, chroma isn't interleaved: `u_uv`
+// holds U and `u_v` holds V.
 const NV12_FRAGMENT_BODY: &str = "
 uniform sampler2D u_y;
 uniform sampler2D u_uv;
+uniform sampler2D u_v;
+uniform bool u_split;
 uniform mat3 u_matrix;
 uniform vec3 u_offset;
 uniform vec2 u_scale;
@@ -309,7 +312,8 @@ in vec2 v_uv;
 out vec4 frag_color;
 void main() {
     vec2 uv = v_uv * u_scale;
-    vec3 yuv = vec3(texture(u_y, uv).r, texture(u_uv, uv).rg) - u_offset;
+    vec2 chroma = u_split ? vec2(texture(u_uv, uv).r, texture(u_v, uv).r) : texture(u_uv, uv).rg;
+    vec3 yuv = vec3(texture(u_y, uv).r, chroma) - u_offset;
     frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
 }";
 
@@ -585,8 +589,11 @@ struct Nv12Objects {
     u_matrix: GLint,
     u_offset: GLint,
     u_scale: GLint,
-    /// Luma, chroma; their storage comes from EGL images.
-    textures: [GLuint; 2],
+    u_v: GLint,
+    u_split: GLint,
+    /// Luma, chroma (or U), V when separate; their storage comes from EGL
+    /// images.
+    textures: [GLuint; 3],
 }
 
 /// The conversion pass of one GL context.
@@ -1174,11 +1181,9 @@ impl YuvPass {
     /// pass's textures until the next NV12 picture. The context must be
     /// current.
     pub fn draw_nv12(&mut self, picture: &Nv12Images) -> Result<(GLuint, bool), String> {
-        if picture.width == 0 || picture.height == 0 || picture.images.iter().any(|i| i.is_null()) {
+        if picture.width == 0 || picture.height == 0 || picture.images.into_iter().chain(picture.v).any(|i| i.is_null())
+        {
             return Err("an empty NV12 picture".into());
-        }
-        if picture.v.is_some() {
-            return Err("an 8-bit picture with separate chroma planes".into());
         }
         let Some(bind_image) = self.gl.glEGLImageTargetTexture2DOES else {
             return Err("the context cannot make textures from EGL images (GL_OES_EGL_image)".into());
@@ -1219,7 +1224,7 @@ impl YuvPass {
             let Some(n) = o.nv12.as_ref() else {
                 return Err("no NV12 objects".into());
             };
-            for (i, image) in picture.images.into_iter().enumerate() {
+            for (i, image) in picture.images.into_iter().chain(picture.v).enumerate() {
                 (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
                 if let Some(bind_sampler) = gl.glBindSampler {
                     bind_sampler(i as GLuint, 0);
@@ -1243,6 +1248,11 @@ impl YuvPass {
             (gl.glUniform3f)(n.u_offset, y, u, v);
             let [sx, sy] = picture.scale;
             (gl.glUniform2f)(n.u_scale, sx, sy);
+            // Without a V image, its sampler stays on the chroma one: never
+            // on a unit holding the toolkit's texture.
+            let split = picture.v.is_some();
+            (gl.glUniform1i)(n.u_split, GLint::from(split));
+            (gl.glUniform1i)(n.u_v, if split { 2 } else { 1 });
             (gl.glBindVertexArray)(o.vao);
             (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
             match (gl.glGetError)() {
@@ -1287,7 +1297,7 @@ impl YuvPass {
             }
             if let Some(n) = o.nv12 {
                 (gl.glDeleteProgram)(n.program);
-                (gl.glDeleteTextures)(2, n.textures.as_ptr());
+                (gl.glDeleteTextures)(3, n.textures.as_ptr());
             }
         }
     }
@@ -1463,7 +1473,7 @@ unsafe fn set_texture_parameters(gl: &Gl) {
     }
 }
 
-/// The NV12 program and its two textures.
+/// The NV12 program and its textures.
 unsafe fn create_nv12_objects(gl: &Gl, header: &str) -> Result<Nv12Objects, String> {
     unsafe {
         let program = link(gl, header, NV12_FRAGMENT_BODY)?;
@@ -1472,13 +1482,15 @@ unsafe fn create_nv12_objects(gl: &Gl, header: &str) -> Result<Nv12Objects, Stri
             u_matrix: (gl.glGetUniformLocation)(program, c"u_matrix".as_ptr()),
             u_offset: (gl.glGetUniformLocation)(program, c"u_offset".as_ptr()),
             u_scale: (gl.glGetUniformLocation)(program, c"u_scale".as_ptr()),
+            u_v: (gl.glGetUniformLocation)(program, c"u_v".as_ptr()),
+            u_split: (gl.glGetUniformLocation)(program, c"u_split".as_ptr()),
             ..Nv12Objects::default()
         };
         (gl.glUseProgram)(program);
         for (unit, name) in [c"u_y", c"u_uv"].into_iter().enumerate() {
             (gl.glUniform1i)((gl.glGetUniformLocation)(program, name.as_ptr()), unit as GLint);
         }
-        (gl.glGenTextures)(2, n.textures.as_mut_ptr());
+        (gl.glGenTextures)(3, n.textures.as_mut_ptr());
         (gl.glActiveTexture)(GL_TEXTURE0);
         for texture in n.textures {
             (gl.glBindTexture)(GL_TEXTURE_2D, texture);
@@ -1488,7 +1500,7 @@ unsafe fn create_nv12_objects(gl: &Gl, header: &str) -> Result<Nv12Objects, Stri
             GL_NO_ERROR => Ok(n),
             e => {
                 (gl.glDeleteProgram)(program);
-                (gl.glDeleteTextures)(2, n.textures.as_ptr());
+                (gl.glDeleteTextures)(3, n.textures.as_ptr());
                 Err(format!("GL error {e:#x} setting up the NV12 video pass"))
             }
         }
@@ -1783,6 +1795,40 @@ mod gl_tests {
     }
 
     fn egl() -> Option<Egl> {
+        egl_on(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut())
+    }
+
+    /// One display per GPU EGL knows and this user may open.
+    fn egl_per_gpu() -> Vec<Egl> {
+        type QueryDevices = unsafe extern "C" fn(i32, *mut *mut c_void, *mut i32) -> u32;
+        const EGL_PLATFORM_DEVICE_EXT: GLenum = 0x313F;
+        let mut devices = [ptr::null_mut(); 16];
+        let mut count = 0;
+        // SAFETY: the signature EGL_EXT_device_enumeration gives.
+        unsafe {
+            let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return Vec::new();
+            }
+            let Some(get) = symbol::<GetProcAddress>(lib, c"eglGetProcAddress") else {
+                return Vec::new();
+            };
+            let query = get(c"eglQueryDevicesEXT".as_ptr());
+            if query.is_null() {
+                return Vec::new();
+            }
+            let query: QueryDevices = std::mem::transmute(query);
+            if query(devices.len() as i32, devices.as_mut_ptr(), &mut count) == 0 {
+                return Vec::new();
+            }
+        }
+        devices[..count as usize]
+            .iter()
+            .filter_map(|&device| egl_on(EGL_PLATFORM_DEVICE_EXT, device))
+            .collect()
+    }
+
+    fn egl_on(platform: GLenum, native: *mut c_void) -> Option<Egl> {
         unsafe {
             let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if lib.is_null() {
@@ -1794,7 +1840,7 @@ mod gl_tests {
                 return None;
             }
             let platform_display: GetPlatformDisplay = std::mem::transmute(platform_display);
-            let display = platform_display(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null());
+            let display = platform_display(platform, native, ptr::null());
             let initialize: Initialize = symbol(lib, c"eglInitialize")?;
             let (mut major, mut minor) = (0, 0);
             if display.is_null() || initialize(display, &mut major, &mut minor) == 0 {
@@ -2014,13 +2060,22 @@ mod gl_tests {
         let y: Vec<u8> = (0..cw * ch).map(|i| (16 + (i * 29) % 220) as u8).collect();
         let (cu, cv) = (54u8, 200u8);
         let uv: Vec<u8> = [cu, cv].repeat(cw.div_ceil(2) * ch.div_ceil(2));
-        let mut textures = [0; 2];
+        // The same size with chroma that varies, interleaved and on its own.
+        let chroma = cw.div_ceil(2) * ch.div_ceil(2);
+        let varied_u: Vec<u8> = (0..chroma).map(|i| (30 + (i * 13) % 190) as u8).collect();
+        let varied_v: Vec<u8> = (0..chroma).map(|i| (220 - (i * 7) % 180) as u8).collect();
+        let varied_uv: Vec<u8> = varied_u.iter().zip(&varied_v).flat_map(|(&u, &v)| [u, v]).collect();
+        let half = (cw.div_ceil(2), ch.div_ceil(2));
+        let mut textures = [0; 5];
         let images = unsafe {
-            (gl.glGenTextures)(2, textures.as_mut_ptr());
+            (gl.glGenTextures)(5, textures.as_mut_ptr());
             (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 1);
             for (texture, (internal, format, (tw, th), data)) in textures.into_iter().zip([
                 (GL_R8, GL_RED, (cw, ch), &y),
-                (GL_RG8, GL_RG, (cw.div_ceil(2), ch.div_ceil(2)), &uv),
+                (GL_RG8, GL_RG, half, &uv),
+                (GL_RG8, GL_RG, half, &varied_uv),
+                (GL_R8, GL_RED, half, &varied_u),
+                (GL_R8, GL_RED, half, &varied_v),
             ]) {
                 (gl.glBindTexture)(GL_TEXTURE_2D, texture);
                 // Complete without mipmaps, as EGL images need.
@@ -2053,19 +2108,21 @@ mod gl_tests {
             return;
         }
         let (matrix, offset) = hestia_media::Colorimetry::Bt709Limited.gpu_conversion();
-        let picture = Nv12Images {
-            images,
-            v: None,
+        let [luma, flat, interleaved, only_u, only_v] = images;
+        let with_chroma = |chroma, v| Nv12Images {
+            images: [luma, chroma],
+            v,
             width: w as u32,
             height: h as u32,
             scale: [w as f32 / cw as f32, h as f32 / ch as f32],
             matrix,
             offset,
         };
+        let picture = with_chroma(flat, None);
         let (target, resized) = pass.draw_nv12(&picture).unwrap_or_else(|e| panic!("{label}: {e}"));
         assert!(target != 0 && resized, "{label}: target allocated");
-        let mut out = vec![0u8; w * h * 4];
-        unsafe {
+        let read_target = |pass: &YuvPass| unsafe {
+            let mut out = vec![0u8; w * h * 4];
             (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
             read(
                 0,
@@ -2077,7 +2134,9 @@ mod gl_tests {
                 out.as_mut_ptr().cast(),
             );
             (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
-        }
+            out
+        };
+        let out = read_target(&pass);
         for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
             // Pixel (x, y) of the picture is texel (x, y) of the luma image.
             let luma = y[(i / w) * cw + i % w];
@@ -2098,12 +2157,28 @@ mod gl_tests {
         }
         // The same size again: no reallocation.
         assert!(!pass.draw_nv12(&picture).unwrap().1, "{label}: target kept");
+        // Separate U and V planes (PyroWave) look the same as interleaved
+        // ones, and drawing them leaves nothing behind.
+        let drawn = [(interleaved, None), (only_u, Some(only_v)), (interleaved, None)].map(|(chroma, v)| {
+            pass.draw_nv12(&with_chroma(chroma, v))
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            read_target(&pass)
+        });
+        assert!(drawn[0] != out, "{label}: the varied chroma shows");
+        assert!(
+            drawn[0] == drawn[1],
+            "{label}: separate chroma planes differ from interleaved"
+        );
+        assert!(
+            drawn[0] == drawn[2],
+            "{label}: interleaved chroma after separate planes"
+        );
         pass.delete();
         unsafe {
             for image in images {
                 destroy_image(egl.display, image);
             }
-            (gl.glDeleteTextures)(2, textures.as_ptr());
+            (gl.glDeleteTextures)(5, textures.as_ptr());
         }
     }
 
@@ -2271,10 +2346,6 @@ mod gl_tests {
         assert!(
             drawn[0] == drawn[2],
             "{label}: interleaved chroma after separate planes"
-        );
-        assert!(
-            pass.draw_nv12(&split).is_err(),
-            "{label}: 8-bit has no separate chroma planes"
         );
         pass.delete();
         unsafe {
@@ -2627,5 +2698,278 @@ mod gl_tests {
             }
         }
         eprintln!("GPU colour pass checked in {tested} contexts");
+    }
+
+    /// One colourful picture, encoded with the PyroWave runtime's own encoder.
+    fn encode_pyrowave(width: usize, height: usize) -> Result<Vec<u8>, String> {
+        type Handle = *mut c_void;
+        #[repr(C)]
+        struct EncoderInfo {
+            device: Handle,
+            width: i32,
+            height: i32,
+            chroma: i32,
+        }
+        #[repr(C)]
+        struct CpuBuffer {
+            data: [*const u8; 3],
+            strides: [usize; 3],
+            sizes: [usize; 3],
+            width: i32,
+            height: i32,
+            format: i32,
+        }
+        let (cw, ch) = (width / 2, height / 2);
+        let ramp = |i: usize, n: usize, from: usize, to: usize| (from + i * (to - from) / n) as u8;
+        let y: Vec<u8> = (0..width * height)
+            .map(|i| ramp(i % width, width, 30, 220) ^ u8::from(i / width % 32 < 2))
+            .collect();
+        // U rises to the right and V falls to the bottom, so no two planes
+        // could be mistaken for each other.
+        let u: Vec<u8> = (0..cw * ch).map(|i| ramp(i % cw, cw, 40, 210)).collect();
+        let v: Vec<u8> = (0..cw * ch).map(|i| 240 - ramp(i / cw, ch, 30, 200)).collect();
+        // SAFETY: signatures and structs as in pyrowave.h 0.5; every buffer
+        // outlives the synchronous call that uses it.
+        unsafe {
+            let lib = libc::dlopen(c"libpyrowave-shared.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return Err("no libpyrowave-shared.so.0 on LD_LIBRARY_PATH".into());
+            }
+            macro_rules! f {
+                ($name:literal, $type:ty) => {
+                    symbol::<$type>(lib, $name).ok_or("a PyroWave encoder function is missing")?
+                };
+            }
+            let ok = |status: i32, what: &str| (status == 0).then_some(()).ok_or(format!("{what}: {status}"));
+            let mut device: Handle = ptr::null_mut();
+            let create_device = f!(
+                c"pyrowave_create_default_device",
+                unsafe extern "C" fn(*mut Handle) -> i32
+            );
+            ok(create_device(&mut device), "device")?;
+            let info = EncoderInfo {
+                device,
+                width: width as i32,
+                height: height as i32,
+                chroma: 0,
+            };
+            let mut encoder: Handle = ptr::null_mut();
+            let create = f!(
+                c"pyrowave_encoder_create",
+                unsafe extern "C" fn(*const EncoderInfo, *mut Handle) -> i32
+            );
+            ok(create(&info, &mut encoder), "encoder")?;
+            let buffer = CpuBuffer {
+                data: [y.as_ptr(), u.as_ptr(), v.as_ptr()],
+                strides: [width, cw, cw],
+                sizes: [y.len(), u.len(), v.len()],
+                width: width as i32,
+                height: height as i32,
+                format: 1,
+            };
+            // About 200 Mbit/s at 60 Hz for 1080p.
+            let limit = width * height / 5;
+            let encode = f!(
+                c"pyrowave_encoder_encode_cpu_synchronous",
+                unsafe extern "C" fn(Handle, *const CpuBuffer, *const usize) -> i32
+            );
+            ok(encode(encoder, &buffer, &limit), "encode")?;
+            let mut packets = 0;
+            let count = f!(
+                c"pyrowave_encoder_compute_num_packets",
+                unsafe extern "C" fn(Handle, usize, *mut usize) -> i32
+            );
+            ok(count(encoder, 2 * limit, &mut packets), "packet count")?;
+            assert_eq!(packets, 1, "one packet holds the picture");
+            let (mut packet, mut data) = ([0usize; 2], vec![0u8; 2 * limit]);
+            let packetize = f!(
+                c"pyrowave_encoder_packetize",
+                unsafe extern "C" fn(Handle, *mut [usize; 2], usize, *mut usize, *mut u8, usize) -> i32
+            );
+            let status = packetize(
+                encoder,
+                &mut packet,
+                2 * limit,
+                &mut packets,
+                data.as_mut_ptr(),
+                data.len(),
+            );
+            ok(status, "packet")?;
+            f!(c"pyrowave_encoder_destroy", unsafe extern "C" fn(Handle))(encoder);
+            f!(c"pyrowave_device_destroy", unsafe extern "C" fn(Handle))(device);
+            let [offset, size] = packet;
+            Ok(data[offset..offset + size].to_vec())
+        }
+    }
+
+    /// PyroWave from packet to picture, twice: decoded into shared images
+    /// that are imported here, and read back and uploaded. Both must look the
+    /// same. Prints how long each way takes. Skips the GPUs where the app
+    /// copies too, such as a built-in one next to a graphics card.
+    #[test]
+    #[ignore = "requires the PyroWave 0.5 runtime and a hardware Vulkan and EGL driver"]
+    fn pyrowave_zero_copy_matches_readback() {
+        /// Shows which GPU each decoder opened, and why one copies.
+        struct Print;
+        impl log::Log for Print {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.target().starts_with("hestia_media")
+            }
+            fn log(&self, record: &log::Record) {
+                if self.enabled(record.metadata()) {
+                    println!("   {}", record.args());
+                }
+            }
+            fn flush(&self) {}
+        }
+        if log::set_logger(&Print).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+        let mut tested = 0;
+        for egl in egl_per_gpu() {
+            tested += usize::from(compare_pyrowave_paths(&egl));
+        }
+        assert!(tested > 0, "no GPU to test on");
+    }
+
+    /// False when this display isn't a GPU's.
+    fn compare_pyrowave_paths(egl: &Egl) -> bool {
+        use hestia_media::native_picture::{GpuOutput, GpuRendererStatus, NativePicture};
+        use hestia_media::{DecodedFrame, FrameBuffer};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let Some(context) = context(egl, EGL_OPENGL_ES_API, 0x40, &[0x3098, 3, 0x30FB, 0, 0x3038]) else {
+            return false;
+        };
+        let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
+        let gl = Gl::load(&get).unwrap();
+        let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let close = || unsafe {
+            (egl.make_current)(egl.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            (egl.destroy_context)(egl.display, context);
+        };
+        let importer = crate::gl_dmabuf::DmabufImporter::new();
+        let Some((importer, node)) = importer.ok().and_then(|i| i.render_node.clone().map(|node| (i, node))) else {
+            close();
+            return false;
+        };
+        let renderer = unsafe { CStr::from_ptr((gl.glGetString)(0x1F01).cast()) };
+        println!("== {} on {}", renderer.to_string_lossy(), node.display());
+        let mut pass = YuvPass::new(&get).unwrap();
+
+        // The third has chroma rows of 683 samples, which drivers pad.
+        for (width, height) in [(1920, 1080), (3840, 2160), (1366, 768)] {
+            let data = encode_pyrowave(width, height).unwrap();
+            let mut shown = Vec::new();
+            for zero_copy in [true, false] {
+                let status = Arc::new(GpuRendererStatus::default());
+                if zero_copy {
+                    status.set_dmabuf(Some(node.clone()));
+                }
+                status.ready();
+                let output = Some(Arc::new(GpuOutput::new(status)));
+                let (mut decoder, _) =
+                    hestia_media::video_decoder::pyrowave_decoder(width as u32, height as u32, true, output).unwrap();
+                if zero_copy && let Err(why) = decoder.require_gpu_output() {
+                    println!("skipped: {why}");
+                    pass.delete();
+                    close();
+                    return false;
+                }
+                let mut times = [Vec::new(), Vec::new()];
+                for frame_number in 1..=120 {
+                    let frame = hestia_media::EncodedFrame {
+                        frame_number,
+                        keyframe: true,
+                        data: data.clone(),
+                        received_at: Instant::now(),
+                        idr_requested_at: None,
+                        loss_detected_at: None,
+                        host_latency: None,
+                    };
+                    let mut out = DecodedFrame::default();
+                    let started = Instant::now();
+                    assert!(decoder.decode(&frame, &mut out).unwrap(), "picture {frame_number}");
+                    times[0].push(started.elapsed());
+                    match &out.buffer {
+                        FrameBuffer::Native(NativePicture::Dmabuf(picture)) if zero_copy => {
+                            let imported = importer.import(picture).unwrap();
+                            let (matrix, offset) = picture.colorimetry.gpu_conversion();
+                            pass.draw_nv12(&Nv12Images {
+                                images: imported.images,
+                                v: imported.v,
+                                width: picture.width,
+                                height: picture.height,
+                                scale: [1.0, 1.0],
+                                matrix,
+                                offset,
+                            })
+                            .unwrap();
+                        }
+                        FrameBuffer::Native(NativePicture::Planar(picture)) if !zero_copy => {
+                            pass.draw_picture(picture).unwrap();
+                        }
+                        _ => panic!("{width}x{height}: {} gave another kind of picture", decoder.name()),
+                    }
+                    pass.finish();
+                    times[1].push(started.elapsed());
+                }
+                let [decoded, drawn] = times.map(|mut times| {
+                    times.sort();
+                    [60, 108].map(|i| times[i].as_secs_f64() * 1e3)
+                });
+                println!(
+                    "{width}x{height} {}: decoded after {:.2} ms (p90 {:.2}), drawn after {:.2} ms (p90 {:.2})",
+                    decoder.name(),
+                    decoded[0],
+                    decoded[1],
+                    drawn[0],
+                    drawn[1],
+                );
+                let mut pixels = vec![0u8; width * height * 4];
+                unsafe {
+                    (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
+                    read(
+                        0,
+                        0,
+                        width as GLsizei,
+                        height as GLsizei,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        pixels.as_mut_ptr().cast(),
+                    );
+                    (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+                }
+                shown.push(pixels);
+            }
+            assert!(
+                shown[0].iter().max() > shown[0].iter().min(),
+                "a picture, not one colour"
+            );
+            let different = (0..shown[0].len()).find(|&i| shown[0][i].abs_diff(shown[1][i]) > 1);
+            if let Some(i) = different {
+                let (pixel, count) = (
+                    i / 4,
+                    shown[0]
+                        .iter()
+                        .zip(&shown[1])
+                        .filter(|(a, b)| a.abs_diff(**b) > 1)
+                        .count(),
+                );
+                panic!(
+                    "{width}x{height}: {count} values differ, first at ({}, {}) channel {}: {} zero-copy, {} read back",
+                    pixel % width,
+                    pixel / width,
+                    i % 4,
+                    shown[0][i],
+                    shown[1][i],
+                );
+            }
+            println!("{width}x{height}: the pictures match");
+        }
+        pass.delete();
+        close();
+        true
     }
 }
