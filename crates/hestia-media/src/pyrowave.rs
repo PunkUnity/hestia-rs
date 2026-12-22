@@ -235,7 +235,7 @@ impl Decoder {
             shared: SharedOutput::default(),
         };
         // The window's GPU is used only when pictures can stay on it. If
-        // anything there fails, the default device decodes and copies.
+        // anything there fails, the graphics card decodes and copies.
         #[cfg(target_os = "linux")]
         let copy_reason = match gpu.clone() {
             Some(output) => {
@@ -250,6 +250,18 @@ impl Decoder {
             }
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        {
+            let mut session = closed(gpu.clone());
+            match session.open_graphics_card(allow_software_icd) {
+                Ok(true) => {
+                    session.shared.copy_reason = copy_reason;
+                    return Ok(session);
+                }
+                Ok(false) => {}
+                Err(why) => log::warn!("PyroWave cannot use the graphics card: {why}"),
+            }
+        }
         let mut session = closed(gpu);
         // SAFETY: initializes our handle on success.
         check(
@@ -278,6 +290,23 @@ impl Decoder {
         }
     }
 
+    /// Opens the graphics card, wherever the driver lists it. False when
+    /// there is none, and the default device is as good.
+    #[cfg(target_os = "linux")]
+    fn open_graphics_card(&mut self, allow_software_icd: bool) -> Result<bool, String> {
+        let api = self.api.gpu.clone()?;
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
+        let Some(card) = crate::vk_gpu::graphics_card(&crate::vk_gpu::list(&entry)?) else {
+            return Ok(false);
+        };
+        self.device = api.open_device(&card);
+        if self.device.is_null() {
+            return Err("PyroWave could not open it".into());
+        }
+        self.open_decoder(allow_software_icd)?;
+        Ok(true)
+    }
+
     /// Creates the decoder on the open device.
     fn open_decoder(&mut self, allow_software_icd: bool) -> Result<(), String> {
         // Software ICDs can support device creation yet fail during the SDK's
@@ -292,6 +321,10 @@ impl Decoder {
                     "PyroWave requires a hardware Vulkan GPU. The Vulkan driver selected a CPU renderer.".into(),
                 );
             }
+            log::info!(
+                "PyroWave decodes on {}",
+                props.device_name_as_c_str().unwrap_or_default().to_string_lossy()
+            );
             let info = DecoderInfo {
                 device: self.device,
                 width: self.width as c_int,
@@ -326,8 +359,14 @@ impl Decoder {
         } else {
             let node = output.render_node().ok_or("the window's GPU is unknown")?;
             let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
-            let gpu = crate::vk_gpu::find(&entry, &node)?
+            let devices = crate::vk_gpu::list(&entry)?;
+            let gpu = crate::vk_gpu::behind(&devices, &node)?
                 .ok_or_else(|| format!("no Vulkan driver for the window's GPU ({})", node.display()))?;
+            // Decoding stays on the graphics card, and the slower GPU has
+            // only the drawing to do.
+            if gpu.outclassed(&devices) {
+                return Err("the window is drawn by the built-in GPU, not by the graphics card".into());
+            }
             self.device = api.open_device(&gpu);
             if self.device.is_null() {
                 return Err("PyroWave could not open the window's GPU".into());

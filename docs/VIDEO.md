@@ -430,7 +430,8 @@ stream report then names the decoder **PyroWave (Vulkan, zero-copy)**, and
 **Strict GPU-only** can be used. This needs the window's GPU to decode, to
 write linear `R8` images that can be shared (`VK_EXT_image_drm_format_modifier`,
 `VK_EXT_external_memory_dma_buf`), and to import them in EGL. Four pictures
-circulate; if all are still on screen, the new one is skipped.
+circulate; if all are still on screen, the new one is skipped. A built-in GPU
+decodes only when the computer has no graphics card.
 
 Otherwise, and on Android, the decoder is **PyroWave (Vulkan, I420 readback)**:
 it writes into pooled I420 planes through the synchronous Vulkan readback API,

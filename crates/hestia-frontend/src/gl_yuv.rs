@@ -1795,6 +1795,40 @@ mod gl_tests {
     }
 
     fn egl() -> Option<Egl> {
+        egl_on(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut())
+    }
+
+    /// One display per GPU EGL knows and this user may open.
+    fn egl_per_gpu() -> Vec<Egl> {
+        type QueryDevices = unsafe extern "C" fn(i32, *mut *mut c_void, *mut i32) -> u32;
+        const EGL_PLATFORM_DEVICE_EXT: GLenum = 0x313F;
+        let mut devices = [ptr::null_mut(); 16];
+        let mut count = 0;
+        // SAFETY: the signature EGL_EXT_device_enumeration gives.
+        unsafe {
+            let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return Vec::new();
+            }
+            let Some(get) = symbol::<GetProcAddress>(lib, c"eglGetProcAddress") else {
+                return Vec::new();
+            };
+            let query = get(c"eglQueryDevicesEXT".as_ptr());
+            if query.is_null() {
+                return Vec::new();
+            }
+            let query: QueryDevices = std::mem::transmute(query);
+            if query(devices.len() as i32, devices.as_mut_ptr(), &mut count) == 0 {
+                return Vec::new();
+            }
+        }
+        devices[..count as usize]
+            .iter()
+            .filter_map(|&device| egl_on(EGL_PLATFORM_DEVICE_EXT, device))
+            .collect()
+    }
+
+    fn egl_on(platform: GLenum, native: *mut c_void) -> Option<Egl> {
         unsafe {
             let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if lib.is_null() {
@@ -1806,7 +1840,7 @@ mod gl_tests {
                 return None;
             }
             let platform_display: GetPlatformDisplay = std::mem::transmute(platform_display);
-            let display = platform_display(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null());
+            let display = platform_display(platform, native, ptr::null());
             let initialize: Initialize = symbol(lib, c"eglInitialize")?;
             let (mut major, mut minor) = (0, 0);
             if display.is_null() || initialize(display, &mut major, &mut minor) == 0 {
@@ -2770,23 +2804,59 @@ mod gl_tests {
 
     /// PyroWave from packet to picture, twice: decoded into shared images
     /// that are imported here, and read back and uploaded. Both must look the
-    /// same. Prints how long each takes.
+    /// same. Prints how long each way takes. Skips the GPUs where the app
+    /// copies too, such as a built-in one next to a graphics card.
     #[test]
     #[ignore = "requires the PyroWave 0.5 runtime and a hardware Vulkan and EGL driver"]
     fn pyrowave_zero_copy_matches_readback() {
+        /// Shows which GPU each decoder opened, and why one copies.
+        struct Print;
+        impl log::Log for Print {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.target().starts_with("hestia_media")
+            }
+            fn log(&self, record: &log::Record) {
+                if self.enabled(record.metadata()) {
+                    println!("   {}", record.args());
+                }
+            }
+            fn flush(&self) {}
+        }
+        if log::set_logger(&Print).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+        let mut tested = 0;
+        for egl in egl_per_gpu() {
+            tested += usize::from(compare_pyrowave_paths(&egl));
+        }
+        assert!(tested > 0, "no GPU to test on");
+    }
+
+    /// False when this display isn't a GPU's.
+    fn compare_pyrowave_paths(egl: &Egl) -> bool {
         use hestia_media::native_picture::{GpuOutput, GpuRendererStatus, NativePicture};
         use hestia_media::{DecodedFrame, FrameBuffer};
         use std::sync::Arc;
         use std::time::Instant;
 
-        let egl = egl().expect("an EGL surfaceless platform");
-        let context = context(&egl, EGL_OPENGL_ES_API, 0x40, &[0x3098, 3, 0x30FB, 0, 0x3038]).expect("OpenGL ES 3");
+        let Some(context) = context(egl, EGL_OPENGL_ES_API, 0x40, &[0x3098, 3, 0x30FB, 0, 0x3038]) else {
+            return false;
+        };
         let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
         let gl = Gl::load(&get).unwrap();
         let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let close = || unsafe {
+            (egl.make_current)(egl.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            (egl.destroy_context)(egl.display, context);
+        };
+        let importer = crate::gl_dmabuf::DmabufImporter::new();
+        let Some((importer, node)) = importer.ok().and_then(|i| i.render_node.clone().map(|node| (i, node))) else {
+            close();
+            return false;
+        };
+        let renderer = unsafe { CStr::from_ptr((gl.glGetString)(0x1F01).cast()) };
+        println!("== {} on {}", renderer.to_string_lossy(), node.display());
         let mut pass = YuvPass::new(&get).unwrap();
-        let importer = crate::gl_dmabuf::DmabufImporter::new().unwrap();
-        println!("EGL on {:?}", importer.render_node);
 
         // The third has chroma rows of 683 samples, which drivers pad.
         for (width, height) in [(1920, 1080), (3840, 2160), (1366, 768)] {
@@ -2795,13 +2865,19 @@ mod gl_tests {
             for zero_copy in [true, false] {
                 let status = Arc::new(GpuRendererStatus::default());
                 if zero_copy {
-                    status.set_dmabuf(importer.render_node.clone());
+                    status.set_dmabuf(Some(node.clone()));
                 }
                 status.ready();
                 let output = Some(Arc::new(GpuOutput::new(status)));
                 let (mut decoder, _) =
                     hestia_media::video_decoder::pyrowave_decoder(width as u32, height as u32, true, output).unwrap();
-                let mut times = Vec::new();
+                if zero_copy && let Err(why) = decoder.require_gpu_output() {
+                    println!("skipped: {why}");
+                    pass.delete();
+                    close();
+                    return false;
+                }
+                let mut times = [Vec::new(), Vec::new()];
                 for frame_number in 1..=120 {
                     let frame = hestia_media::EncodedFrame {
                         frame_number,
@@ -2815,6 +2891,7 @@ mod gl_tests {
                     let mut out = DecodedFrame::default();
                     let started = Instant::now();
                     assert!(decoder.decode(&frame, &mut out).unwrap(), "picture {frame_number}");
+                    times[0].push(started.elapsed());
                     match &out.buffer {
                         FrameBuffer::Native(NativePicture::Dmabuf(picture)) if zero_copy => {
                             let imported = importer.import(picture).unwrap();
@@ -2836,14 +2913,19 @@ mod gl_tests {
                         _ => panic!("{width}x{height}: {} gave another kind of picture", decoder.name()),
                     }
                     pass.finish();
-                    times.push(started.elapsed());
+                    times[1].push(started.elapsed());
                 }
-                times.sort();
+                let [decoded, drawn] = times.map(|mut times| {
+                    times.sort();
+                    [60, 108].map(|i| times[i].as_secs_f64() * 1e3)
+                });
                 println!(
-                    "{width}x{height} {}: decode and draw p50 {:.2} ms, p90 {:.2} ms",
+                    "{width}x{height} {}: decoded after {:.2} ms (p90 {:.2}), drawn after {:.2} ms (p90 {:.2})",
                     decoder.name(),
-                    times[60].as_secs_f64() * 1e3,
-                    times[108].as_secs_f64() * 1e3,
+                    decoded[0],
+                    decoded[1],
+                    drawn[0],
+                    drawn[1],
                 );
                 let mut pixels = vec![0u8; width * height * 4];
                 unsafe {
@@ -2887,9 +2969,7 @@ mod gl_tests {
             println!("{width}x{height}: the pictures match");
         }
         pass.delete();
-        unsafe {
-            (egl.make_current)(egl.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
-            (egl.destroy_context)(egl.display, context);
-        }
+        close();
+        true
     }
 }
