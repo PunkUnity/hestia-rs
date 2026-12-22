@@ -270,6 +270,7 @@ impl Renderer {
                     let (matrix, offset) = picture.colorimetry.gpu_conversion();
                     pass.draw_nv12(&Nv12Images {
                         images: imported.images,
+                        v: imported.v,
                         width: size.0,
                         height: size.1,
                         scale: coded_scale(picture),
@@ -402,6 +403,7 @@ impl Renderer {
         let (matrix, offset) = picture.colorimetry.gpu_conversion_at(10);
         let images = Nv12Images {
             images: imported.images,
+            v: imported.v,
             width: size.0,
             height: size.1,
             scale: coded_scale(picture),

@@ -46,7 +46,8 @@ const PLANE_ATTRIBS: [[EglInt; 5]; 2] = [
 
 const DRM_FORMAT_R8: u32 = u32::from_le_bytes(*b"R8  ");
 const DRM_FORMAT_GR88: u32 = u32::from_le_bytes(*b"GR88");
-/// P010's planes: 16-bit luma, and 16-bit chroma pairs (U low, V high).
+/// 10-bit planes: 16-bit luma (and U and V on their own), and P010's 16-bit
+/// chroma pairs (U low, V high).
 const DRM_FORMAT_R16: u32 = u32::from_le_bytes(*b"R16 ");
 const DRM_FORMAT_GR1616: u32 = u32::from_le_bytes(*b"GR32");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -154,28 +155,31 @@ impl DmabufImporter {
 
     /// The picture's luma and chroma as EGL images, for this frame's draw.
     pub fn import(&self, picture: &DmabufPicture) -> Result<ImportedNv12<'_>, String> {
+        let (w, h) = (picture.coded_width, picture.coded_height);
+        let chroma_size = (w.div_ceil(2), h.div_ceil(2));
+        // On a failure, dropping this destroys the images made so far.
+        let mut imported = ImportedNv12 {
+            importer: self,
+            images: [ptr::null_mut(); 2],
+            v: None,
+        };
+        if let Some([y, u, v]) = picture.split_planes() {
+            imported.images[0] = self.image(DRM_FORMAT_R16, (w, h), y, None)?;
+            imported.images[1] = self.image(DRM_FORMAT_R16, chroma_size, u, None)?;
+            imported.v = Some(self.image(DRM_FORMAT_R16, chroma_size, v, None)?);
+            return Ok(imported);
+        }
         let [(y, y_aux), (uv, uv_aux)] = picture
             .luma_chroma()
             .ok_or_else(|| format!("a DMA-BUF picture with {} planes", picture.planes.len()))?;
-        let (w, h) = (picture.coded_width, picture.coded_height);
         let (luma_format, chroma_format) = if picture.ten_bit {
             (DRM_FORMAT_R16, DRM_FORMAT_GR1616)
         } else {
             (DRM_FORMAT_R8, DRM_FORMAT_GR88)
         };
-        let luma = self.image(luma_format, (w, h), y, y_aux)?;
-        let chroma = match self.image(chroma_format, (w.div_ceil(2), h.div_ceil(2)), uv, uv_aux) {
-            Ok(image) => image,
-            Err(e) => {
-                // SAFETY: an image this importer created.
-                unsafe { (self.destroy_image)(self.display, luma) };
-                return Err(e);
-            }
-        };
-        Ok(ImportedNv12 {
-            importer: self,
-            images: [luma, chroma],
-        })
+        imported.images[0] = self.image(luma_format, (w, h), y, y_aux)?;
+        imported.images[1] = self.image(chroma_format, chroma_size, uv, uv_aux)?;
+        Ok(imported)
     }
 
     /// Inserts a fence after the draw that sampled the imported video frame.
@@ -330,17 +334,20 @@ impl Drop for DmabufReadFence {
     }
 }
 
-/// A picture's two EGL images; destroyed when dropped (textures they were
+/// A picture's EGL images; destroyed when dropped (textures they were
 /// bound to keep the memory until they are respecified).
 pub struct ImportedNv12<'a> {
     importer: &'a DmabufImporter,
-    /// Luma (`R8`), chroma (`GR88`); for 10-bit pictures `R16`, `GR1616`.
+    /// Luma (`R8`), chroma (`GR88`); for 10-bit pictures `R16`, `GR1616`, or
+    /// `R16` luma and U when `v` is separate.
     pub images: [*mut c_void; 2],
+    /// V on its own (`R16`), for 10-bit planar pictures.
+    pub v: Option<*mut c_void>,
 }
 
 impl Drop for ImportedNv12<'_> {
     fn drop(&mut self) {
-        for image in self.images {
+        for image in self.images.into_iter().chain(self.v).filter(|i| !i.is_null()) {
             // SAFETY: images this importer created, destroyed once.
             unsafe { (self.importer.destroy_image)(self.importer.display, image) };
         }

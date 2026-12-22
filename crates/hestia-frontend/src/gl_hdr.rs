@@ -155,7 +155,8 @@ impl Drop for Current {
 pub enum TenBitPicture<'a> {
     /// Copied into memory.
     Planes(&'a P010Planes<'a>),
-    /// A decoder's P010 planes as EGL images (`R16`, `GR1616`): no copy.
+    /// A decoder's 10-bit planes as EGL images (`R16` and `GR1616`, or three
+    /// `R16`): no copy.
     Images(&'a Nv12Images),
 }
 

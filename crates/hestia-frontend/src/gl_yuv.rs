@@ -223,10 +223,14 @@ gl_functions! {
     glClearColor: fn(GLfloat, GLfloat, GLfloat, GLfloat);
 }
 
-/// One NV12 picture as EGL images, and the conversion to apply.
+/// One NV12 or 10-bit picture as EGL images, and the conversion to apply.
 pub struct Nv12Images {
-    /// Luma (`R8`) and interleaved chroma (`GR88`) EGL images.
+    /// Luma (`R8`) and interleaved chroma (`GR88`) EGL images; for 10-bit
+    /// pictures `R16` and `GR1616`.
     pub images: [*mut c_void; 2],
+    /// V on its own (`R16`), for 10-bit pictures whose chroma isn't
+    /// interleaved: the chroma image above is then U (`R16`).
+    pub v: Option<*mut c_void>,
     /// The picture's size; the target texture gets this size.
     pub width: u32,
     pub height: u32,
@@ -313,11 +317,14 @@ void main() {
 // `u_sample_scale` (65535 / 65472) turns them into code / 1023 before the
 // usual matrix. The result stays in the stream's own (PQ) encoding: R'G'B',
 // written to a 10-bit target, not converted to light. Decoder images can be
-// larger than the picture: `u_scale` keeps the sampling inside it.
+// larger than the picture: `u_scale` keeps the sampling inside it. With
+// `u_split`, chroma isn't interleaved: `u_uv` holds U and `u_v` holds V.
 const P010_FRAGMENT_BODY: &str = "
 precision highp sampler2D;
 uniform sampler2D u_y;
 uniform sampler2D u_uv;
+uniform sampler2D u_v;
+uniform bool u_split;
 uniform mat3 u_matrix;
 uniform vec3 u_offset;
 uniform vec2 u_scale;
@@ -326,7 +333,8 @@ in vec2 v_uv;
 out vec4 frag_color;
 void main() {
     vec2 uv = v_uv * u_scale;
-    vec3 yuv = vec3(texture(u_y, uv).r, texture(u_uv, uv).rg) * u_sample_scale - u_offset;
+    vec2 chroma = u_split ? vec2(texture(u_uv, uv).r, texture(u_v, uv).r) : texture(u_uv, uv).rg;
+    vec3 yuv = vec3(texture(u_y, uv).r, chroma) * u_sample_scale - u_offset;
     frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
 }";
 
@@ -557,10 +565,13 @@ struct P010Objects {
     u_matrix: GLint,
     u_offset: GLint,
     u_scale: GLint,
+    u_v: GLint,
+    u_split: GLint,
     /// Luma (`R16`), chroma (`RG16`), uploaded.
     planes: [GLuint; 2],
-    /// Luma, chroma; their storage comes from a decoder's EGL images.
-    images: [GLuint; 2],
+    /// Luma, chroma (or U), V when separate; their storage comes from a
+    /// decoder's EGL images.
+    images: [GLuint; 3],
     planes_size: (u32, u32),
     /// The 10-bit (`RGB10_A2`) target and its framebuffer.
     fbo: GLuint,
@@ -844,19 +855,27 @@ impl YuvPass {
             if offsets.is_some() {
                 (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, 0);
             }
-            run_p010(gl, o.vao, p, p.planes, (planes.matrix, planes.offset, [1.0, 1.0]), size)?;
+            run_p010(
+                gl,
+                o.vao,
+                p,
+                &p.planes,
+                (planes.matrix, planes.offset, [1.0, 1.0]),
+                size,
+            )?;
             Ok((p.target, resized))
         }
     }
 
     /// [`Self::draw_p010`] for a picture in a decoder's GPU memory: luma
-    /// (`R16`) and interleaved chroma (`GR1616`) EGL images of P010 planes.
+    /// (`R16`) and interleaved chroma (`GR1616`) EGL images of P010 planes,
+    /// or luma, U and V (`R16` each).
     /// The images are only read.
     pub fn draw_p010_images(&mut self, picture: &Nv12Images) -> Result<(GLuint, bool), String> {
         if !self.norm16 {
             return Err("the context has no 16-bit textures (GL_EXT_texture_norm16)".into());
         }
-        if picture.width == 0 || picture.height == 0 || picture.images.iter().any(|i| i.is_null()) {
+        if picture.width == 0 || picture.height == 0 || picture.images.iter().chain(&picture.v).any(|i| i.is_null()) {
             return Err("an empty 10-bit picture".into());
         }
         let Some(bind_image) = self.gl.glEGLImageTargetTexture2DOES else {
@@ -898,7 +917,7 @@ impl YuvPass {
             };
             let size = (picture.width, picture.height);
             let resized = resize_p010_target(gl, p, size)?;
-            for (i, image) in picture.images.into_iter().enumerate() {
+            for (i, image) in picture.images.into_iter().chain(picture.v).enumerate() {
                 (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
                 (gl.glBindTexture)(GL_TEXTURE_2D, p.images[i]);
                 bind_image(GL_TEXTURE_2D, image);
@@ -911,7 +930,7 @@ impl YuvPass {
                 gl,
                 o.vao,
                 p,
-                p.images,
+                if picture.v.is_some() { &p.images } else { &p.images[..2] },
                 (picture.matrix, picture.offset, picture.scale),
                 size,
             )?;
@@ -958,19 +977,19 @@ unsafe fn resize_p010_target(gl: &Gl, p: &mut P010Objects, size: (u32, u32)) -> 
     Ok(true)
 }
 
-/// Draws `textures` (luma, chroma) with the P010 program into the 10-bit
+/// Draws `textures` (luma, chroma; or luma, U, V) with the P010 program into the 10-bit
 /// target; `conversion` is the matrix, offset and sampling scale.
 unsafe fn run_p010(
     gl: &Gl,
     vao: GLuint,
     p: &P010Objects,
-    textures: [GLuint; 2],
+    textures: &[GLuint],
     (matrix, offset, scale): ([f32; 9], [f32; 3], [f32; 2]),
     size: (u32, u32),
 ) -> Result<(), String> {
     // SAFETY: the context is current; the pass's own objects.
     unsafe {
-        for (i, texture) in textures.into_iter().enumerate() {
+        for (i, &texture) in textures.iter().enumerate() {
             (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
             if let Some(bind_sampler) = gl.glBindSampler {
                 bind_sampler(i as GLuint, 0);
@@ -989,6 +1008,11 @@ unsafe fn run_p010(
         (gl.glUniform3f)(p.u_offset, y, u, v);
         let [sx, sy] = scale;
         (gl.glUniform2f)(p.u_scale, sx, sy);
+        // Without a V texture, its sampler stays on the chroma one: never on
+        // a unit holding the toolkit's texture.
+        let split = textures.len() == 3;
+        (gl.glUniform1i)(p.u_split, GLint::from(split));
+        (gl.glUniform1i)(p.u_v, if split { 2 } else { 1 });
         (gl.glBindVertexArray)(vao);
         (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
         match (gl.glGetError)() {
@@ -1152,6 +1176,9 @@ impl YuvPass {
     pub fn draw_nv12(&mut self, picture: &Nv12Images) -> Result<(GLuint, bool), String> {
         if picture.width == 0 || picture.height == 0 || picture.images.iter().any(|i| i.is_null()) {
             return Err("an empty NV12 picture".into());
+        }
+        if picture.v.is_some() {
+            return Err("an 8-bit picture with separate chroma planes".into());
         }
         let Some(bind_image) = self.gl.glEGLImageTargetTexture2DOES else {
             return Err("the context cannot make textures from EGL images (GL_OES_EGL_image)".into());
@@ -1478,6 +1505,8 @@ unsafe fn create_p010_objects(gl: &Gl, header: &str) -> Result<P010Objects, Stri
             u_matrix: (gl.glGetUniformLocation)(program, c"u_matrix".as_ptr()),
             u_offset: (gl.glGetUniformLocation)(program, c"u_offset".as_ptr()),
             u_scale: (gl.glGetUniformLocation)(program, c"u_scale".as_ptr()),
+            u_v: (gl.glGetUniformLocation)(program, c"u_v".as_ptr()),
+            u_split: (gl.glGetUniformLocation)(program, c"u_split".as_ptr()),
             ..P010Objects::default()
         };
         (gl.glUseProgram)(program);
@@ -1487,7 +1516,7 @@ unsafe fn create_p010_objects(gl: &Gl, header: &str) -> Result<P010Objects, Stri
         let sample_scale = (gl.glGetUniformLocation)(program, c"u_sample_scale".as_ptr());
         (gl.glUniform1f)(sample_scale, 65535.0 / 65472.0);
         (gl.glGenTextures)(2, p.planes.as_mut_ptr());
-        (gl.glGenTextures)(2, p.images.as_mut_ptr());
+        (gl.glGenTextures)(3, p.images.as_mut_ptr());
         (gl.glGenTextures)(1, &mut p.target);
         (gl.glActiveTexture)(GL_TEXTURE0);
         for texture in p.planes.into_iter().chain(p.images).chain([p.target]) {
@@ -1532,7 +1561,7 @@ unsafe fn delete_p010_objects(gl: &Gl, p: &P010Objects) {
     unsafe {
         (gl.glDeleteProgram)(p.program);
         (gl.glDeleteTextures)(2, p.planes.as_ptr());
-        (gl.glDeleteTextures)(2, p.images.as_ptr());
+        (gl.glDeleteTextures)(3, p.images.as_ptr());
         (gl.glDeleteTextures)(1, &p.target);
         (gl.glDeleteFramebuffers)(1, &p.fbo);
     }
@@ -2026,6 +2055,7 @@ mod gl_tests {
         let (matrix, offset) = hestia_media::Colorimetry::Bt709Limited.gpu_conversion();
         let picture = Nv12Images {
             images,
+            v: None,
             width: w as u32,
             height: h as u32,
             scale: [w as f32 / cw as f32, h as f32 / ch as f32],
@@ -2108,14 +2138,23 @@ mod gl_tests {
         let y: Vec<u16> = codes.iter().map(|c| c << 6).collect();
         let (cu, cv) = (300u16, 700u16);
         let uv: Vec<u16> = [cu << 6, cv << 6].repeat((cw / 2) * (ch / 2));
-        let mut textures = [0; 2];
+        // Chroma that changes from sample to sample, interleaved and apart.
+        let chroma = |seed: usize| (0..(cw / 2) * (ch / 2)).map(move |i| (64 + (i * seed) % 897) as u16);
+        let varied: Vec<u16> = chroma(37).zip(chroma(91)).flat_map(|(u, v)| [u << 6, v << 6]).collect();
+        let u: Vec<u16> = chroma(37).map(|c| c << 6).collect();
+        let v: Vec<u16> = chroma(91).map(|c| c << 6).collect();
+        let half = (cw / 2, ch / 2);
+        let mut textures = [0; 5];
         let images = unsafe {
-            (gl.glGenTextures)(2, textures.as_mut_ptr());
+            (gl.glGenTextures)(5, textures.as_mut_ptr());
             (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 2);
-            for (texture, (internal, format, (tw, th), data)) in textures
-                .into_iter()
-                .zip([(GL_R16, GL_RED, (cw, ch), &y), (GL_RG16, GL_RG, (cw / 2, ch / 2), &uv)])
-            {
+            for (texture, (internal, format, (tw, th), data)) in textures.into_iter().zip([
+                (GL_R16, GL_RED, (cw, ch), &y),
+                (GL_RG16, GL_RG, half, &uv),
+                (GL_RG16, GL_RG, half, &varied),
+                (GL_R16, GL_RED, half, &u),
+                (GL_R16, GL_RED, half, &v),
+            ]) {
                 (gl.glBindTexture)(GL_TEXTURE_2D, texture);
                 // Complete without mipmaps, as EGL images need.
                 (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -2145,12 +2184,14 @@ mod gl_tests {
         };
         if images.iter().any(|i| i.is_null()) {
             eprintln!("{label}: eglCreateImageKHR refused 16-bit GL textures, 10-bit image pass not checked");
-            unsafe { (gl.glDeleteTextures)(2, textures.as_ptr()) };
+            unsafe { (gl.glDeleteTextures)(5, textures.as_ptr()) };
             return;
         }
         let (matrix, offset) = hestia_media::Colorimetry::Bt2020Limited.gpu_conversion_at(10);
+        let [luma, pair, varied_pair, u_image, v_image] = images;
         let picture = Nv12Images {
-            images,
+            images: [luma, pair],
+            v: None,
             width: w as u32,
             height: h as u32,
             scale: [w as f32 / cw as f32, h as f32 / ch as f32],
@@ -2161,20 +2202,27 @@ mod gl_tests {
             .draw_p010_images(&picture)
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         assert!(target != 0 && resized, "{label}: 10-bit target allocated");
-        let mut out = vec![0u32; w * h];
-        unsafe {
-            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.ten_bit_framebuffer().unwrap());
-            read(
-                0,
-                0,
-                w as GLsizei,
-                h as GLsizei,
-                GL_RGBA,
-                GL_UNSIGNED_INT_2_10_10_10_REV,
-                out.as_mut_ptr().cast(),
-            );
-            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
-        }
+        let read_target = |pass: &YuvPass| {
+            // llvmpipe can read back the target's previous picture when a
+            // tone map sampled it in between and nothing was flushed since.
+            pass.finish();
+            let mut out = vec![0u32; w * h];
+            unsafe {
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.ten_bit_framebuffer().unwrap());
+                read(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_INT_2_10_10_10_REV,
+                    out.as_mut_ptr().cast(),
+                );
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            }
+            out
+        };
+        let out = read_target(&pass);
         for (i, px) in out.iter().enumerate() {
             // Pixel (x, y) of the picture is texel (x, y) of the luma image.
             let luma = codes[(i / w) * cw + i % w];
@@ -2199,12 +2247,41 @@ mod gl_tests {
             .draw_p010_images_sdr(&picture, Some(1000.0))
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         assert!(sdr != 0, "{label}: tone-mapped target");
+        // U and V in planes of their own look the same as interleaved, also
+        // after switching from one to the other and back.
+        let interleaved = Nv12Images {
+            images: [luma, varied_pair],
+            ..picture
+        };
+        let split = Nv12Images {
+            images: [luma, u_image],
+            v: Some(v_image),
+            ..picture
+        };
+        let drawn = [&interleaved, &split, &interleaved].map(|picture| {
+            pass.draw_p010_images(picture)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            read_target(&pass)
+        });
+        assert!(drawn[0] != out, "{label}: the varied chroma shows");
+        assert!(
+            drawn[0] == drawn[1],
+            "{label}: separate chroma planes differ from interleaved"
+        );
+        assert!(
+            drawn[0] == drawn[2],
+            "{label}: interleaved chroma after separate planes"
+        );
+        assert!(
+            pass.draw_nv12(&split).is_err(),
+            "{label}: 8-bit has no separate chroma planes"
+        );
         pass.delete();
         unsafe {
             for image in images {
                 destroy_image(egl.display, image);
             }
-            (gl.glDeleteTextures)(2, textures.as_ptr());
+            (gl.glDeleteTextures)(5, textures.as_ptr());
         }
     }
 

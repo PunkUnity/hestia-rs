@@ -48,12 +48,14 @@ pub struct DmabufPlane {
     pub modifier: u64,
 }
 
-/// An NV12 picture decoded into GPU memory, for the renderer to import as
-/// EGL images (`R8` luma, `GR88` chroma) without copying it.
+/// A picture decoded into GPU memory, for the renderer to import as EGL
+/// images without copying it: NV12 (`R8` luma, `GR88` chroma), P010 (`R16`,
+/// `GR1616`), or 10-bit planar (three `R16` planes).
 #[cfg(target_os = "linux")]
 pub struct DmabufPicture {
     /// Y, then interleaved UV. Compressed buffers (Intel CCS) have their two
-    /// compression planes after these, in the same order (4 planes).
+    /// compression planes after these, in the same order (4 planes). Exactly
+    /// three planes are Y, U and V on their own, for 10-bit pictures only.
     pub planes: Vec<DmabufPlane>,
     /// The buffer's size; the picture is its top-left `width` × `height`.
     pub coded_width: u32,
@@ -64,7 +66,8 @@ pub struct DmabufPicture {
     /// The same for every picture decoded into the same buffer, so a
     /// renderer can keep its imports.
     pub buffer_id: u64,
-    /// P010 (16-bit samples, 10 used) instead of NV12.
+    /// 16-bit samples with the 10-bit value in the top bits (P010 or
+    /// planar) instead of NV12.
     pub ten_bit: bool,
     /// 10-bit video the host sent as SDR (its HDR mode is off): drawn with
     /// `colorimetry`'s matrix like 8-bit video, never as PQ.
@@ -106,6 +109,15 @@ impl DmabufPicture {
         match self.planes[..] {
             [y, uv] => Some([(y, None), (uv, None)]),
             [y, uv, y_aux, uv_aux] => Some([(y, Some(y_aux)), (uv, Some(uv_aux))]),
+            _ => None,
+        }
+    }
+
+    /// The planes of a 10-bit picture whose chroma isn't interleaved:
+    /// Y, U, V.
+    pub fn split_planes(&self) -> Option<[DmabufPlane; 3]> {
+        match self.planes[..] {
+            [y, u, v] if self.ten_bit => Some([y, u, v]),
             _ => None,
         }
     }
@@ -660,6 +672,31 @@ impl GpuOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn three_planes_are_split_chroma_in_ten_bits_only() {
+        let plane = |offset| DmabufPlane {
+            fd: -1,
+            offset,
+            pitch: 256,
+            modifier: 0,
+        };
+        let picture = |count: u32, ten_bit| {
+            let planes = (0..count).map(plane).collect();
+            let mut picture = DmabufPicture::new(Arc::new(()), planes, (64, 64), (64, 64), Colorimetry::default(), 0);
+            picture.ten_bit = ten_bit;
+            picture
+        };
+        assert_eq!(picture(3, true).split_planes(), Some([plane(0), plane(1), plane(2)]));
+        assert_eq!(picture(3, true).luma_chroma(), None);
+        assert_eq!(picture(3, false).split_planes(), None);
+        // Two planes, and four (with compression planes), are interleaved.
+        for count in [2, 4] {
+            assert_eq!(picture(count, true).split_planes(), None);
+            assert!(picture(count, true).luma_chroma().is_some());
+        }
+    }
 
     #[test]
     fn planes_are_packed_and_storage_is_reused() {
