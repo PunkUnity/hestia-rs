@@ -361,8 +361,10 @@ impl Decoder {
         out: &mut DecodedFrame,
         timing: &mut FrameTiming,
     ) -> Option<Result<Option<FrameTiming>, String>> {
-        let available = self.gpu.as_ref().is_some_and(|gpu| gpu.available());
         let imports = self.gpu.as_ref().is_some_and(|gpu| gpu.planar_dmabuf());
+        // Read after `imports`: a renderer that pauses in between is away,
+        // not unable to show the picture.
+        let available = self.gpu.as_ref().is_some_and(|gpu| gpu.available());
         let shared = &mut self.shared;
         if imports
             && shared.copy_reason.is_none()
