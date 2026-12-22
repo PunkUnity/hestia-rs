@@ -234,34 +234,39 @@ impl Decoder {
             #[cfg(target_os = "linux")]
             shared: SharedOutput::default(),
         };
-        // The window's GPU is used only when pictures can stay on it. If
-        // anything there fails, the graphics card decodes and copies.
+        // The window's GPU is used only when pictures can stay on it, and not
+        // if it is a built-in one next to a graphics card. If anything there
+        // fails, the graphics card decodes and copies.
         #[cfg(target_os = "linux")]
-        let copy_reason = match gpu.clone() {
-            Some(output) => {
-                let mut session = closed(Some(output.clone()));
-                match session.open_shared(&output, allow_software_icd) {
-                    Ok(()) => return Ok(session),
-                    Err(why) => {
-                        log::info!("PyroWave pictures are copied through CPU memory: {why}");
-                        Some(why)
-                    }
-                }
-            }
-            None => None,
-        };
-        #[cfg(target_os = "linux")]
-        {
+        let copy_reason = {
+            let shared = |card_failed| {
+                let output = gpu.as_ref()?;
+                let mut session = closed(gpu.clone());
+                let opened = session.open_shared(output, card_failed, allow_software_icd);
+                Some(opened.map(|()| session))
+            };
+            let copy_reason = match shared(false) {
+                Some(Ok(session)) => return Ok(session.announce()),
+                Some(Err(why)) => Some(why),
+                None => None,
+            };
             let mut session = closed(gpu.clone());
             match session.open_graphics_card(allow_software_icd) {
                 Ok(true) => {
                     session.shared.copy_reason = copy_reason;
-                    return Ok(session);
+                    return Ok(session.announce());
                 }
-                Ok(false) => {}
-                Err(why) => log::warn!("PyroWave cannot use the graphics card: {why}"),
+                Ok(false) => copy_reason,
+                Err(why) => {
+                    log::warn!("PyroWave cannot use the graphics card: {why}");
+                    match shared(true) {
+                        Some(Ok(session)) => return Ok(session.announce()),
+                        Some(Err(why)) => Some(why),
+                        None => None,
+                    }
+                }
             }
-        }
+        };
         let mut session = closed(gpu);
         // SAFETY: initializes our handle on success.
         check(
@@ -273,7 +278,22 @@ impl Decoder {
         {
             session.shared.copy_reason = copy_reason;
         }
-        Ok(session)
+        Ok(session.announce())
+    }
+
+    /// Logs the GPU this decoder ended up on, and why it copies.
+    fn announce(self) -> Self {
+        if let Ok((_entry, instance, physical, _)) = self.vulkan() {
+            // SAFETY: the device lives, and with it its instance.
+            let properties = unsafe { instance.get_physical_device_properties(physical) };
+            let name = properties.device_name_as_c_str().unwrap_or_default();
+            log::info!("PyroWave decodes on {}", name.to_string_lossy());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(why) = &self.shared.copy_reason {
+            log::info!("PyroWave pictures are copied through CPU memory: {why}");
+        }
+        self
     }
 
     /// The Vulkan objects behind the SDK's device.
@@ -321,10 +341,6 @@ impl Decoder {
                     "PyroWave requires a hardware Vulkan GPU. The Vulkan driver selected a CPU renderer.".into(),
                 );
             }
-            log::info!(
-                "PyroWave decodes on {}",
-                props.device_name_as_c_str().unwrap_or_default().to_string_lossy()
-            );
             let info = DecoderInfo {
                 device: self.device,
                 width: self.width as c_int,
@@ -340,9 +356,11 @@ impl Decoder {
     }
 
     /// Opens the window's GPU with pictures it can import. The error is why
-    /// they have to be copied. `any_device` (tests) takes the default device.
+    /// they have to be copied. A built-in GPU is only taken when there is no
+    /// graphics card, or `card_failed`. `any_device` (tests) takes the default
+    /// device.
     #[cfg(target_os = "linux")]
-    fn open_shared(&mut self, output: &GpuOutput, any_device: bool) -> Result<(), String> {
+    fn open_shared(&mut self, output: &GpuOutput, card_failed: bool, any_device: bool) -> Result<(), String> {
         if !output.dmabuf() {
             return Err("the window cannot import DMA-BUF pictures".into());
         }
@@ -364,7 +382,7 @@ impl Decoder {
                 .ok_or_else(|| format!("no Vulkan driver for the window's GPU ({})", node.display()))?;
             // Decoding stays on the graphics card, and the slower GPU has
             // only the drawing to do.
-            if gpu.outclassed(&devices) {
+            if !card_failed && gpu.outclassed(&devices) {
                 return Err("the window is drawn by the built-in GPU, not by the graphics card".into());
             }
             self.device = api.open_device(&gpu);
