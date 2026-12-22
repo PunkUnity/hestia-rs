@@ -2665,4 +2665,231 @@ mod gl_tests {
         }
         eprintln!("GPU colour pass checked in {tested} contexts");
     }
+
+    /// One colourful picture, encoded with the PyroWave runtime's own encoder.
+    fn encode_pyrowave(width: usize, height: usize) -> Result<Vec<u8>, String> {
+        type Handle = *mut c_void;
+        #[repr(C)]
+        struct EncoderInfo {
+            device: Handle,
+            width: i32,
+            height: i32,
+            chroma: i32,
+        }
+        #[repr(C)]
+        struct CpuBuffer {
+            data: [*const u8; 3],
+            strides: [usize; 3],
+            sizes: [usize; 3],
+            width: i32,
+            height: i32,
+            format: i32,
+        }
+        let (cw, ch) = (width / 2, height / 2);
+        let ramp = |i: usize, n: usize, from: usize, to: usize| (from + i * (to - from) / n) as u8;
+        let y: Vec<u8> = (0..width * height)
+            .map(|i| ramp(i % width, width, 30, 220) ^ u8::from(i / width % 32 < 2))
+            .collect();
+        // U rises to the right and V falls to the bottom, so no two planes
+        // could be mistaken for each other.
+        let u: Vec<u8> = (0..cw * ch).map(|i| ramp(i % cw, cw, 40, 210)).collect();
+        let v: Vec<u8> = (0..cw * ch).map(|i| 240 - ramp(i / cw, ch, 30, 200)).collect();
+        // SAFETY: signatures and structs as in pyrowave.h 0.5; every buffer
+        // outlives the synchronous call that uses it.
+        unsafe {
+            let lib = libc::dlopen(c"libpyrowave-shared.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return Err("no libpyrowave-shared.so.0 on LD_LIBRARY_PATH".into());
+            }
+            macro_rules! f {
+                ($name:literal, $type:ty) => {
+                    symbol::<$type>(lib, $name).ok_or("a PyroWave encoder function is missing")?
+                };
+            }
+            let ok = |status: i32, what: &str| (status == 0).then_some(()).ok_or(format!("{what}: {status}"));
+            let mut device: Handle = ptr::null_mut();
+            let create_device = f!(
+                c"pyrowave_create_default_device",
+                unsafe extern "C" fn(*mut Handle) -> i32
+            );
+            ok(create_device(&mut device), "device")?;
+            let info = EncoderInfo {
+                device,
+                width: width as i32,
+                height: height as i32,
+                chroma: 0,
+            };
+            let mut encoder: Handle = ptr::null_mut();
+            let create = f!(
+                c"pyrowave_encoder_create",
+                unsafe extern "C" fn(*const EncoderInfo, *mut Handle) -> i32
+            );
+            ok(create(&info, &mut encoder), "encoder")?;
+            let buffer = CpuBuffer {
+                data: [y.as_ptr(), u.as_ptr(), v.as_ptr()],
+                strides: [width, cw, cw],
+                sizes: [y.len(), u.len(), v.len()],
+                width: width as i32,
+                height: height as i32,
+                format: 1,
+            };
+            // About 200 Mbit/s at 60 Hz for 1080p.
+            let limit = width * height / 5;
+            let encode = f!(
+                c"pyrowave_encoder_encode_cpu_synchronous",
+                unsafe extern "C" fn(Handle, *const CpuBuffer, *const usize) -> i32
+            );
+            ok(encode(encoder, &buffer, &limit), "encode")?;
+            let mut packets = 0;
+            let count = f!(
+                c"pyrowave_encoder_compute_num_packets",
+                unsafe extern "C" fn(Handle, usize, *mut usize) -> i32
+            );
+            ok(count(encoder, 2 * limit, &mut packets), "packet count")?;
+            assert_eq!(packets, 1, "one packet holds the picture");
+            let (mut packet, mut data) = ([0usize; 2], vec![0u8; 2 * limit]);
+            let packetize = f!(
+                c"pyrowave_encoder_packetize",
+                unsafe extern "C" fn(Handle, *mut [usize; 2], usize, *mut usize, *mut u8, usize) -> i32
+            );
+            let status = packetize(
+                encoder,
+                &mut packet,
+                2 * limit,
+                &mut packets,
+                data.as_mut_ptr(),
+                data.len(),
+            );
+            ok(status, "packet")?;
+            f!(c"pyrowave_encoder_destroy", unsafe extern "C" fn(Handle))(encoder);
+            f!(c"pyrowave_device_destroy", unsafe extern "C" fn(Handle))(device);
+            let [offset, size] = packet;
+            Ok(data[offset..offset + size].to_vec())
+        }
+    }
+
+    /// PyroWave from packet to picture, twice: decoded into shared images
+    /// that are imported here, and read back and uploaded. Both must look the
+    /// same. Prints how long each takes.
+    #[test]
+    #[ignore = "requires the PyroWave 0.5 runtime and a hardware Vulkan and EGL driver"]
+    fn pyrowave_zero_copy_matches_readback() {
+        use hestia_media::native_picture::{GpuOutput, GpuRendererStatus, NativePicture};
+        use hestia_media::{DecodedFrame, FrameBuffer};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let egl = egl().expect("an EGL surfaceless platform");
+        let context = context(&egl, EGL_OPENGL_ES_API, 0x40, &[0x3098, 3, 0x30FB, 0, 0x3038]).expect("OpenGL ES 3");
+        let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
+        let gl = Gl::load(&get).unwrap();
+        let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let mut pass = YuvPass::new(&get).unwrap();
+        let importer = crate::gl_dmabuf::DmabufImporter::new().unwrap();
+        println!("EGL on {:?}", importer.render_node);
+
+        // The third has chroma rows of 683 samples, which drivers pad.
+        for (width, height) in [(1920, 1080), (3840, 2160), (1366, 768)] {
+            let data = encode_pyrowave(width, height).unwrap();
+            let mut shown = Vec::new();
+            for zero_copy in [true, false] {
+                let status = Arc::new(GpuRendererStatus::default());
+                if zero_copy {
+                    status.set_dmabuf(importer.render_node.clone());
+                }
+                status.ready();
+                let output = Some(Arc::new(GpuOutput::new(status)));
+                let (mut decoder, _) =
+                    hestia_media::video_decoder::pyrowave_decoder(width as u32, height as u32, true, output).unwrap();
+                let mut times = Vec::new();
+                for frame_number in 1..=120 {
+                    let frame = hestia_media::EncodedFrame {
+                        frame_number,
+                        keyframe: true,
+                        data: data.clone(),
+                        received_at: Instant::now(),
+                        idr_requested_at: None,
+                        loss_detected_at: None,
+                        host_latency: None,
+                    };
+                    let mut out = DecodedFrame::default();
+                    let started = Instant::now();
+                    assert!(decoder.decode(&frame, &mut out).unwrap(), "picture {frame_number}");
+                    match &out.buffer {
+                        FrameBuffer::Native(NativePicture::Dmabuf(picture)) if zero_copy => {
+                            let imported = importer.import(picture).unwrap();
+                            let (matrix, offset) = picture.colorimetry.gpu_conversion();
+                            pass.draw_nv12(&Nv12Images {
+                                images: imported.images,
+                                v: imported.v,
+                                width: picture.width,
+                                height: picture.height,
+                                scale: [1.0, 1.0],
+                                matrix,
+                                offset,
+                            })
+                            .unwrap();
+                        }
+                        FrameBuffer::Native(NativePicture::Planar(picture)) if !zero_copy => {
+                            pass.draw_picture(picture).unwrap();
+                        }
+                        _ => panic!("{width}x{height}: {} gave another kind of picture", decoder.name()),
+                    }
+                    pass.finish();
+                    times.push(started.elapsed());
+                }
+                times.sort();
+                println!(
+                    "{width}x{height} {}: decode and draw p50 {:.2} ms, p90 {:.2} ms",
+                    decoder.name(),
+                    times[60].as_secs_f64() * 1e3,
+                    times[108].as_secs_f64() * 1e3,
+                );
+                let mut pixels = vec![0u8; width * height * 4];
+                unsafe {
+                    (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
+                    read(
+                        0,
+                        0,
+                        width as GLsizei,
+                        height as GLsizei,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        pixels.as_mut_ptr().cast(),
+                    );
+                    (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+                }
+                shown.push(pixels);
+            }
+            assert!(
+                shown[0].iter().max() > shown[0].iter().min(),
+                "a picture, not one colour"
+            );
+            let different = (0..shown[0].len()).find(|&i| shown[0][i].abs_diff(shown[1][i]) > 1);
+            if let Some(i) = different {
+                let (pixel, count) = (
+                    i / 4,
+                    shown[0]
+                        .iter()
+                        .zip(&shown[1])
+                        .filter(|(a, b)| a.abs_diff(**b) > 1)
+                        .count(),
+                );
+                panic!(
+                    "{width}x{height}: {count} values differ, first at ({}, {}) channel {}: {} zero-copy, {} read back",
+                    pixel % width,
+                    pixel / width,
+                    i % 4,
+                    shown[0][i],
+                    shown[1][i],
+                );
+            }
+            println!("{width}x{height}: the pictures match");
+        }
+        pass.delete();
+        unsafe {
+            (egl.make_current)(egl.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            (egl.destroy_context)(egl.display, context);
+        }
+    }
 }
