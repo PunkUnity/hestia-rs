@@ -641,6 +641,8 @@ mod tests {
         let open = || Decoder::new(128, 96, Some(Arc::new(GpuOutput::new(status.clone()))), true).unwrap();
         let mut decoder = open();
         if let Some(why) = decoder.shared.copy_reason.clone() {
+            // CI's driver can do it: there, a skip would hide a broken path.
+            assert!(std::env::var_os("HESTIA_EXPECT_ZERO_COPY").is_none(), "{why}");
             eprintln!("zero copy not checked: {why}");
             assert!(decoder.require_gpu_output().unwrap_err().contains(why.as_str()));
             return;

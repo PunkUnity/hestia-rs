@@ -164,6 +164,7 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
           export LP_NATIVE_VECTOR_WIDTH=512
+          export HESTIA_EXPECT_ZERO_COPY=1
           cargo test -p hestia-media --no-default-features decodes_reference_frame_on_vulkan -- --ignored
 
   interop:
