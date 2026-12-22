@@ -174,7 +174,7 @@ impl Device {
         // FFmpeg enumerates physical devices in the loader's order, so an
         // index chosen here names the same device there.
         let index = match render_node {
-            Some(node) => crate::vk_gpu::find(&entry, node)?.map(|gpu| gpu.index),
+            Some(node) => crate::vk_gpu::for_window(&entry, node)?.map(|gpu| gpu.index),
             None => None,
         };
         let selector = index.map(|i| CString::new(i.to_string()).expect("digits"));

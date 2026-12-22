@@ -11,6 +11,8 @@ enum Kind {
     Card,
     /// Part of the processor.
     BuiltIn,
+    /// Drawn by the processor itself.
+    Software,
     Other,
 }
 
@@ -56,6 +58,7 @@ pub(crate) fn list(entry: &ash::Entry) -> Result<Vec<RenderDevice>, String> {
             kind: match basic.device_type {
                 vk::PhysicalDeviceType::DISCRETE_GPU => Kind::Card,
                 vk::PhysicalDeviceType::INTEGRATED_GPU => Kind::BuiltIn,
+                vk::PhysicalDeviceType::CPU => Kind::Software,
                 _ => Kind::Other,
             },
             node: (drm.has_render == vk::TRUE).then_some((drm.render_major, drm.render_minor)),
@@ -77,10 +80,30 @@ pub(crate) fn behind(devices: &[RenderDevice], node: &Path) -> Result<Option<Ren
     Ok(devices.iter().find(|device| device.node == number).copied())
 }
 
-/// The Vulkan device whose render node is `node`, if one says so.
+/// The device to decode on for a window drawn by `node`. `None` leaves the
+/// choice to the driver; an error means that could be another GPU, whose
+/// pictures the window can't be expected to show.
 #[cfg_attr(not(feature = "vulkan-video"), allow(dead_code))]
-pub(crate) fn find(entry: &ash::Entry, node: &Path) -> Result<Option<RenderDevice>, String> {
-    behind(&list(entry)?, node)
+pub(crate) fn for_window(entry: &ash::Entry, node: &Path) -> Result<Option<RenderDevice>, String> {
+    let devices = list(entry)?;
+    match behind(&devices, node)? {
+        Some(device) => Ok(Some(device)),
+        None if may_be_another(&devices) => Err(format!("no Vulkan driver for the window's GPU ({})", node.display())),
+        None => Ok(None),
+    }
+}
+
+/// Whether a device picked from `devices`, none of which reports the
+/// window's render node, could be another GPU. A single one that reports no
+/// node at all is the window's own, with a driver that doesn't tell.
+#[cfg_attr(not(feature = "vulkan-video"), allow(dead_code))]
+fn may_be_another(devices: &[RenderDevice]) -> bool {
+    let mut hardware = devices.iter().filter(|device| device.kind != Kind::Software);
+    match (hardware.next(), hardware.next()) {
+        (Some(only), None) => only.node.is_some(),
+        (Some(_), Some(_)) => true,
+        (None, _) => false,
+    }
 }
 
 /// The computer's graphics card, if it has one: drivers may well list a GPU
@@ -119,7 +142,7 @@ mod tests {
         };
         let built_in = device(0, Kind::BuiltIn);
         let card = device(1, Kind::Card);
-        let software = device(2, Kind::Other);
+        let software = device(2, Kind::Software);
         let both = [built_in, card, software];
         assert_eq!(graphics_card(&both), Some(card));
         assert!(built_in.outclassed(&both));
@@ -127,6 +150,25 @@ mod tests {
         // The only GPU of a laptop or handheld.
         assert_eq!(graphics_card(&[built_in, software]), None);
         assert!(!built_in.outclassed(&[built_in, software]));
+    }
+
+    #[test]
+    fn only_a_lone_gpu_without_a_node_is_taken_for_the_windows() {
+        let device = |kind, node| RenderDevice {
+            index: 0,
+            device_uuid: [0; vk::UUID_SIZE],
+            driver_uuid: [0; vk::UUID_SIZE],
+            kind,
+            node,
+        };
+        let silent = device(Kind::Card, None);
+        let named = device(Kind::BuiltIn, Some((226, 129)));
+        let software = device(Kind::Software, None);
+        assert!(!may_be_another(&[silent, software]));
+        assert!(may_be_another(&[named, software]));
+        assert!(may_be_another(&[silent, named]));
+        assert!(!may_be_another(&[software]));
+        assert!(!may_be_another(&[]));
     }
 
     #[test]

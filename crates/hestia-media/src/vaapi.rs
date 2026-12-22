@@ -37,6 +37,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1226,9 +1227,9 @@ pub struct VaapiDecoder {
     session: Option<Session>,
     mode: OutputMode,
     failed: Option<String>,
-    /// Pictures are always read back, never handed over as DMA-BUFs (see
-    /// [`copies_only`]).
-    copy_only: bool,
+    /// Why pictures are always read back, never handed over as DMA-BUFs
+    /// (see [`copy_reason`]).
+    copy_only: Option<String>,
     /// Strict GPU-only: never read a picture back (see
     /// [`FrameDecoder::require_gpu_output`]).
     strict: bool,
@@ -1265,6 +1266,25 @@ fn copies_only(vendor: &str) -> bool {
     vendor.contains("NVDEC")
 }
 
+/// Why pictures decoded on `node` can't be shown from their DMA-BUFs:
+/// because of the driver, or because `window`, the GPU that draws, is known
+/// to be another one. Its driver could refuse the pictures or show garbage.
+fn copy_reason(vendor: &str, node: &Path, window: Option<&Path>) -> Option<String> {
+    if copies_only(vendor) {
+        return Some(format!("the {vendor} VA-API driver needs it"));
+    }
+    // The same device can have two names.
+    let device = |path: &Path| Some(std::fs::metadata(path).ok()?.rdev());
+    let window = window.filter(|window| {
+        *window != node && !matches!((device(window), device(node)), (Some(a), Some(b)) if a == b && a != 0)
+    })?;
+    Some(format!(
+        "{} decodes, but the window is drawn by {}",
+        node.display(),
+        window.display()
+    ))
+}
+
 // SAFETY: the only non-`Send` state is `session` (libva objects counted with
 // `Rc`). It is created by the first `decode_timed` call, which `DecodingSink`
 // makes on its decoder thread after moving the decoder there, and it is only
@@ -1275,10 +1295,11 @@ unsafe impl Send for VaapiDecoder {}
 
 impl VaapiDecoder {
     fn new(node: PathBuf, caps: Capabilities, colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Self {
-        let copy_only = copies_only(&caps.vendor);
-        if copy_only {
+        let window = output.as_ref().and_then(|gpu| gpu.render_node());
+        let copy_only = copy_reason(&caps.vendor, &node, window.as_deref());
+        if let Some(why) = &copy_only {
             info!(
-                "VA-API ({}): pictures are copied, not shown from their DMA-BUFs",
+                "VA-API ({}): pictures are copied, not shown from their DMA-BUFs: {why}",
                 caps.vendor
             );
         }
@@ -1339,7 +1360,8 @@ impl VaapiDecoder {
         } else {
             match crate::wayland_colour::hdr_screen() {
                 Ok(()) => {
-                    let copies = !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit_dmabuf()) || self.copy_only;
+                    let copies =
+                        !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit_dmabuf()) || self.copy_only.is_some();
                     let offer = format!(
                         "offered in {:?} ({})",
                         self.ten_bit,
@@ -1412,7 +1434,7 @@ impl VaapiDecoder {
     /// pictures always do: the renderer imports NV12 only.
     fn copies(&self) -> bool {
         let ten_bit = self.format.is_some_and(|f| f.ten_bit);
-        self.copy_only
+        self.copy_only.is_some()
             || !self
                 .output
                 .as_ref()
@@ -1439,7 +1461,7 @@ impl VaapiDecoder {
         if frame.memory.depth == Depth::Ten {
             let sdr = !host.pq();
             let colorimetry = colorimetry.for_ten_bit(sdr);
-            if !self.copy_only && gpu.is_some_and(|gpu| gpu.ten_bit_dmabuf()) {
+            if self.copy_only.is_none() && gpu.is_some_and(|gpu| gpu.ten_bit_dmabuf()) {
                 let mut picture = frame.dmabuf(colorimetry);
                 picture.sdr = sdr;
                 picture.hdr_metadata = hdr_metadata;
@@ -1495,7 +1517,7 @@ impl VaapiDecoder {
             self.mode = OutputMode::CpuColour;
             return Ok(());
         }
-        if !self.copy_only && gpu.is_some_and(|gpu| gpu.dmabuf()) {
+        if self.copy_only.is_none() && gpu.is_some_and(|gpu| gpu.dmabuf()) {
             out.width = width;
             out.height = height;
             out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(frame.dmabuf(colorimetry)));
@@ -1635,10 +1657,9 @@ impl FrameDecoder for VaapiDecoder {
     }
 
     fn require_gpu_output(&mut self) -> Result<(), String> {
-        if self.copy_only {
+        if let Some(why) = &self.copy_only {
             return Err(format!(
-                "Strict GPU-only is on, and the {} VA-API driver copies every picture through CPU memory",
-                self.vendor
+                "Strict GPU-only is on, and VA-API would copy every picture through CPU memory: {why}"
             ));
         }
         if self.output.is_none() {
@@ -1752,6 +1773,22 @@ mod tests {
         assert!(!super::copies_only(
             "Intel iHD driver for Intel(R) Gen Graphics - 25.2.0"
         ));
+    }
+
+    #[test]
+    fn pictures_from_another_gpu_than_the_windows_are_copied() {
+        const AMD: &str = "Mesa Gallium driver 26.3.2 for AMD Radeon RX 9070 XT";
+        // Any two character devices will do.
+        let [decoder, other] = ["/dev/null", "/dev/zero"].map(Path::new);
+        assert_eq!(copy_reason(AMD, decoder, Some(decoder)), None);
+        let same = Path::new("/dev/../dev/null");
+        assert_eq!(copy_reason(AMD, decoder, Some(same)), None);
+        // Not known: as on a computer whose EGL doesn't name its GPU.
+        assert_eq!(copy_reason(AMD, decoder, None), None);
+        let why = copy_reason(AMD, decoder, Some(other)).unwrap();
+        assert!(why.contains("/dev/null") && why.contains("/dev/zero"), "{why}");
+        let why = copy_reason("VA-API NVDEC driver", decoder, Some(decoder)).unwrap();
+        assert!(why.contains("NVDEC"), "{why}");
     }
 
     use super::*;
