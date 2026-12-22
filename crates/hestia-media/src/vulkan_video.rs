@@ -22,7 +22,6 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_int};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,7 +174,7 @@ impl Device {
         // FFmpeg enumerates physical devices in the loader's order, so an
         // index chosen here names the same device there.
         let index = match render_node {
-            Some(node) => device_index(&entry, node)?,
+            Some(node) => crate::vk_gpu::find(&entry, node)?.map(|gpu| gpu.index),
             None => None,
         };
         let selector = index.map(|i| CString::new(i.to_string()).expect("digits"));
@@ -377,43 +376,6 @@ unsafe fn decodes_ten_bit(
         return Err(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
     }
     Ok(())
-}
-
-/// The index, in the loader's order, of the physical device whose DRM
-/// render node is `node`; `None` when no device says.
-fn device_index(entry: &ash::Entry, node: &Path) -> Result<Option<usize>, String> {
-    let rdev = std::fs::metadata(node)
-        .map_err(|e| format!("{}: {e}", node.display()))?
-        .rdev();
-    let (major, minor) = dev_major_minor(rdev);
-    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
-        .map_err(|e| format!("Vulkan instance: {e}"))?;
-    let found = (|| {
-        let devices = unsafe { instance.enumerate_physical_devices() }.ok()?;
-        devices.iter().position(|&physical| {
-            let has_drm = unsafe { instance.enumerate_device_extension_properties(physical) }
-                .unwrap_or_default()
-                .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::physical_device_drm::NAME));
-            if !has_drm {
-                return false;
-            }
-            let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
-            drm.has_render == vk::TRUE && drm.render_major as u64 == major && drm.render_minor as u64 == minor
-        })
-    })();
-    unsafe { instance.destroy_instance(None) };
-    Ok(found)
-}
-
-/// glibc's `gnu_dev_major` / `gnu_dev_minor`.
-fn dev_major_minor(rdev: u64) -> (u64, u64) {
-    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
-    let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
-    (major, minor)
 }
 
 unsafe fn enabled(list: *const *const std::ffi::c_char, count: c_int) -> Vec<String> {
@@ -1188,12 +1150,5 @@ mod tests {
             Ok(device) => println!("{}: {:?}", device.name, device.codecs),
             Err(why) => println!("refused: {why}"),
         }
-    }
-
-    #[test]
-    fn render_node_numbers_split_like_glibc() {
-        // makedev(226, 128) for /dev/dri/renderD128.
-        let rdev = (226u64 << 8) | 128;
-        assert_eq!(dev_major_minor(rdev), (226, 128));
     }
 }

@@ -164,9 +164,10 @@ impl DmabufImporter {
             v: None,
         };
         if let Some([y, u, v]) = picture.split_planes() {
-            imported.images[0] = self.image(DRM_FORMAT_R16, (w, h), y, None)?;
-            imported.images[1] = self.image(DRM_FORMAT_R16, chroma_size, u, None)?;
-            imported.v = Some(self.image(DRM_FORMAT_R16, chroma_size, v, None)?);
+            let format = if picture.ten_bit { DRM_FORMAT_R16 } else { DRM_FORMAT_R8 };
+            imported.images[0] = self.image(format, (w, h), y, None)?;
+            imported.images[1] = self.image(format, chroma_size, u, None)?;
+            imported.v = Some(self.image(format, chroma_size, v, None)?);
             return Ok(imported);
         }
         let [(y, y_aux), (uv, uv_aux)] = picture

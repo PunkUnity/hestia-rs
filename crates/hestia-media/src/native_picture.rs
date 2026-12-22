@@ -50,12 +50,12 @@ pub struct DmabufPlane {
 
 /// A picture decoded into GPU memory, for the renderer to import as EGL
 /// images without copying it: NV12 (`R8` luma, `GR88` chroma), P010 (`R16`,
-/// `GR1616`), or 10-bit planar (three `R16` planes).
+/// `GR1616`), or planar (three `R8` planes, `R16` in 10 bits).
 #[cfg(target_os = "linux")]
 pub struct DmabufPicture {
     /// Y, then interleaved UV. Compressed buffers (Intel CCS) have their two
     /// compression planes after these, in the same order (4 planes). Exactly
-    /// three planes are Y, U and V on their own, for 10-bit pictures only.
+    /// three planes are Y, U and V on their own.
     pub planes: Vec<DmabufPlane>,
     /// The buffer's size; the picture is its top-left `width` × `height`.
     pub coded_width: u32,
@@ -113,11 +113,10 @@ impl DmabufPicture {
         }
     }
 
-    /// The planes of a 10-bit picture whose chroma isn't interleaved:
-    /// Y, U, V.
+    /// The planes of a picture whose chroma isn't interleaved: Y, U, V.
     pub fn split_planes(&self) -> Option<[DmabufPlane; 3]> {
         match self.planes[..] {
-            [y, u, v] if self.ten_bit => Some([y, u, v]),
+            [y, u, v] => Some([y, u, v]),
             _ => None,
         }
     }
@@ -406,6 +405,9 @@ pub struct GpuRendererStatus {
     /// The renderer imports DMA-BUF pictures (Linux, EGL).
     #[cfg(target_os = "linux")]
     dmabuf: AtomicBool,
+    /// It imports 8-bit ones with separate chroma planes too (Linux).
+    #[cfg(target_os = "linux")]
+    planar_dmabuf: AtomicBool,
     /// The DRM render node of the renderer's GPU, when it knows it.
     #[cfg(target_os = "linux")]
     render_node: Mutex<Option<PathBuf>>,
@@ -461,7 +463,17 @@ impl GpuRendererStatus {
     #[cfg(target_os = "linux")]
     pub fn set_dmabuf(&self, render_node: Option<PathBuf>) {
         *self.render_node.lock().unwrap_or_else(|p| p.into_inner()) = render_node;
+        self.planar_dmabuf.store(true, Ordering::Release);
         self.dmabuf.store(true, Ordering::Release);
+    }
+
+    /// Importing an 8-bit DMA-BUF picture with separate chroma planes failed:
+    /// its decoder reads pictures back instead. Others stay zero-copy.
+    #[cfg(target_os = "linux")]
+    pub fn planar_dmabuf_failed(&self, why: String) {
+        if self.planar_dmabuf.swap(false, Ordering::AcqRel) {
+            log::warn!("PyroWave DMA-BUF import failed, its pictures are copied instead: {why}");
+        }
     }
 
     /// Importing DMA-BUFs failed: decoders read their pictures back instead.
@@ -636,6 +648,13 @@ impl GpuOutput {
         self.available() && self.renderer.dmabuf.load(Ordering::Acquire)
     }
 
+    /// The renderer draws 8-bit [`DmabufPicture`]s with separate chroma
+    /// planes now.
+    #[cfg(target_os = "linux")]
+    pub fn planar_dmabuf(&self) -> bool {
+        self.dmabuf() && self.renderer.planar_dmabuf.load(Ordering::Acquire)
+    }
+
     /// The renderer draws [`P010Picture`]s now.
     #[cfg(target_os = "linux")]
     pub fn ten_bit(&self) -> bool {
@@ -675,7 +694,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn three_planes_are_split_chroma_in_ten_bits_only() {
+    fn three_planes_are_split_chroma() {
         let plane = |offset| DmabufPlane {
             fd: -1,
             offset,
@@ -690,12 +709,30 @@ mod tests {
         };
         assert_eq!(picture(3, true).split_planes(), Some([plane(0), plane(1), plane(2)]));
         assert_eq!(picture(3, true).luma_chroma(), None);
-        assert_eq!(picture(3, false).split_planes(), None);
+        assert_eq!(picture(3, false).split_planes(), Some([plane(0), plane(1), plane(2)]));
         // Two planes, and four (with compression planes), are interleaved.
         for count in [2, 4] {
             assert_eq!(picture(count, true).split_planes(), None);
             assert!(picture(count, true).luma_chroma().is_some());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_planar_import_leaves_other_dmabufs_alone() {
+        let status = Arc::new(GpuRendererStatus::default());
+        let output = GpuOutput::new(status.clone());
+        status.set_dmabuf(None);
+        assert!(!output.planar_dmabuf(), "not ready yet");
+        status.ready();
+        assert!(output.dmabuf() && output.planar_dmabuf());
+        status.planar_dmabuf_failed("test".into());
+        assert!(output.dmabuf() && !output.planar_dmabuf());
+        // A new renderer gets a new try.
+        status.set_dmabuf(None);
+        assert!(output.planar_dmabuf());
+        status.dmabuf_failed("test".into());
+        assert!(!output.planar_dmabuf());
     }
 
     #[test]

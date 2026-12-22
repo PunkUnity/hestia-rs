@@ -423,10 +423,19 @@ Linux and the 64-bit Android APKs (arm64-v8a and x86_64) bundle the PyroWave
 0.5 runtime pinned to the Hermes encoder revision. The client opens the Vulkan
 decoder at the requested resolution before launch. A compatible GPU and driver
 are required. Video is 8-bit, limited-range BT.709, 4:2:0, with even dimensions.
-The stream report identifies the decoder as **PyroWave (Vulkan, I420 readback)**.
 
-The decoder writes into pooled I420 planes through the synchronous Vulkan
-readback API. The GL renderer uploads these planes and converts them to RGB.
+On Linux the decoder writes Y, U and V into three linear DMA-BUF images that
+the window's renderer imports, so no picture passes through CPU memory. The
+stream report then names the decoder **PyroWave (Vulkan, zero-copy)**, and
+**Strict GPU-only** can be used. This needs the window's GPU to decode, to
+write linear `R8` images that can be shared (`VK_EXT_image_drm_format_modifier`,
+`VK_EXT_external_memory_dma_buf`), and to import them in EGL. Four pictures
+circulate; if all are still on screen, the new one is skipped.
+
+Otherwise, and on Android, the decoder is **PyroWave (Vulkan, I420 readback)**:
+it writes into pooled I420 planes through the synchronous Vulkan readback API,
+and the GL renderer uploads these planes and converts them to RGB. The log says
+why (`PyroWave pictures are copied through CPU memory: ...`).
 If GPU presentation is disabled or unavailable, the worker converts to RGBA.
 Each frame is independent, so a damaged frame can be skipped and an older frame
 waiting to decode can be replaced by the newest one.

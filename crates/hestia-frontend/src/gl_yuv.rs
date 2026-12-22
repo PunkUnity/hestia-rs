@@ -228,8 +228,8 @@ pub struct Nv12Images {
     /// Luma (`R8`) and interleaved chroma (`GR88`) EGL images; for 10-bit
     /// pictures `R16` and `GR1616`.
     pub images: [*mut c_void; 2],
-    /// V on its own (`R16`), for 10-bit pictures whose chroma isn't
-    /// interleaved: the chroma image above is then U (`R16`).
+    /// V on its own, for pictures whose chroma isn't interleaved: the chroma
+    /// image above is then U (both `R8`, or `R16` in 10 bits).
     pub v: Option<*mut c_void>,
     /// The picture's size; the target texture gets this size.
     pub width: u32,
@@ -298,10 +298,13 @@ void main() {
 
 // Luma from one texture, both chroma samples from the other (GR88: U in red,
 // V in green). The images can be larger than the picture: `u_scale` keeps
-// the sampling inside it.
+// the sampling inside it. With `u_split`, chroma isn't interleaved: `u_uv`
+// holds U and `u_v` holds V.
 const NV12_FRAGMENT_BODY: &str = "
 uniform sampler2D u_y;
 uniform sampler2D u_uv;
+uniform sampler2D u_v;
+uniform bool u_split;
 uniform mat3 u_matrix;
 uniform vec3 u_offset;
 uniform vec2 u_scale;
@@ -309,7 +312,8 @@ in vec2 v_uv;
 out vec4 frag_color;
 void main() {
     vec2 uv = v_uv * u_scale;
-    vec3 yuv = vec3(texture(u_y, uv).r, texture(u_uv, uv).rg) - u_offset;
+    vec2 chroma = u_split ? vec2(texture(u_uv, uv).r, texture(u_v, uv).r) : texture(u_uv, uv).rg;
+    vec3 yuv = vec3(texture(u_y, uv).r, chroma) - u_offset;
     frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
 }";
 
@@ -585,8 +589,11 @@ struct Nv12Objects {
     u_matrix: GLint,
     u_offset: GLint,
     u_scale: GLint,
-    /// Luma, chroma; their storage comes from EGL images.
-    textures: [GLuint; 2],
+    u_v: GLint,
+    u_split: GLint,
+    /// Luma, chroma (or U), V when separate; their storage comes from EGL
+    /// images.
+    textures: [GLuint; 3],
 }
 
 /// The conversion pass of one GL context.
@@ -1174,11 +1181,9 @@ impl YuvPass {
     /// pass's textures until the next NV12 picture. The context must be
     /// current.
     pub fn draw_nv12(&mut self, picture: &Nv12Images) -> Result<(GLuint, bool), String> {
-        if picture.width == 0 || picture.height == 0 || picture.images.iter().any(|i| i.is_null()) {
+        if picture.width == 0 || picture.height == 0 || picture.images.into_iter().chain(picture.v).any(|i| i.is_null())
+        {
             return Err("an empty NV12 picture".into());
-        }
-        if picture.v.is_some() {
-            return Err("an 8-bit picture with separate chroma planes".into());
         }
         let Some(bind_image) = self.gl.glEGLImageTargetTexture2DOES else {
             return Err("the context cannot make textures from EGL images (GL_OES_EGL_image)".into());
@@ -1219,7 +1224,7 @@ impl YuvPass {
             let Some(n) = o.nv12.as_ref() else {
                 return Err("no NV12 objects".into());
             };
-            for (i, image) in picture.images.into_iter().enumerate() {
+            for (i, image) in picture.images.into_iter().chain(picture.v).enumerate() {
                 (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
                 if let Some(bind_sampler) = gl.glBindSampler {
                     bind_sampler(i as GLuint, 0);
@@ -1243,6 +1248,11 @@ impl YuvPass {
             (gl.glUniform3f)(n.u_offset, y, u, v);
             let [sx, sy] = picture.scale;
             (gl.glUniform2f)(n.u_scale, sx, sy);
+            // Without a V image, its sampler stays on the chroma one: never
+            // on a unit holding the toolkit's texture.
+            let split = picture.v.is_some();
+            (gl.glUniform1i)(n.u_split, GLint::from(split));
+            (gl.glUniform1i)(n.u_v, if split { 2 } else { 1 });
             (gl.glBindVertexArray)(o.vao);
             (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
             match (gl.glGetError)() {
@@ -1287,7 +1297,7 @@ impl YuvPass {
             }
             if let Some(n) = o.nv12 {
                 (gl.glDeleteProgram)(n.program);
-                (gl.glDeleteTextures)(2, n.textures.as_ptr());
+                (gl.glDeleteTextures)(3, n.textures.as_ptr());
             }
         }
     }
@@ -1463,7 +1473,7 @@ unsafe fn set_texture_parameters(gl: &Gl) {
     }
 }
 
-/// The NV12 program and its two textures.
+/// The NV12 program and its textures.
 unsafe fn create_nv12_objects(gl: &Gl, header: &str) -> Result<Nv12Objects, String> {
     unsafe {
         let program = link(gl, header, NV12_FRAGMENT_BODY)?;
@@ -1472,13 +1482,15 @@ unsafe fn create_nv12_objects(gl: &Gl, header: &str) -> Result<Nv12Objects, Stri
             u_matrix: (gl.glGetUniformLocation)(program, c"u_matrix".as_ptr()),
             u_offset: (gl.glGetUniformLocation)(program, c"u_offset".as_ptr()),
             u_scale: (gl.glGetUniformLocation)(program, c"u_scale".as_ptr()),
+            u_v: (gl.glGetUniformLocation)(program, c"u_v".as_ptr()),
+            u_split: (gl.glGetUniformLocation)(program, c"u_split".as_ptr()),
             ..Nv12Objects::default()
         };
         (gl.glUseProgram)(program);
         for (unit, name) in [c"u_y", c"u_uv"].into_iter().enumerate() {
             (gl.glUniform1i)((gl.glGetUniformLocation)(program, name.as_ptr()), unit as GLint);
         }
-        (gl.glGenTextures)(2, n.textures.as_mut_ptr());
+        (gl.glGenTextures)(3, n.textures.as_mut_ptr());
         (gl.glActiveTexture)(GL_TEXTURE0);
         for texture in n.textures {
             (gl.glBindTexture)(GL_TEXTURE_2D, texture);
@@ -1488,7 +1500,7 @@ unsafe fn create_nv12_objects(gl: &Gl, header: &str) -> Result<Nv12Objects, Stri
             GL_NO_ERROR => Ok(n),
             e => {
                 (gl.glDeleteProgram)(program);
-                (gl.glDeleteTextures)(2, n.textures.as_ptr());
+                (gl.glDeleteTextures)(3, n.textures.as_ptr());
                 Err(format!("GL error {e:#x} setting up the NV12 video pass"))
             }
         }
@@ -2014,13 +2026,22 @@ mod gl_tests {
         let y: Vec<u8> = (0..cw * ch).map(|i| (16 + (i * 29) % 220) as u8).collect();
         let (cu, cv) = (54u8, 200u8);
         let uv: Vec<u8> = [cu, cv].repeat(cw.div_ceil(2) * ch.div_ceil(2));
-        let mut textures = [0; 2];
+        // The same size with chroma that varies, interleaved and on its own.
+        let chroma = cw.div_ceil(2) * ch.div_ceil(2);
+        let varied_u: Vec<u8> = (0..chroma).map(|i| (30 + (i * 13) % 190) as u8).collect();
+        let varied_v: Vec<u8> = (0..chroma).map(|i| (220 - (i * 7) % 180) as u8).collect();
+        let varied_uv: Vec<u8> = varied_u.iter().zip(&varied_v).flat_map(|(&u, &v)| [u, v]).collect();
+        let half = (cw.div_ceil(2), ch.div_ceil(2));
+        let mut textures = [0; 5];
         let images = unsafe {
-            (gl.glGenTextures)(2, textures.as_mut_ptr());
+            (gl.glGenTextures)(5, textures.as_mut_ptr());
             (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 1);
             for (texture, (internal, format, (tw, th), data)) in textures.into_iter().zip([
                 (GL_R8, GL_RED, (cw, ch), &y),
-                (GL_RG8, GL_RG, (cw.div_ceil(2), ch.div_ceil(2)), &uv),
+                (GL_RG8, GL_RG, half, &uv),
+                (GL_RG8, GL_RG, half, &varied_uv),
+                (GL_R8, GL_RED, half, &varied_u),
+                (GL_R8, GL_RED, half, &varied_v),
             ]) {
                 (gl.glBindTexture)(GL_TEXTURE_2D, texture);
                 // Complete without mipmaps, as EGL images need.
@@ -2053,19 +2074,21 @@ mod gl_tests {
             return;
         }
         let (matrix, offset) = hestia_media::Colorimetry::Bt709Limited.gpu_conversion();
-        let picture = Nv12Images {
-            images,
-            v: None,
+        let [luma, flat, interleaved, only_u, only_v] = images;
+        let with_chroma = |chroma, v| Nv12Images {
+            images: [luma, chroma],
+            v,
             width: w as u32,
             height: h as u32,
             scale: [w as f32 / cw as f32, h as f32 / ch as f32],
             matrix,
             offset,
         };
+        let picture = with_chroma(flat, None);
         let (target, resized) = pass.draw_nv12(&picture).unwrap_or_else(|e| panic!("{label}: {e}"));
         assert!(target != 0 && resized, "{label}: target allocated");
-        let mut out = vec![0u8; w * h * 4];
-        unsafe {
+        let read_target = |pass: &YuvPass| unsafe {
+            let mut out = vec![0u8; w * h * 4];
             (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
             read(
                 0,
@@ -2077,7 +2100,9 @@ mod gl_tests {
                 out.as_mut_ptr().cast(),
             );
             (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
-        }
+            out
+        };
+        let out = read_target(&pass);
         for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
             // Pixel (x, y) of the picture is texel (x, y) of the luma image.
             let luma = y[(i / w) * cw + i % w];
@@ -2098,12 +2123,28 @@ mod gl_tests {
         }
         // The same size again: no reallocation.
         assert!(!pass.draw_nv12(&picture).unwrap().1, "{label}: target kept");
+        // Separate U and V planes (PyroWave) look the same as interleaved
+        // ones, and drawing them leaves nothing behind.
+        let drawn = [(interleaved, None), (only_u, Some(only_v)), (interleaved, None)].map(|(chroma, v)| {
+            pass.draw_nv12(&with_chroma(chroma, v))
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            read_target(&pass)
+        });
+        assert!(drawn[0] != out, "{label}: the varied chroma shows");
+        assert!(
+            drawn[0] == drawn[1],
+            "{label}: separate chroma planes differ from interleaved"
+        );
+        assert!(
+            drawn[0] == drawn[2],
+            "{label}: interleaved chroma after separate planes"
+        );
         pass.delete();
         unsafe {
             for image in images {
                 destroy_image(egl.display, image);
             }
-            (gl.glDeleteTextures)(2, textures.as_ptr());
+            (gl.glDeleteTextures)(5, textures.as_ptr());
         }
     }
 
@@ -2271,10 +2312,6 @@ mod gl_tests {
         assert!(
             drawn[0] == drawn[2],
             "{label}: interleaved chroma after separate planes"
-        );
-        assert!(
-            pass.draw_nv12(&split).is_err(),
-            "{label}: 8-bit has no separate chroma planes"
         );
         pass.delete();
         unsafe {
