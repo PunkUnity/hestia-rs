@@ -48,6 +48,8 @@ pub use gamepads::{
 #[cfg(target_os = "linux")]
 pub(crate) use gamepads::{gamepad_motion, gamepad_state_with_info, motion_rates};
 pub(crate) use gamepads::{record_gamepad, set_controller_deadzones, set_device_motion};
+#[cfg(target_os = "linux")]
+pub(crate) use hestia_media::wayland_colour::video_peak_nits as hdr_display_peak_nits;
 #[cfg(target_os = "android")]
 pub use input::{android_input_hook, android_physical_key};
 pub use input::{has_pointer_capture, set_key_sink, set_pointer_sink};

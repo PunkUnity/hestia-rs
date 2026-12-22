@@ -377,12 +377,13 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   confines it to the window).
 - **VA-API** decodes H.264, HEVC and AV1 on AMD (Mesa, measured on a Radeon
   RX 6700 XT) and NVIDIA (nvidia-vaapi-driver, whose pictures are copied
-  out rather than drawn in place). Intel's driver hasn't been tried. 8-bit
-  only (no 10-bit HEVC or AV1 yet).
+  out rather than drawn in place). Intel's driver hasn't been tried.
 - **ARM Linux** builds are tested in CI on ARM64 runners and the GUI has run
   under emulation, but no physical board has streamed yet: GStreamer's
   hardware decoders are checked only through its software decoder.
-- No HDR presentation (10-bit) yet.
+- **HDR on Linux** is a beta that hasn't been checked on an HDR screen yet. It
+  shows HDR10; HDR10+ and Dolby Vision are Android only
+  ([docs/VIDEO.md](docs/VIDEO.md#hdr-on-linux-beta)).
 - No stylus support yet.
 
 ## Layout
