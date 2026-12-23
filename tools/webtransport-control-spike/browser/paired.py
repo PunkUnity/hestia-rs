@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enroll a Chromium probe key and sample a paired browser media launch on loopback."""
+"""Enroll a browser probe key and sample a paired browser media launch on loopback."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -102,7 +102,7 @@ def wait_report(state, browser, seconds):
             return state.report.get(timeout=0.25)
         except queue.Empty:
             if browser.poll() is not None:
-                raise RuntimeError("Chromium exited before returning a probe result")
+                raise RuntimeError("Browser exited before returning a probe result")
     raise queue.Empty
 
 
@@ -134,6 +134,20 @@ def check_sample(result, expected_transport, playout, expect_audio_signal=False)
         if expect_audio_signal and decoded.get("audioOnsetMs") is None:
             return "Browser playout did not observe a nonquiet audio signal"
     return None
+
+
+def browser_command(args, url):
+    binary = args.browser or args.browser_engine
+    headless = [] if args.headed else ["--headless"]
+    profile = args.profile.resolve()
+    if args.browser_engine == "firefox":
+        return [binary, *headless, "--no-remote", "--profile", str(profile), *args.browser_arg, url]
+    return [
+        binary, *headless, "--no-first-run", "--disable-background-networking",
+        "--disable-extensions", f"--user-data-dir={profile}",
+        *(["--autoplay-policy=no-user-gesture-required"] if args.playout else []),
+        *args.browser_arg, url,
+    ]
 
 
 def run(args):
@@ -215,13 +229,9 @@ def run(args):
         url = server.origin + "/#" + state.authorization.removeprefix("Bearer ")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            with subprocess.Popen([
-                args.browser, *([] if args.headed else ["--headless"]),
-                "--no-first-run", "--disable-background-networking",
-                "--disable-extensions", f"--user-data-dir={args.profile.resolve()}",
-                *(["--autoplay-policy=no-user-gesture-required"] if args.playout else []),
-                *args.browser_arg, url,
-            ], stdout=subprocess.DEVNULL) as browser:
+            if args.browser_engine == "firefox":
+                args.profile.mkdir(parents=True, exist_ok=True)
+            with subprocess.Popen(browser_command(args, url), stdout=subprocess.DEVNULL) as browser:
                 try:
                     report = wait_report(state, browser, 90 + args.seconds)
                     result, status = state.finish(report)
@@ -250,9 +260,10 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("key", "sample"))
-    parser.add_argument("--profile", type=Path, required=True, help="Chromium profile that holds the enrolled key")
+    parser.add_argument("--profile", type=Path, required=True, help="browser profile that holds the enrolled key")
     parser.add_argument("--port", type=int, default=5173, help="loopback port in the Hermes origin configuration")
-    parser.add_argument("--browser", default="chromium")
+    parser.add_argument("--browser-engine", choices=("chromium", "firefox"), default="chromium")
+    parser.add_argument("--browser", help="browser executable or test wrapper")
     parser.add_argument("--browser-arg", action="append", default=[])
     parser.add_argument("--probe", type=Path, help="built paired-media executable")
     parser.add_argument("--bindings", type=Path, help="directory containing the wasm-bindgen outputs")

@@ -1,9 +1,25 @@
+from argparse import Namespace
+from pathlib import Path
 import unittest
 
-from paired import check_sample
+from paired import browser_command, check_sample
 
 
 class BrowserAcceptanceTests(unittest.TestCase):
+    def test_browser_arguments_use_the_selected_engine_profile(self):
+        args = Namespace(browser=None, browser_engine="firefox", headed=False,
+                         profile=Path("/tmp/test-profile"), browser_arg=[], playout=True)
+        self.assertEqual(
+            browser_command(args, "http://127.0.0.1/"),
+            ["firefox", "--headless", "--no-remote", "--profile", str(args.profile.resolve()),
+             "http://127.0.0.1/"],
+        )
+        args.browser_engine = "chromium"
+        command = browser_command(args, "http://127.0.0.1/")
+        self.assertEqual(command[0], "chromium")
+        self.assertIn(f"--user-data-dir={args.profile.resolve()}", command)
+        self.assertIn("--autoplay-policy=no-user-gesture-required", command)
+
     def test_browser_requires_selected_transport_and_both_tracks(self):
         sample = {
             "browser_transport": "websocket",

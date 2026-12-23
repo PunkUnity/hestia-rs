@@ -118,7 +118,7 @@ if (typeof registerProcessor === "function") {
     });
 }
 
-export async function createAudioWorkletOutput(context) {
+export async function createAudioWorkletOutput(context, destination) {
     await context.audioWorklet.addModule("/realtime-audio-worklet.mjs");
     const node = new AudioWorkletNode(context, PROCESSOR, {
         numberOfInputs: 0,
@@ -137,7 +137,7 @@ export async function createAudioWorkletOutput(context) {
         failure = new Error("realtime audio worklet failed");
         finishing?.reject(failure);
     };
-    node.connect(context.destination);
+    node.connect(destination);
 
     return {
         enqueue(frame, channels) {

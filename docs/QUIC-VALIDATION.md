@@ -1100,3 +1100,48 @@ arrival. Suppressing the other ten produced a single 4,800-frame audio gap.
 The Chromium QUIC repeat with the same twenty-packet omission also
 reported a 4,800-frame longest audio gap. The larger intervals between
 canvas draws in that headless run include rendering and scheduling delay.
+
+#### Firefox browser playback
+
+A local headless Firefox 162.0.1 profile enrolled a browser key and used the
+same paired offer, WASM receiver, H.264 and stereo Opus as Chromium. Firefox
+used an internal Web Audio MediaStream destination and a private PulseAudio
+null sink for the audio clock. The fixture used source-timestamp pacing, a
+trusted loopback WSS certificate, and 5 ms Opus packets. Each sample used a
+120-picture H.264 clip and 400 source Opus packets. Firefox used a 160×90 clip.
+The Chromium regression sample used a 320×180 clip.
+
+| Browser and path | H.264 units received | Canvas draws | Opus packets received | Audio blocks scheduled |
+| --- | ---: | ---: | ---: | ---: |
+| Firefox QUIC | 120 | 83 | 400 | 364 |
+| Firefox WSS | 62 | 14 | 332 | 40 |
+| Firefox QUIC with a fragment erased | 92 | 31 | 376 | 48 |
+| Chromium 156 WSS | 120 | 97 | 400 | 154 |
+
+Every sample observed nonquiet PCM in the worklet. The repair sample restored
+the erased fragment's exact bytes. These first checks used different video
+clips to verify the individual paths.
+
+The same 160×90 clip then ran three times in each browser over each
+transport. All 12 sessions authenticated, drew video and rendered nonquiet
+audio. The table gives the median of three runs per row. Replay rejections
+count source units the fixture discarded before sending because the sender
+queue was full.
+
+| Browser and path | Video / Opus received | Replay rejections, video / Opus | Canvas draws / audio blocks scheduled | Longest draw interval |
+| --- | ---: | ---: | ---: | ---: |
+| Firefox QUIC | 93 / 374 | 2 / 26 | 36 / 9 | 402 ms |
+| Firefox WSS | 58 / 305 | 17 / 95 | 26 / 53 | 594 ms |
+| Chromium QUIC | 85 / 306 | 24 / 92 | 53 / 270 | 616 ms |
+| Chromium WSS | 76 / 301 | 23 / 99 | 62 / 292 | 615 ms |
+
+The replay sender and headless browser shared the runner's two-CPU quota.
+Sender rejections varied substantially, and the Firefox QUIC receiver
+scheduled a median of 9 audio blocks despite receiving a median of 374
+encoded packets. A matched performance comparison needs separately
+provisioned sender and client machines with sustained motion. Safari and
+physical display and audio timing remain unmeasured.
+
+With the private null sink unavailable, Firefox's AudioContext stayed
+suspended. The bounded startup returned an actionable playout error and
+the same WSS run still reported 120 H.264 units and 399 Opus packets.
