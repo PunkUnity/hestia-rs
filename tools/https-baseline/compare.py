@@ -29,7 +29,10 @@ def samples_by_workload(report):
             if not isinstance(total, int) or total < 1 or run.get("artwork_received") != total:
                 raise ValueError("every app-list run must receive all requested artwork")
         samples[cohort].append(run)
-    if ("status", "") not in samples or ("apps", "") not in samples:
+    if report.get("stream_only") is True:
+        if not samples or any(workload != "stream" for workload, _ in samples):
+            raise ValueError("stream-only captures must contain only stream workloads")
+    elif ("status", "") not in samples or ("apps", "") not in samples:
         raise ValueError("both captures must include host status and app-list workloads")
     return samples
 
@@ -71,6 +74,9 @@ def metrics(runs, workload):
 
 
 def compare(before, after):
+    stream_only = before.get("stream_only") is True
+    if stream_only != (after.get("stream_only") is True):
+        raise ValueError("captures must use the same workload mode")
     for key in ("route", "host_revision"):
         if before[key] != after[key]:
             raise ValueError(f"captures must have the same {key}")
@@ -79,13 +85,16 @@ def compare(before, after):
     if baseline.keys() != candidate.keys():
         raise ValueError("captures must have matching workloads and launch/resume cohorts")
 
-    artwork_counts = {
-        run["artwork_requested"]
-        for groups in (baseline, candidate)
-        for run in groups[("apps", "")]
-    }
-    if len(artwork_counts) != 1:
-        raise ValueError("the requested artwork count changed across runs")
+    artwork = {}
+    if not stream_only:
+        artwork_counts = {
+            run["artwork_requested"]
+            for groups in (baseline, candidate)
+            for run in groups[("apps", "")]
+        }
+        if len(artwork_counts) != 1:
+            raise ValueError("the requested artwork count changed across runs")
+        artwork["artwork_per_trial"] = artwork_counts.pop()
     groups = []
     for (workload, launch), runs in sorted(baseline.items()):
         other = candidate[(workload, launch)]
@@ -105,7 +114,7 @@ def compare(before, after):
         "after_client_revision": after["client_revision"],
         "before_rtt_ms": before["rtt_ms"],
         "after_rtt_ms": after["rtt_ms"],
-        "artwork_per_trial": artwork_counts.pop(),
+        **artwork,
         "workloads": groups,
     }
 

@@ -33,6 +33,8 @@ type GLsizei = i32;
 type GLboolean = u8;
 type GLfloat = f32;
 type GLsizeiptr = isize;
+type GLintptr = isize;
+type GLbitfield = u32;
 
 const GL_NO_ERROR: GLenum = 0;
 const GL_FALSE: GLboolean = 0;
@@ -51,6 +53,7 @@ const GL_UNPACK_SKIP_PIXELS: GLenum = 0x0CF4;
 const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_TEXTURE_2D: GLenum = 0x0DE1;
 const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+const GL_UNSIGNED_SHORT: GLenum = 0x1403;
 const GL_FLOAT: GLenum = 0x1406;
 const GL_RED: GLenum = 0x1903;
 const GL_EXTENSIONS: GLenum = 0x1F03;
@@ -70,7 +73,10 @@ const GL_ACTIVE_TEXTURE: GLenum = 0x84E0;
 const GL_VERTEX_ARRAY_BINDING: GLenum = 0x85B5;
 const GL_ARRAY_BUFFER: GLenum = 0x8892;
 const GL_ARRAY_BUFFER_BINDING: GLenum = 0x8894;
+const GL_STREAM_DRAW: GLenum = 0x88E0;
 const GL_STATIC_DRAW: GLenum = 0x88E4;
+const GL_MAP_WRITE_BIT: GLbitfield = 0x0002;
+const GL_MAP_INVALIDATE_BUFFER_BIT: GLbitfield = 0x0008;
 const GL_PIXEL_UNPACK_BUFFER: GLenum = 0x88EC;
 const GL_PIXEL_UNPACK_BUFFER_BINDING: GLenum = 0x88EF;
 const GL_SAMPLER_BINDING: GLenum = 0x8919;
@@ -80,6 +86,12 @@ const GL_COMPILE_STATUS: GLenum = 0x8B81;
 const GL_LINK_STATUS: GLenum = 0x8B82;
 const GL_CURRENT_PROGRAM: GLenum = 0x8B8D;
 const GL_R8: GLint = 0x8229;
+const GL_R16: GLint = 0x822A;
+const GL_RG16: GLint = 0x822C;
+const GL_RG: GLenum = 0x8227;
+const GL_RGB10_A2: GLint = 0x8059;
+const GL_COLOR_BUFFER_BIT: GLbitfield = 0x4000;
+const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
 const GL_DRAW_FRAMEBUFFER_BINDING: GLenum = 0x8CA6;
 const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
 const GL_DRAW_FRAMEBUFFER: GLenum = 0x8CA9;
@@ -102,6 +114,10 @@ macro_rules! gl_functions {
             glEGLImageTargetTexture2DOES: Option<unsafe extern "system" fn(GLenum, *mut c_void)>,
             /// Indexed extension strings (OpenGL 3.0, OpenGL ES 3.0).
             glGetStringi: Option<unsafe extern "system" fn(GLenum, GLuint) -> *const u8>,
+            /// Buffer mapping (OpenGL 3.0, OpenGL ES 3.0), for uploading
+            /// planes through a pixel buffer. Both or neither.
+            glMapBufferRange: Option<unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void>,
+            glUnmapBuffer: Option<unsafe extern "system" fn(GLenum) -> GLboolean>,
         }
 
         impl Gl {
@@ -130,6 +146,17 @@ macro_rules! gl_functions {
                     // SAFETY: as above, for glGetStringi's signature.
                     glGetStringi: find("glGetStringi\0").map(|p| unsafe {
                         std::mem::transmute::<*const c_void, unsafe extern "system" fn(GLenum, GLuint) -> *const u8>(p)
+                    }),
+                    // SAFETY: as above, for glMapBufferRange's signature.
+                    glMapBufferRange: find("glMapBufferRange\0").map(|p| unsafe {
+                        std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void,
+                        >(p)
+                    }),
+                    // SAFETY: as above, for glUnmapBuffer's signature.
+                    glUnmapBuffer: find("glUnmapBuffer\0").map(|p| unsafe {
+                        std::mem::transmute::<*const c_void, unsafe extern "system" fn(GLenum) -> GLboolean>(p)
                     }),
                 })
             }
@@ -176,6 +203,7 @@ gl_functions! {
     glUseProgram: fn(GLuint);
     glGetUniformLocation: fn(GLuint, *const c_char) -> GLint;
     glUniform1i: fn(GLint, GLint);
+    glUniform1f: fn(GLint, GLfloat);
     glUniform2f: fn(GLint, GLfloat, GLfloat);
     glUniform3f: fn(GLint, GLfloat, GLfloat, GLfloat);
     glUniformMatrix3fv: fn(GLint, GLsizei, GLboolean, *const GLfloat);
@@ -190,6 +218,9 @@ gl_functions! {
     glEnableVertexAttribArray: fn(GLuint);
     glDrawArrays: fn(GLenum, GLint, GLsizei);
     glFinish: fn();
+    glBlitFramebuffer: fn(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+    glClear: fn(GLbitfield);
+    glClearColor: fn(GLfloat, GLfloat, GLfloat, GLfloat);
 }
 
 /// One NV12 picture as EGL images, and the conversion to apply.
@@ -216,6 +247,22 @@ pub struct Planes<'a> {
     pub height: u32,
     /// Column-major YUV → RGB matrix, applied after subtracting `offset`
     /// (both for values normalised to 0..1).
+    pub matrix: [f32; 9],
+    pub offset: [f32; 3],
+}
+
+/// One 10-bit 4:2:0 picture in P010 layout: 16-bit samples with the value
+/// in the top 10 bits, luma then interleaved chroma (U, V), tightly packed
+/// (chroma rounded up for odd sizes); and the conversion to apply, for
+/// samples normalised to 0..1023 ([`Colorimetry::gpu_conversion_at`]
+/// with 10 bits).
+///
+/// [`Colorimetry::gpu_conversion_at`]: hestia_media::Colorimetry::gpu_conversion_at
+pub struct P010Planes<'a> {
+    pub y: &'a [u16],
+    pub uv: &'a [u16],
+    pub width: u32,
+    pub height: u32,
     pub matrix: [f32; 9],
     pub offset: [f32; 3],
 }
@@ -261,6 +308,146 @@ void main() {
     vec3 yuv = vec3(texture(u_y, uv).r, texture(u_uv, uv).rg) - u_offset;
     frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
 }";
+
+// P010: 16-bit normalised samples hold the 10-bit code times 64, so
+// `u_sample_scale` (65535 / 65472) turns them into code / 1023 before the
+// usual matrix. The result stays in the stream's own (PQ) encoding: R'G'B',
+// written to a 10-bit target, not converted to light. Decoder images can be
+// larger than the picture: `u_scale` keeps the sampling inside it.
+const P010_FRAGMENT_BODY: &str = "
+precision highp sampler2D;
+uniform sampler2D u_y;
+uniform sampler2D u_uv;
+uniform mat3 u_matrix;
+uniform vec3 u_offset;
+uniform vec2 u_scale;
+uniform float u_sample_scale;
+in vec2 v_uv;
+out vec4 frag_color;
+void main() {
+    vec2 uv = v_uv * u_scale;
+    vec3 yuv = vec3(texture(u_y, uv).r, texture(u_uv, uv).rg) * u_sample_scale - u_offset;
+    frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
+}";
+
+// PQ (SMPTE ST 2084) R'G'B' in BT.2020, as the 10-bit pass writes it, to
+// SDR for the window: PQ to light, BT.2020 to BT.709 primaries, the
+// brightest channel rolled off with the BT.2390 EETF (in PQ, from the
+// source's peak to SDR white), then the sRGB curve. `u_white` is the light
+// level that becomes SDR white (BT.2408's 203 cd/m² graphics white).
+const TONE_MAP_FRAGMENT_BODY: &str = "
+precision highp sampler2D;
+uniform sampler2D u_hdr;
+uniform float u_source_pq;
+uniform float u_white;
+uniform float u_white_pq;
+in vec2 v_uv;
+out vec4 frag_color;
+const float M1 = 0.1593017578125;
+const float M2 = 78.84375;
+const float C1 = 0.8359375;
+const float C2 = 18.8515625;
+const float C3 = 18.6875;
+vec3 pq_to_light(vec3 e) {
+    vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / M2));
+    return 10000.0 * pow(max(p - C1, 0.0) / (C2 - C3 * p), vec3(1.0 / M1));
+}
+float light_to_pq(float l) {
+    float y = pow(clamp(l / 10000.0, 0.0, 1.0), M1);
+    return pow((C1 + C2 * y) / (1.0 + C3 * y), M2);
+}
+float eetf(float e) {
+    float e1 = min(e / u_source_pq, 1.0);
+    float top = u_white_pq / u_source_pq;
+    float knee = max(1.5 * top - 0.5, 0.0);
+    if (e1 <= knee) {
+        return e;
+    }
+    float t = (e1 - knee) / (1.0 - knee);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (-2.0 * t3 + 3.0 * t2) * top;
+    return e2 * u_source_pq;
+}
+vec3 srgb(vec3 l) {
+    return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), l));
+}
+void main() {
+    const mat3 BT2020_TO_BT709 = mat3(
+        1.6605, -0.1246, -0.0182,
+        -0.5876, 1.1329, -0.1006,
+        -0.0728, -0.0083, 1.1187);
+    vec3 light = max(BT2020_TO_BT709 * pq_to_light(texture(u_hdr, v_uv).rgb), 0.0);
+    float peak = max(max(light.r, light.g), light.b);
+    if (peak > 0.0 && u_source_pq > u_white_pq) {
+        float mapped = pq_to_light(vec3(eetf(light_to_pq(peak)))).r;
+        light *= mapped / peak;
+    }
+    frag_color = vec4(srgb(clamp(light / u_white, 0.0, 1.0)), 1.0);
+}";
+
+/// The light level SDR white stands for when HDR video is shown in SDR
+/// (BT.2408 graphics white), in cd/m².
+pub const SDR_WHITE_NITS: f32 = 203.0;
+
+/// The PQ (SMPTE ST 2084) signal for `nits` cd/m².
+pub fn pq_from_nits(nits: f32) -> f32 {
+    const M1: f64 = 0.1593017578125;
+    const M2: f64 = 78.84375;
+    const C1: f64 = 0.8359375;
+    const C2: f64 = 18.8515625;
+    const C3: f64 = 18.6875;
+    let y = (f64::from(nits) / 10000.0).clamp(0.0, 1.0).powf(M1);
+    ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2) as f32
+}
+
+/// How a picture fills a window, as the stream view's video scale setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoScale {
+    /// Whole, centred, with bars.
+    #[default]
+    Fit,
+    /// Covers the window, centred, its edges cut off.
+    Fill,
+    /// Covers the window exactly, its aspect ratio changed.
+    Stretch,
+}
+
+impl VideoScale {
+    /// The stream view's `video-scale` value (0 fit, 1 fill, 2 stretch).
+    pub fn from_setting(value: i32) -> Self {
+        match value {
+            1 => Self::Fill,
+            2 => Self::Stretch,
+            _ => Self::Fit,
+        }
+    }
+}
+
+/// Where a `picture`-sized image goes in a `window`, centred:
+/// `(x, y, width, height)` from the window's top-left corner. With
+/// [`VideoScale::Fill`] it can start before the window and end past it.
+pub fn place_picture(picture: (u32, u32), window: (u32, u32), scale: VideoScale) -> (GLint, GLint, GLint, GLint) {
+    let (ww, wh) = (i64::from(window.0), i64::from(window.1));
+    if picture.0 == 0 || picture.1 == 0 {
+        // No picture size to keep: the whole window.
+        return (0, 0, ww as GLint, wh as GLint);
+    }
+    let (pw, ph) = (i64::from(picture.0), i64::from(picture.1));
+    // Is the picture at least as wide as the window, by aspect ratio
+    // (cross-multiplied, so exact)?
+    let wider = pw * wh >= ph * ww;
+    let (w, h) = match scale {
+        VideoScale::Stretch => (ww, wh),
+        VideoScale::Fit if wider => (ww, (ww * ph / pw).min(wh)),
+        VideoScale::Fit => ((wh * pw / ph).min(ww), wh),
+        VideoScale::Fill if wider => ((wh * pw / ph).max(ww), wh),
+        VideoScale::Fill => (ww, (ww * ph / pw).max(wh)),
+    };
+    // Rounded down, as the stream view does with whole pixels.
+    let start = |outer: i64, inner: i64| (outer - inner).div_euclid(2);
+    (start(ww, w) as GLint, start(wh, h) as GLint, w as GLint, h as GLint)
+}
 
 /// Whether the context lists `name` (indexed strings on OpenGL 3 and
 /// OpenGL ES 3, the single string otherwise).
@@ -330,11 +517,48 @@ struct Objects {
     planes: [GLuint; 3],
     /// The size the plane textures are allocated for.
     planes_size: (u32, u32),
+    /// The pixel buffer the planes are uploaded through (0: none yet, or
+    /// the context can't map buffers).
+    unpack: GLuint,
+    /// Whether uploading through `unpack` failed once: client memory from
+    /// then on.
+    unpack_failed: bool,
     fbo: GLuint,
     target: GLuint,
     size: (u32, u32),
     /// The NV12 program and textures, made for the first NV12 picture.
     nv12: Option<Nv12Objects>,
+    /// The 10-bit program, planes and target, made for the first P010
+    /// picture.
+    p010: Option<P010Objects>,
+    /// The PQ-to-SDR program, made for the first 10-bit picture shown in
+    /// SDR.
+    tone_map: Option<ToneMapObjects>,
+}
+
+#[derive(Default)]
+struct ToneMapObjects {
+    program: GLuint,
+    u_source_pq: GLint,
+    u_white: GLint,
+    u_white_pq: GLint,
+}
+
+#[derive(Default)]
+struct P010Objects {
+    program: GLuint,
+    u_matrix: GLint,
+    u_offset: GLint,
+    u_scale: GLint,
+    /// Luma (`R16`), chroma (`RG16`), uploaded.
+    planes: [GLuint; 2],
+    /// Luma, chroma; their storage comes from a decoder's EGL images.
+    images: [GLuint; 2],
+    planes_size: (u32, u32),
+    /// The 10-bit (`RGB10_A2`) target and its framebuffer.
+    fbo: GLuint,
+    target: GLuint,
+    size: (u32, u32),
 }
 
 #[derive(Default)]
@@ -354,6 +578,9 @@ pub struct YuvPass {
     /// The context's `GL_VERSION`.
     pub version: String,
     objects: Option<Objects>,
+    /// 16-bit normalised textures (`R16`, `RG16`): core in OpenGL 3,
+    /// `GL_EXT_texture_norm16` in OpenGL ES.
+    norm16: bool,
 }
 
 impl YuvPass {
@@ -379,6 +606,384 @@ impl YuvPass {
     pub fn draws_egl_images(&self) -> bool {
         self.gl.glEGLImageTargetTexture2DOES.is_some()
     }
+
+    /// The context can draw 10-bit pictures ([`Self::draw_p010`]).
+    pub fn draws_ten_bit(&self) -> bool {
+        self.norm16
+    }
+
+    /// Converts a 10-bit picture into the pass's 10-bit (`RGB10_A2`) target
+    /// texture, a different one from [`Self::draw`]'s; returns it and
+    /// whether it was (re)allocated. The values stay in the picture's own
+    /// encoding (PQ for HDR10). The context must be current.
+    pub fn draw_p010(&mut self, planes: &P010Planes<'_>) -> Result<(GLuint, bool), String> {
+        if !self.norm16 {
+            return Err("the context has no 16-bit textures (GL_EXT_texture_norm16)".into());
+        }
+        let (w, h) = (planes.width as usize, planes.height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        if w == 0 || h == 0 || planes.y.len() < w * h || planes.uv.len() < 2 * cw * ch {
+            return Err(format!("short P010 planes for a {w}x{h} picture"));
+        }
+        // SAFETY: the context is current; every pointer passed below is
+        // either null, an offset into the bound pixel buffer, or into the
+        // slices checked above.
+        unsafe {
+            let gl = &self.gl;
+            for _ in 0..16 {
+                if (gl.glGetError)() == GL_NO_ERROR {
+                    break;
+                }
+            }
+            let saved = SavedState::save(gl);
+            let result = self.draw_p010_saved(planes);
+            saved.restore(&self.gl);
+            result
+        }
+    }
+
+    /// Converts a 10-bit HDR10 (PQ, BT.2020) picture for an SDR window:
+    /// [`Self::draw_p010`], then tone-mapped into the RGBA target
+    /// [`Self::draw`] uses; returns like it. `source_peak_nits` is the
+    /// brightest the content gets (its mastering peak or MaxCLL; 1000 when
+    /// unknown): brighter than [`SDR_WHITE_NITS`] rolls off toward white.
+    pub fn draw_p010_sdr(&mut self, planes: &P010Planes<'_>, source_peak_nits: f32) -> Result<(GLuint, bool), String> {
+        let (hdr, _) = self.draw_p010(planes)?;
+        // SAFETY: the context is current; `hdr` is the pass's own 10-bit
+        // target, just drawn.
+        unsafe {
+            let gl = &self.gl;
+            let saved = SavedState::save(gl);
+            let result = self.tone_map_saved(hdr, (planes.width, planes.height), source_peak_nits);
+            saved.restore(&self.gl);
+            result
+        }
+    }
+
+    unsafe fn tone_map_saved(
+        &mut self,
+        hdr: GLuint,
+        size: (u32, u32),
+        source_peak_nits: f32,
+    ) -> Result<(GLuint, bool), String> {
+        unsafe {
+            let (gl, Some(o)) = (&self.gl, self.objects.as_mut()) else {
+                return Err("no GL objects".into());
+            };
+            if o.tone_map.is_none() {
+                o.tone_map = Some(create_tone_map_objects(gl, self.header)?);
+            }
+            let resized = resize_target(gl, o, size)?;
+            let Some(t) = o.tone_map.as_ref() else {
+                return Err("no tone-mapping objects".into());
+            };
+            (gl.glActiveTexture)(GL_TEXTURE0);
+            if let Some(bind_sampler) = gl.glBindSampler {
+                bind_sampler(0, 0);
+            }
+            (gl.glBindTexture)(GL_TEXTURE_2D, hdr);
+            (gl.glBindFramebuffer)(GL_FRAMEBUFFER, o.fbo);
+            (gl.glViewport)(0, 0, size.0 as GLsizei, size.1 as GLsizei);
+            for cap in DISABLED_CAPS {
+                (gl.glDisable)(cap);
+            }
+            (gl.glColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.glUseProgram)(t.program);
+            let peak = if source_peak_nits.is_finite() && source_peak_nits > 0.0 {
+                source_peak_nits
+            } else {
+                1000.0
+            };
+            (gl.glUniform1f)(t.u_source_pq, pq_from_nits(peak));
+            (gl.glUniform1f)(t.u_white, SDR_WHITE_NITS);
+            (gl.glUniform1f)(t.u_white_pq, pq_from_nits(SDR_WHITE_NITS));
+            (gl.glBindVertexArray)(o.vao);
+            (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+            match (gl.glGetError)() {
+                GL_NO_ERROR => Ok((o.target, resized)),
+                e => Err(format!("GL error {e:#x} tone-mapping the 10-bit video")),
+            }
+        }
+    }
+
+    /// Copies the last [`Self::draw_p010`] picture into framebuffer 0 of a
+    /// `window`-sized surface, placed as `scale` says with black around it,
+    /// the picture's top towards the window's top. The context must be
+    /// current and framebuffer 0 the window's.
+    pub fn present_ten_bit(&self, window: (u32, u32), scale: VideoScale) -> Result<(), String> {
+        let Some(p) = self.objects.as_ref().and_then(|o| o.p010.as_ref()) else {
+            return Err("no 10-bit picture drawn".into());
+        };
+        let (x, y, w, h) = place_picture(p.size, window, scale);
+        let gl = &self.gl;
+        // SAFETY: the context is current; `p.fbo` is the pass's complete
+        // 10-bit framebuffer.
+        unsafe {
+            let saved = SavedState::save(gl);
+            (gl.glBindFramebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            (gl.glViewport)(0, 0, window.0 as GLsizei, window.1 as GLsizei);
+            for cap in DISABLED_CAPS {
+                (gl.glDisable)(cap);
+            }
+            (gl.glColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            // PQ code 0 is black.
+            (gl.glClearColor)(0.0, 0.0, 0.0, 1.0);
+            (gl.glClear)(GL_COLOR_BUFFER_BIT);
+            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, p.fbo);
+            // The picture's row 0 is its top; framebuffer 0's row 0 is the
+            // bottom: the destination rows are flipped.
+            let top = window.1 as GLint - y;
+            (gl.glBlitFramebuffer)(
+                0,
+                0,
+                p.size.0 as GLint,
+                p.size.1 as GLint,
+                x,
+                top,
+                x + w,
+                top - h,
+                GL_COLOR_BUFFER_BIT,
+                GL_LINEAR as GLenum,
+            );
+            let error = (gl.glGetError)();
+            saved.restore(gl);
+            match error {
+                GL_NO_ERROR => Ok(()),
+                e => Err(format!("GL error {e:#x} showing the 10-bit video")),
+            }
+        }
+    }
+
+    /// The framebuffer holding the converted 10-bit picture (for tests
+    /// reading it back).
+    pub fn ten_bit_framebuffer(&self) -> Option<GLuint> {
+        self.objects.as_ref()?.p010.as_ref().map(|p| p.fbo)
+    }
+
+    unsafe fn draw_p010_saved(&mut self, planes: &P010Planes<'_>) -> Result<(GLuint, bool), String> {
+        unsafe {
+            if self.objects.is_none() {
+                self.objects = Some(create_objects(&self.gl, self.header)?);
+            }
+            let (gl, Some(o)) = (&self.gl, self.objects.as_mut()) else {
+                return Err("no GL objects".into());
+            };
+            if o.p010.is_none() {
+                o.p010 = Some(create_p010_objects(gl, self.header)?);
+            }
+            let size = (planes.width, planes.height);
+            let (w, h) = (size.0 as GLsizei, size.1 as GLsizei);
+            let (cw, ch) = (size.0.div_ceil(2) as GLsizei, size.1.div_ceil(2) as GLsizei);
+            for (name, value) in [
+                (GL_UNPACK_ALIGNMENT, 2),
+                (GL_UNPACK_ROW_LENGTH, 0),
+                (GL_UNPACK_SKIP_ROWS, 0),
+                (GL_UNPACK_SKIP_PIXELS, 0),
+            ] {
+                (gl.glPixelStorei)(name, value);
+            }
+            let Some(p) = o.p010.as_mut() else {
+                return Err("no P010 objects".into());
+            };
+            let resized = resize_p010_target(gl, p, size)?;
+            let formats = [(GL_R16, GL_RED, w, h), (GL_RG16, GL_RG, cw, ch)];
+            if p.planes_size != size {
+                for (i, (internal, format, pw, ph)) in formats.into_iter().enumerate() {
+                    (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
+                    (gl.glBindTexture)(GL_TEXTURE_2D, p.planes[i]);
+                    (gl.glTexImage2D)(
+                        GL_TEXTURE_2D,
+                        0,
+                        internal,
+                        pw,
+                        ph,
+                        0,
+                        format,
+                        GL_UNSIGNED_SHORT,
+                        ptr::null(),
+                    );
+                }
+                p.planes_size = size;
+            }
+            let bytes = |plane: &[u16], len: usize| std::slice::from_raw_parts(plane.as_ptr().cast::<u8>(), len * 2);
+            let data = [
+                bytes(planes.y, w as usize * h as usize),
+                bytes(planes.uv, 2 * cw as usize * ch as usize),
+            ];
+            let offsets = upload_buffer(gl, &mut o.unpack, &mut o.unpack_failed, &data);
+            if offsets.is_none() {
+                (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+            }
+            let Some(p) = o.p010.as_ref() else {
+                return Err("no P010 objects".into());
+            };
+            for (i, (_, format, pw, ph)) in formats.into_iter().enumerate() {
+                (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
+                if let Some(bind_sampler) = gl.glBindSampler {
+                    bind_sampler(i as GLuint, 0);
+                }
+                (gl.glBindTexture)(GL_TEXTURE_2D, p.planes[i]);
+                let source = match &offsets {
+                    Some(offsets) => offsets[i] as *const c_void,
+                    None => data[i].as_ptr().cast(),
+                };
+                (gl.glTexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, pw, ph, format, GL_UNSIGNED_SHORT, source);
+            }
+            if offsets.is_some() {
+                (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+            }
+            run_p010(gl, o.vao, p, p.planes, (planes.matrix, planes.offset, [1.0, 1.0]), size)?;
+            Ok((p.target, resized))
+        }
+    }
+
+    /// [`Self::draw_p010`] for a picture in a decoder's GPU memory: luma
+    /// (`R16`) and interleaved chroma (`GR1616`) EGL images of P010 planes.
+    /// The images are only read.
+    pub fn draw_p010_images(&mut self, picture: &Nv12Images) -> Result<(GLuint, bool), String> {
+        if !self.norm16 {
+            return Err("the context has no 16-bit textures (GL_EXT_texture_norm16)".into());
+        }
+        if picture.width == 0 || picture.height == 0 || picture.images.iter().any(|i| i.is_null()) {
+            return Err("an empty 10-bit picture".into());
+        }
+        let Some(bind_image) = self.gl.glEGLImageTargetTexture2DOES else {
+            return Err("the context cannot make textures from EGL images (GL_OES_EGL_image)".into());
+        };
+        // SAFETY: the context is current; the images are live EGL images of
+        // its display (the caller keeps them until this returns).
+        unsafe {
+            let gl = &self.gl;
+            for _ in 0..16 {
+                if (gl.glGetError)() == GL_NO_ERROR {
+                    break;
+                }
+            }
+            let saved = SavedState::save(gl);
+            let result = self.draw_p010_images_saved(picture, bind_image);
+            saved.restore(&self.gl);
+            result
+        }
+    }
+
+    unsafe fn draw_p010_images_saved(
+        &mut self,
+        picture: &Nv12Images,
+        bind_image: unsafe extern "system" fn(GLenum, *mut c_void),
+    ) -> Result<(GLuint, bool), String> {
+        unsafe {
+            if self.objects.is_none() {
+                self.objects = Some(create_objects(&self.gl, self.header)?);
+            }
+            let (gl, Some(o)) = (&self.gl, self.objects.as_mut()) else {
+                return Err("no GL objects".into());
+            };
+            if o.p010.is_none() {
+                o.p010 = Some(create_p010_objects(gl, self.header)?);
+            }
+            let Some(p) = o.p010.as_mut() else {
+                return Err("no P010 objects".into());
+            };
+            let size = (picture.width, picture.height);
+            let resized = resize_p010_target(gl, p, size)?;
+            for (i, image) in picture.images.into_iter().enumerate() {
+                (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
+                (gl.glBindTexture)(GL_TEXTURE_2D, p.images[i]);
+                bind_image(GL_TEXTURE_2D, image);
+            }
+            let error = (gl.glGetError)();
+            if error != GL_NO_ERROR {
+                return Err(format!("GL error {error:#x} binding the 10-bit picture's EGL images"));
+            }
+            run_p010(
+                gl,
+                o.vao,
+                p,
+                p.images,
+                (picture.matrix, picture.offset, picture.scale),
+                size,
+            )?;
+            Ok((p.target, resized))
+        }
+    }
+
+    /// [`Self::draw_p010_sdr`] for [`Self::draw_p010_images`]' pictures.
+    pub fn draw_p010_images_sdr(
+        &mut self,
+        picture: &Nv12Images,
+        source_peak_nits: f32,
+    ) -> Result<(GLuint, bool), String> {
+        let (hdr, _) = self.draw_p010_images(picture)?;
+        // SAFETY: as in `draw_p010_sdr`.
+        unsafe {
+            let gl = &self.gl;
+            let saved = SavedState::save(gl);
+            let result = self.tone_map_saved(hdr, (picture.width, picture.height), source_peak_nits);
+            saved.restore(&self.gl);
+            result
+        }
+    }
+}
+
+/// (Re)allocates the 10-bit target for a `size` picture; whether it did.
+unsafe fn resize_p010_target(gl: &Gl, p: &mut P010Objects, size: (u32, u32)) -> Result<bool, String> {
+    if p.size == size {
+        return Ok(false);
+    }
+    // SAFETY: the context is current; the pass's own objects.
+    unsafe {
+        allocate_target(
+            gl,
+            p.fbo,
+            p.target,
+            GL_RGB10_A2,
+            GL_RGBA,
+            GL_UNSIGNED_INT_2_10_10_10_REV,
+            size,
+        )?;
+    }
+    p.size = size;
+    Ok(true)
+}
+
+/// Draws `textures` (luma, chroma) with the P010 program into the 10-bit
+/// target; `conversion` is the matrix, offset and sampling scale.
+unsafe fn run_p010(
+    gl: &Gl,
+    vao: GLuint,
+    p: &P010Objects,
+    textures: [GLuint; 2],
+    (matrix, offset, scale): ([f32; 9], [f32; 3], [f32; 2]),
+    size: (u32, u32),
+) -> Result<(), String> {
+    // SAFETY: the context is current; the pass's own objects.
+    unsafe {
+        for (i, texture) in textures.into_iter().enumerate() {
+            (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
+            if let Some(bind_sampler) = gl.glBindSampler {
+                bind_sampler(i as GLuint, 0);
+            }
+            (gl.glBindTexture)(GL_TEXTURE_2D, texture);
+        }
+        (gl.glBindFramebuffer)(GL_FRAMEBUFFER, p.fbo);
+        (gl.glViewport)(0, 0, size.0 as GLsizei, size.1 as GLsizei);
+        for cap in DISABLED_CAPS {
+            (gl.glDisable)(cap);
+        }
+        (gl.glColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        (gl.glUseProgram)(p.program);
+        (gl.glUniformMatrix3fv)(p.u_matrix, 1, GL_FALSE, matrix.as_ptr());
+        let [y, u, v] = offset;
+        (gl.glUniform3f)(p.u_offset, y, u, v);
+        let [sx, sy] = scale;
+        (gl.glUniform2f)(p.u_scale, sx, sy);
+        (gl.glBindVertexArray)(vao);
+        (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+        match (gl.glGetError)() {
+            GL_NO_ERROR => Ok(()),
+            e => Err(format!("GL error {e:#x} drawing the 10-bit video")),
+        }
+    }
 }
 
 impl YuvPass {
@@ -402,11 +1007,17 @@ impl YuvPass {
         if gl.glEGLImageTargetTexture2DOES.is_some() && !unsafe { has_gl_extension(&gl, "GL_OES_EGL_image") } {
             gl.glEGLImageTargetTexture2DOES = None;
         }
+        let norm16 = match parse_version(&version) {
+            Some((false, ..)) => true,
+            // SAFETY: the context is current.
+            _ => unsafe { has_gl_extension(&gl, "GL_EXT_texture_norm16") },
+        };
         Ok(Self {
             gl,
             header,
             version,
             objects: None,
+            norm16,
         })
     }
 
@@ -475,27 +1086,33 @@ impl YuvPass {
                 }
                 o.planes_size = size;
             }
-            for (i, ((pw, ph), data)) in [(w, h), (cw, ch), (cw, ch)]
-                .into_iter()
-                .zip([planes.y, planes.u, planes.v])
-                .enumerate()
-            {
+            let sizes = [(w, h), (cw, ch), (cw, ch)];
+            let data = [planes.y, planes.u, planes.v];
+            // Through a pixel buffer, the driver copies the planes to the GPU
+            // on its own time; from client memory it must copy them before
+            // returning, waiting for the previous draw if it still reads the
+            // textures.
+            let lens = sizes.map(|(pw, ph)| pw as usize * ph as usize);
+            let exact = [0, 1, 2].map(|i| &data[i][..lens[i]]);
+            let offsets = upload_buffer(gl, &mut o.unpack, &mut o.unpack_failed, &exact);
+            if offsets.is_none() {
+                (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+            }
+            for (i, ((pw, ph), plane)) in sizes.into_iter().zip(data).enumerate() {
                 (gl.glActiveTexture)(GL_TEXTURE0 + i as GLenum);
                 if let Some(bind_sampler) = gl.glBindSampler {
                     bind_sampler(i as GLuint, 0);
                 }
                 (gl.glBindTexture)(GL_TEXTURE_2D, o.planes[i]);
-                (gl.glTexSubImage2D)(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    pw,
-                    ph,
-                    GL_RED,
-                    GL_UNSIGNED_BYTE,
-                    data.as_ptr().cast(),
-                );
+                let source = match &offsets {
+                    // An offset into the bound pixel buffer.
+                    Some(offsets) => offsets[i] as *const c_void,
+                    None => plane.as_ptr().cast(),
+                };
+                (gl.glTexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, pw, ph, GL_RED, GL_UNSIGNED_BYTE, source);
+            }
+            if offsets.is_some() {
+                (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, 0);
             }
             (gl.glBindFramebuffer)(GL_FRAMEBUFFER, o.fbo);
             (gl.glViewport)(0, 0, w, h);
@@ -620,6 +1237,15 @@ impl YuvPass {
             (gl.glDeleteTextures)(3, o.planes.as_ptr());
             (gl.glDeleteTextures)(1, &o.target);
             (gl.glDeleteFramebuffers)(1, &o.fbo);
+            if o.unpack != 0 {
+                (gl.glDeleteBuffers)(1, &o.unpack);
+            }
+            if let Some(p) = &o.p010 {
+                delete_p010_objects(gl, p);
+            }
+            if let Some(t) = &o.tone_map {
+                (gl.glDeleteProgram)(t.program);
+            }
             if let Some(n) = o.nv12 {
                 (gl.glDeleteProgram)(n.program);
                 (gl.glDeleteTextures)(2, n.textures.as_ptr());
@@ -628,35 +1254,104 @@ impl YuvPass {
     }
 }
 
+/// Copies the planes into the pass's pixel buffer (`unpack`, made on first
+/// use) and leaves it bound to `GL_PIXEL_UNPACK_BUFFER`; each plane's offset
+/// in it. `None` (nothing bound, or the buffer unbound by the caller) when
+/// the context can't map buffers or mapping failed (`failed` is then set
+/// for good): the caller uploads from client memory.
+unsafe fn upload_buffer(gl: &Gl, unpack: &mut GLuint, failed: &mut bool, data: &[&[u8]]) -> Option<Vec<usize>> {
+    let (Some(map), Some(unmap)) = (gl.glMapBufferRange, gl.glUnmapBuffer) else {
+        return None;
+    };
+    if *failed {
+        return None;
+    }
+    let offsets: Vec<usize> = data
+        .iter()
+        .scan(0, |at, plane| {
+            let offset = *at;
+            *at += plane.len();
+            Some(offset)
+        })
+        .collect();
+    let total: usize = data.iter().map(|plane| plane.len()).sum();
+    unsafe {
+        if *unpack == 0 {
+            (gl.glGenBuffers)(1, unpack);
+        }
+        (gl.glBindBuffer)(GL_PIXEL_UNPACK_BUFFER, *unpack);
+        // New storage each picture: the driver keeps the old one until the
+        // GPU has copied out of it, so the copy below never waits for that.
+        (gl.glBufferData)(GL_PIXEL_UNPACK_BUFFER, total as GLsizeiptr, ptr::null(), GL_STREAM_DRAW);
+        let mapped = map(
+            GL_PIXEL_UNPACK_BUFFER,
+            0,
+            total as GLsizeiptr,
+            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT,
+        );
+        if mapped.is_null() {
+            *failed = true;
+            log::warn!("could not map a pixel buffer for the video planes: uploading from client memory");
+            return None;
+        }
+        // SAFETY: the mapping is `total` writable bytes, the planes' sum.
+        let dst = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), total);
+        for (plane, &offset) in data.iter().zip(&offsets) {
+            dst[offset..offset + plane.len()].copy_from_slice(plane);
+        }
+        if unmap(GL_PIXEL_UNPACK_BUFFER) == GL_FALSE {
+            // The storage was lost while mapped (rare: a mode switch). Client
+            // memory for this picture; the next one tries again.
+            return None;
+        }
+    }
+    Some(offsets)
+}
+
 /// (Re)allocates the RGBA target for `size`; whether it was. The caller's
 /// saved state puts the bindings back.
 unsafe fn resize_target(gl: &Gl, o: &mut Objects, size: (u32, u32)) -> Result<bool, String> {
     if o.size == size {
         return Ok(false);
     }
+    unsafe { allocate_target(gl, o.fbo, o.target, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, size)? };
+    o.size = size;
+    Ok(true)
+}
+
+/// Gives `target` storage of `size` in `internal` format and attaches it to
+/// `fbo`. The caller's saved state puts the bindings back.
+unsafe fn allocate_target(
+    gl: &Gl,
+    fbo: GLuint,
+    target: GLuint,
+    internal: GLint,
+    format: GLenum,
+    kind: GLenum,
+    size: (u32, u32),
+) -> Result<(), String> {
     unsafe {
         (gl.glActiveTexture)(GL_TEXTURE0);
-        (gl.glBindTexture)(GL_TEXTURE_2D, o.target);
+        (gl.glBindTexture)(GL_TEXTURE_2D, target);
         (gl.glTexImage2D)(
             GL_TEXTURE_2D,
             0,
-            GL_RGBA8,
+            internal,
             size.0 as GLsizei,
             size.1 as GLsizei,
             0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
+            format,
+            kind,
             ptr::null(),
         );
-        (gl.glBindFramebuffer)(GL_FRAMEBUFFER, o.fbo);
-        (gl.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, o.target, 0);
+        (gl.glBindFramebuffer)(GL_FRAMEBUFFER, fbo);
+        (gl.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
         let status = (gl.glCheckFramebufferStatus)(GL_FRAMEBUFFER);
         if status != GL_FRAMEBUFFER_COMPLETE {
             return Err(format!("video framebuffer incomplete ({status:#x})"));
         }
     }
-    o.size = size;
-    Ok(true)
+    Ok(())
 }
 
 const DISABLED_CAPS: [GLenum; 5] = [GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE];
@@ -758,6 +1453,75 @@ unsafe fn create_nv12_objects(gl: &Gl, header: &str) -> Result<Nv12Objects, Stri
                 Err(format!("GL error {e:#x} setting up the NV12 video pass"))
             }
         }
+    }
+}
+
+/// The 10-bit program, its plane textures, target and framebuffer; the
+/// bindings it changes are restored by the caller's saved state.
+unsafe fn create_p010_objects(gl: &Gl, header: &str) -> Result<P010Objects, String> {
+    unsafe {
+        let program = link(gl, header, P010_FRAGMENT_BODY)?;
+        let mut p = P010Objects {
+            program,
+            u_matrix: (gl.glGetUniformLocation)(program, c"u_matrix".as_ptr()),
+            u_offset: (gl.glGetUniformLocation)(program, c"u_offset".as_ptr()),
+            u_scale: (gl.glGetUniformLocation)(program, c"u_scale".as_ptr()),
+            ..P010Objects::default()
+        };
+        (gl.glUseProgram)(program);
+        for (unit, name) in [c"u_y", c"u_uv"].into_iter().enumerate() {
+            (gl.glUniform1i)((gl.glGetUniformLocation)(program, name.as_ptr()), unit as GLint);
+        }
+        let sample_scale = (gl.glGetUniformLocation)(program, c"u_sample_scale".as_ptr());
+        (gl.glUniform1f)(sample_scale, 65535.0 / 65472.0);
+        (gl.glGenTextures)(2, p.planes.as_mut_ptr());
+        (gl.glGenTextures)(2, p.images.as_mut_ptr());
+        (gl.glGenTextures)(1, &mut p.target);
+        (gl.glActiveTexture)(GL_TEXTURE0);
+        for texture in p.planes.into_iter().chain(p.images).chain([p.target]) {
+            (gl.glBindTexture)(GL_TEXTURE_2D, texture);
+            set_texture_parameters(gl);
+        }
+        (gl.glGenFramebuffers)(1, &mut p.fbo);
+        match (gl.glGetError)() {
+            GL_NO_ERROR => Ok(p),
+            e => {
+                delete_p010_objects(gl, &p);
+                Err(format!("GL error {e:#x} setting up the 10-bit video pass"))
+            }
+        }
+    }
+}
+
+/// The PQ-to-SDR program; it samples texture unit 0.
+unsafe fn create_tone_map_objects(gl: &Gl, header: &str) -> Result<ToneMapObjects, String> {
+    unsafe {
+        let program = link(gl, header, TONE_MAP_FRAGMENT_BODY)?;
+        let t = ToneMapObjects {
+            program,
+            u_source_pq: (gl.glGetUniformLocation)(program, c"u_source_pq".as_ptr()),
+            u_white: (gl.glGetUniformLocation)(program, c"u_white".as_ptr()),
+            u_white_pq: (gl.glGetUniformLocation)(program, c"u_white_pq".as_ptr()),
+        };
+        (gl.glUseProgram)(program);
+        (gl.glUniform1i)((gl.glGetUniformLocation)(program, c"u_hdr".as_ptr()), 0);
+        match (gl.glGetError)() {
+            GL_NO_ERROR => Ok(t),
+            e => {
+                (gl.glDeleteProgram)(program);
+                Err(format!("GL error {e:#x} setting up the HDR-to-SDR pass"))
+            }
+        }
+    }
+}
+
+unsafe fn delete_p010_objects(gl: &Gl, p: &P010Objects) {
+    unsafe {
+        (gl.glDeleteProgram)(p.program);
+        (gl.glDeleteTextures)(2, p.planes.as_ptr());
+        (gl.glDeleteTextures)(2, p.images.as_ptr());
+        (gl.glDeleteTextures)(1, &p.target);
+        (gl.glDeleteFramebuffers)(1, &p.fbo);
     }
 }
 
@@ -1135,6 +1899,13 @@ mod gl_tests {
                 assert_eq!(px[3], 255);
             }
         }
+        // Every context the pass accepts (OpenGL 3.2+, OpenGL ES 3.0+) maps
+        // buffers: the pictures above went through the pixel buffer.
+        let o = pass.objects.as_ref().unwrap();
+        assert!(
+            o.unpack != 0 && !o.unpack_failed,
+            "{label}: planes uploaded through a pixel buffer"
+        );
         // Row 0 of the planes is row 0 of the target (top-left origin).
         let mut y = vec![16u8; w * h];
         y[..w].fill(235);
@@ -1293,6 +2064,384 @@ mod gl_tests {
         }
     }
 
+    /// Draws a 10-bit picture from EGL images (16-bit GL textures here, as no
+    /// DMA-BUF exists in the test) larger than the picture, as a decoder's
+    /// P010 buffers are, and checks it against the reference conversion.
+    fn check_p010_images(egl: &Egl, context: *mut c_void, label: &str) {
+        const EGL_EXTENSIONS: i32 = 0x3055;
+        const EGL_GL_TEXTURE_2D_KHR: u32 = 0x30B1;
+        const GL_RG: GLenum = 0x8227;
+        let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
+        let extensions = unsafe { (egl.query_string)(egl.display, EGL_EXTENSIONS) };
+        let has_images = !extensions.is_null()
+            && unsafe { CStr::from_ptr(extensions) }
+                .to_string_lossy()
+                .split_whitespace()
+                .any(|e| e == "EGL_KHR_gl_texture_2D_image");
+        let mut pass = YuvPass::new(&get).unwrap_or_else(|e| panic!("{label}: {e}"));
+        if !has_images || !pass.draws_egl_images() || !pass.draws_ten_bit() {
+            eprintln!("{label}: no 16-bit EGL images from GL textures here, 10-bit image pass not checked");
+            return;
+        }
+        let create_image: CreateImage = unsafe { std::mem::transmute(get(c"eglCreateImageKHR")) };
+        let destroy_image: DestroyImage = unsafe { std::mem::transmute(get(c"eglDestroyImageKHR")) };
+        let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let gl = Gl::load(&get).unwrap();
+
+        // Coded 40x24 (even, as decoder buffers are), shown 37x21.
+        let (cw, ch) = (40usize, 24usize);
+        let (w, h) = (37usize, 21usize);
+        let codes: Vec<u16> = (0..cw * ch).map(|i| 64 + ((i * 53) % 877) as u16).collect();
+        let y: Vec<u16> = codes.iter().map(|c| c << 6).collect();
+        let (cu, cv) = (300u16, 700u16);
+        let uv: Vec<u16> = [cu << 6, cv << 6].repeat((cw / 2) * (ch / 2));
+        let mut textures = [0; 2];
+        let images = unsafe {
+            (gl.glGenTextures)(2, textures.as_mut_ptr());
+            (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 2);
+            for (texture, (internal, format, (tw, th), data)) in textures
+                .into_iter()
+                .zip([(GL_R16, GL_RED, (cw, ch), &y), (GL_RG16, GL_RG, (cw / 2, ch / 2), &uv)])
+            {
+                (gl.glBindTexture)(GL_TEXTURE_2D, texture);
+                // Complete without mipmaps, as EGL images need.
+                (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                (gl.glTexImage2D)(
+                    GL_TEXTURE_2D,
+                    0,
+                    internal,
+                    tw as GLsizei,
+                    th as GLsizei,
+                    0,
+                    format,
+                    GL_UNSIGNED_SHORT,
+                    data.as_ptr().cast(),
+                );
+            }
+            (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 4);
+            (gl.glBindTexture)(GL_TEXTURE_2D, 0);
+            textures.map(|t| {
+                create_image(
+                    egl.display,
+                    context,
+                    EGL_GL_TEXTURE_2D_KHR,
+                    t as usize as *mut c_void,
+                    [0x3038].as_ptr(),
+                )
+            })
+        };
+        if images.iter().any(|i| i.is_null()) {
+            eprintln!("{label}: eglCreateImageKHR refused 16-bit GL textures, 10-bit image pass not checked");
+            unsafe { (gl.glDeleteTextures)(2, textures.as_ptr()) };
+            return;
+        }
+        let (matrix, offset) = hestia_media::Colorimetry::Bt2020Limited.gpu_conversion_at(10);
+        let picture = Nv12Images {
+            images,
+            width: w as u32,
+            height: h as u32,
+            scale: [w as f32 / cw as f32, h as f32 / ch as f32],
+            matrix,
+            offset,
+        };
+        let (target, resized) = pass
+            .draw_p010_images(&picture)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(target != 0 && resized, "{label}: 10-bit target allocated");
+        let mut out = vec![0u32; w * h];
+        unsafe {
+            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.ten_bit_framebuffer().unwrap());
+            read(
+                0,
+                0,
+                w as GLsizei,
+                h as GLsizei,
+                GL_RGBA,
+                GL_UNSIGNED_INT_2_10_10_10_REV,
+                out.as_mut_ptr().cast(),
+            );
+            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+        }
+        for (i, px) in out.iter().enumerate() {
+            // Pixel (x, y) of the picture is texel (x, y) of the luma image.
+            let luma = codes[(i / w) * cw + i % w];
+            let yuv = [
+                f32::from(luma) / 1023.0 - offset[0],
+                f32::from(cu) / 1023.0 - offset[1],
+                f32::from(cv) / 1023.0 - offset[2],
+            ];
+            for c in 0..3 {
+                let want = (matrix[c] * yuv[0] + matrix[3 + c] * yuv[1] + matrix[6 + c] * yuv[2]).clamp(0.0, 1.0);
+                let got = ((px >> (10 * c)) & 0x3ff) as f32;
+                assert!(
+                    (want * 1023.0 - got).abs() <= 1.0,
+                    "{label}: 10-bit image pixel {i} channel {c}: {got} vs {}",
+                    want * 1023.0
+                );
+            }
+        }
+        // The same size again: no reallocation; and the SDR tone map of it.
+        assert!(!pass.draw_p010_images(&picture).unwrap().1, "{label}: target kept");
+        let (sdr, _) = pass
+            .draw_p010_images_sdr(&picture, 1000.0)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(sdr != 0, "{label}: tone-mapped target");
+        pass.delete();
+        unsafe {
+            for image in images {
+                destroy_image(egl.display, image);
+            }
+            (gl.glDeleteTextures)(2, textures.as_ptr());
+        }
+    }
+
+    /// Draws P010 pictures and reads the 10-bit target back.
+    /// The tone map in f64, for comparing with the shader: a grey (equal
+    /// R'G'B') PQ signal `e` to its 8-bit sRGB level.
+    fn tone_map_reference(e: f64, source_peak: f64) -> f64 {
+        const M1: f64 = 0.1593017578125;
+        const M2: f64 = 78.84375;
+        const C1: f64 = 0.8359375;
+        const C2: f64 = 18.8515625;
+        const C3: f64 = 18.6875;
+        let light = |e: f64| {
+            let p = e.clamp(0.0, 1.0).powf(1.0 / M2);
+            10000.0 * ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)
+        };
+        let pq = |nits: f64| f64::from(pq_from_nits(nits as f32));
+        let white = f64::from(SDR_WHITE_NITS);
+        let (source, white_pq) = (pq(source_peak), pq(white));
+        let mut nits = light(e);
+        if nits > 0.0 && source > white_pq {
+            let e1 = (pq(nits) / source).min(1.0);
+            let top = white_pq / source;
+            let knee = (1.5 * top - 0.5).max(0.0);
+            if e1 > knee {
+                let t = (e1 - knee) / (1.0 - knee);
+                let e2 = (2.0 * t.powi(3) - 3.0 * t * t + 1.0) * knee
+                    + (t.powi(3) - 2.0 * t * t + t) * (1.0 - knee)
+                    + (-2.0 * t.powi(3) + 3.0 * t * t) * top;
+                nits = light(e2 * source);
+            }
+        }
+        let l = (nits / white).clamp(0.0, 1.0);
+        let srgb = if l <= 0.0031308 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        srgb * 255.0
+    }
+
+    #[test]
+    fn pictures_are_placed_as_the_video_scale_says() {
+        let fit = |p, w| place_picture(p, w, VideoScale::Fit);
+        assert_eq!(fit((3840, 2160), (1920, 1080)), (0, 0, 1920, 1080));
+        // 16:9 in 16:10: bars above and below.
+        assert_eq!(fit((1920, 1080), (2560, 1600)), (0, 80, 2560, 1440));
+        // 4:3 in 16:9: bars at the sides.
+        assert_eq!(fit((1440, 1080), (1920, 1080)), (240, 0, 1440, 1080));
+        assert_eq!(fit((0, 0), (800, 600)), (0, 0, 800, 600));
+        let fill = |p, w| place_picture(p, w, VideoScale::Fill);
+        // 16:9 in 16:10: the sides are cut off.
+        assert_eq!(fill((1920, 1080), (2560, 1600)), (-142, 0, 2844, 1600));
+        // 4:3 in 16:9: the top and bottom are cut off.
+        assert_eq!(fill((1440, 1080), (1920, 1080)), (0, -180, 1920, 1440));
+        assert_eq!(fill((3840, 2160), (1920, 1080)), (0, 0, 1920, 1080));
+        assert_eq!(
+            place_picture((1440, 1080), (1920, 1080), VideoScale::Stretch),
+            (0, 0, 1920, 1080)
+        );
+        assert_eq!(VideoScale::from_setting(0), VideoScale::Fit);
+        assert_eq!(VideoScale::from_setting(1), VideoScale::Fill);
+        assert_eq!(VideoScale::from_setting(2), VideoScale::Stretch);
+        assert_eq!(VideoScale::from_setting(7), VideoScale::Fit);
+    }
+
+    #[test]
+    fn tone_map_reference_keeps_its_ends() {
+        assert_eq!(tone_map_reference(0.0, 1000.0), 0.0);
+        // The source's peak becomes SDR white; nothing goes past it.
+        assert!((tone_map_reference(f64::from(pq_from_nits(1000.0)), 1000.0) - 255.0).abs() < 0.5);
+        assert!((tone_map_reference(1.0, 1000.0) - 255.0).abs() < 0.5);
+        // Darker than the knee is untouched: 100 cd/m² is about half SDR white.
+        let hundred = tone_map_reference(f64::from(pq_from_nits(100.0)), 1000.0);
+        assert!((hundred - 0.733 * 255.0).abs() < 1.5, "{hundred}");
+        // Content no brighter than SDR white is not rolled off.
+        let white = tone_map_reference(f64::from(pq_from_nits(203.0)), 203.0);
+        assert!((white - 255.0).abs() < 0.5, "{white}");
+    }
+
+    /// A grey ramp in HDR10 through `draw_p010_sdr`, compared with
+    /// [`tone_map_reference`].
+    fn check_tone_map(egl: &Egl, label: &str) {
+        let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
+        let mut pass = YuvPass::new(&get).unwrap_or_else(|e| panic!("{label}: {e}"));
+        if !pass.draws_ten_bit() {
+            return;
+        }
+        let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let gl = Gl::load(&get).unwrap();
+        let (w, h) = (64usize, 2usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        // Limited-range luma codes 64..=940 across the row; neutral chroma.
+        let codes: Vec<u16> = (0..w * h).map(|i| 64 + ((i % w) * 876 / (w - 1)) as u16).collect();
+        let y: Vec<u16> = codes.iter().map(|c| c << 6).collect();
+        let uv: Vec<u16> = [512u16 << 6, 512 << 6].repeat(cw * ch);
+        let (matrix, offset) = hestia_media::Colorimetry::Bt2020Limited.gpu_conversion_at(10);
+        let planes = P010Planes {
+            y: &y,
+            uv: &uv,
+            width: w as u32,
+            height: h as u32,
+            matrix,
+            offset,
+        };
+        for peak in [1000.0, 4000.0, 150.0] {
+            let (target, _) = pass
+                .draw_p010_sdr(&planes, peak)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(target != 0);
+            let mut out = vec![0u8; w * h * 4];
+            unsafe {
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
+                read(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    out.as_mut_ptr().cast(),
+                );
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            }
+            for (i, px) in out.chunks_exact(4).enumerate() {
+                let e = f64::from(codes[i] - 64) / 876.0;
+                let want = tone_map_reference(e, f64::from(peak));
+                for (c, &got) in px[..3].iter().enumerate() {
+                    assert!(
+                        (f64::from(got) - want).abs() <= 2.0,
+                        "{label}: peak {peak}, code {} channel {c}: {got} vs {want:.1}",
+                        codes[i]
+                    );
+                }
+            }
+            assert_eq!(&out[..3], &[0, 0, 0], "{label}: black stays black");
+            assert_eq!(
+                &out[(w - 1) * 4..(w - 1) * 4 + 3],
+                &[255, 255, 255],
+                "{label}: peak {peak} is white"
+            );
+        }
+        pass.delete();
+    }
+
+    fn check_p010(egl: &Egl, label: &str) {
+        let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
+        let mut pass = YuvPass::new(&get).unwrap_or_else(|e| panic!("{label}: {e}"));
+        if !pass.draws_ten_bit() {
+            assert!(
+                pass.draw_p010(&P010Planes {
+                    y: &[],
+                    uv: &[],
+                    width: 2,
+                    height: 2,
+                    matrix: [0.0; 9],
+                    offset: [0.0; 3],
+                })
+                .is_err()
+            );
+            eprintln!("{label}: no 16-bit textures here, 10-bit pass not checked");
+            return;
+        }
+        let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let gl = Gl::load(&get).unwrap();
+        let unpack_alignment = || unsafe {
+            let mut v = 0;
+            (gl.glGetIntegerv)(GL_UNPACK_ALIGNMENT, &mut v);
+            v
+        };
+        let before = unpack_alignment();
+        // Odd sizes: chroma rounds up.
+        let (w, h) = (37usize, 21usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        // Luma across the whole limited range (64..=940), with the extremes.
+        let codes: Vec<u16> = (0..w * h)
+            .map(|i| match i {
+                0 => 64,
+                1 => 940,
+                _ => 64 + ((i * 53) % 877) as u16,
+            })
+            .collect();
+        let y: Vec<u16> = codes.iter().map(|c| c << 6).collect();
+        let (matrix, offset) = hestia_media::Colorimetry::Bt2020Limited.gpu_conversion_at(10);
+        let mut out = vec![0u32; w * h];
+        let mut first = true;
+        for (cu, cv) in [(512u16, 512u16), (300, 700), (960, 64)] {
+            let uv: Vec<u16> = [cu << 6, cv << 6].repeat(cw * ch);
+            let planes = P010Planes {
+                y: &y,
+                uv: &uv,
+                width: w as u32,
+                height: h as u32,
+                matrix,
+                offset,
+            };
+            let (target, resized) = pass.draw_p010(&planes).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(target != 0);
+            assert_eq!(resized, first, "{label}: the 10-bit target is allocated once per size");
+            first = false;
+            assert_eq!(unpack_alignment(), before, "{label}: unpack alignment restored");
+            unsafe {
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.ten_bit_framebuffer().unwrap());
+                read(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_INT_2_10_10_10_REV,
+                    out.as_mut_ptr().cast(),
+                );
+                (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            }
+            if (cu, cv) == (512, 512) {
+                // Black and white land exactly on the 10-bit ends.
+                assert_eq!(out[0] & 0x3fff_ffff, 0, "{label}: code 64 is black");
+                assert_eq!(out[1] & 0x3fff_ffff, 0x3fff_ffff, "{label}: code 940 is white");
+            }
+            for (i, px) in out.iter().enumerate() {
+                let yuv = [
+                    f32::from(codes[i]) / 1023.0 - offset[0],
+                    f32::from(cu) / 1023.0 - offset[1],
+                    f32::from(cv) / 1023.0 - offset[2],
+                ];
+                for c in 0..3 {
+                    let want = (matrix[c] * yuv[0] + matrix[3 + c] * yuv[1] + matrix[6 + c] * yuv[2]).clamp(0.0, 1.0);
+                    let got = ((px >> (10 * c)) & 0x3ff) as f32;
+                    assert!(
+                        (want * 1023.0 - got).abs() <= 1.0,
+                        "{label}: 10-bit pixel {i} channel {c}: {got} vs {}",
+                        want * 1023.0
+                    );
+                }
+            }
+        }
+        assert!(
+            pass.draw_p010(&P010Planes {
+                y: &y[..10],
+                uv: &[],
+                width: w as u32,
+                height: h as u32,
+                matrix,
+                offset
+            })
+            .is_err()
+        );
+        pass.delete();
+    }
+
     #[test]
     fn converts_on_mesa_in_every_context_kind() {
         let Some(egl) = egl() else {
@@ -1332,8 +2481,17 @@ mod gl_tests {
                     .into_owned()
             };
             if shader_header(&version).is_ok() {
+                // Runs on the current display; surfaceless Mesa has no
+                // window configs, so either answer is fine here.
+                eprintln!(
+                    "{label}: 10-bit windows: {:?}",
+                    crate::gl_dmabuf::ten_bit_window_configs()
+                );
                 check_context(&egl, label);
+                check_p010(&egl, label);
+                check_tone_map(&egl, label);
                 check_nv12(&egl, context, label);
+                check_p010_images(&egl, context, label);
                 tested += 1;
             } else {
                 eprintln!("{label}: {version} is too old for the pass");

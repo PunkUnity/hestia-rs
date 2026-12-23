@@ -26,6 +26,48 @@ pub struct VideoFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HdrStaticMetadata(pub [u8; 24]);
 
+impl HdrStaticMetadata {
+    fn field(&self, index: usize) -> u16 {
+        u16::from_le_bytes([self.0[2 * index], self.0[2 * index + 1]])
+    }
+
+    /// The mastering display's red, green and blue primaries and white
+    /// point, `[x, y]` in 0.00002 units, in that order (as Android's
+    /// `hdr-static-info` takes them).
+    pub fn primaries(&self) -> [[u16; 2]; 4] {
+        std::array::from_fn(|i| [self.field(2 * i), self.field(2 * i + 1)])
+    }
+
+    /// The mastering display's peak (cd/m²); 0 when unknown.
+    pub fn max_display_luminance(&self) -> u16 {
+        self.field(8)
+    }
+
+    /// The mastering display's black level, in 0.0001 cd/m².
+    pub fn min_display_luminance(&self) -> u16 {
+        self.field(9)
+    }
+
+    /// The brightest pixel of the content (MaxCLL, cd/m²); 0 when unknown.
+    pub fn max_content_light_level(&self) -> u16 {
+        self.field(10)
+    }
+
+    /// The brightest frame average of the content (MaxFALL, cd/m²); 0 when
+    /// unknown.
+    pub fn max_frame_average_light_level(&self) -> u16 {
+        self.field(11)
+    }
+
+    /// How bright the content gets (cd/m²): its MaxCLL, else its mastering
+    /// display's peak; `None` when neither is given.
+    pub fn peak_nits(&self) -> Option<u16> {
+        [self.max_content_light_level(), self.max_display_luminance()]
+            .into_iter()
+            .find(|&nits| nits > 0)
+    }
+}
+
 /// The latest static metadata from the host. Each stream has its own source.
 pub type HdrMetadataSource = Arc<Mutex<Option<HdrStaticMetadata>>>;
 
@@ -131,5 +173,37 @@ pub trait AudioSink: Send {
     /// One Opus packet (already decrypted). An empty slice marks a lost
     /// packet so the decoder can run packet-loss concealment.
     fn submit(&mut self, opus_packet: &[u8]);
+    /// Reset codec history after changing the source of the encoded audio.
+    fn reset_decoder(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn cleanup(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_static_metadata_reads_its_fields() {
+        let mut bytes = [0u8; 24];
+        let fields: [u16; 12] = [34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, 1000, 50, 800, 400];
+        for (i, value) in fields.into_iter().enumerate() {
+            bytes[2 * i..2 * i + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let metadata = HdrStaticMetadata(bytes);
+        assert_eq!(
+            metadata.primaries(),
+            [[34000, 16000], [13250, 34500], [7500, 3000], [15635, 16450]]
+        );
+        assert_eq!(metadata.max_display_luminance(), 1000);
+        assert_eq!(metadata.min_display_luminance(), 50);
+        assert_eq!(metadata.max_content_light_level(), 800);
+        assert_eq!(metadata.max_frame_average_light_level(), 400);
+        assert_eq!(metadata.peak_nits(), Some(800));
+        bytes[20..22].fill(0);
+        assert_eq!(HdrStaticMetadata(bytes).peak_nits(), Some(1000));
+        bytes[16..18].fill(0);
+        assert_eq!(HdrStaticMetadata(bytes).peak_nits(), None);
+    }
 }

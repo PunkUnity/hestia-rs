@@ -66,6 +66,14 @@ impl AudioDecoder for LibOpusDecoder {
         })
     }
 
+    fn reset(&mut self, _: &AudioFormat) -> Result<(), String> {
+        self.decoder
+            .as_mut()
+            .ok_or("Opus decoder is not configured")?
+            .reset_state()
+            .map_err(|error| error.to_string())
+    }
+
     fn cleanup(&mut self) {
         self.decoder = None;
     }
@@ -90,6 +98,8 @@ mod tests {
         assert_eq!(decoded.samples.len(), samples);
         let concealed = decoder.decode(&[]).unwrap();
         assert_eq!(concealed.samples.len(), samples);
+        decoder.reset(&format).unwrap();
+        assert_eq!(decoder.decode(&packet[..len]).unwrap().samples.len(), samples);
     }
     #[test]
     fn decodes_surround_in_the_negotiated_order_and_conceals_loss() {

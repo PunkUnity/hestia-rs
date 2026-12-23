@@ -32,6 +32,7 @@ mod clipboard;
 mod debug;
 mod hdr_check;
 mod launch;
+mod microphone;
 mod notes;
 mod profiles;
 mod report;
@@ -295,9 +296,15 @@ impl Controller {
             }
         });
         let c = Arc::downgrade(self);
-        platform::set_gamepad_sink(move |state| {
+        platform::set_gamepad_sink(move |state, arrival| {
             if let Some(c) = c.upgrade() {
-                c.stream_gamepad(state);
+                c.stream_gamepad(state, arrival);
+            }
+        });
+        let c = Arc::downgrade(self);
+        platform::set_motion_sink(move |index, sensor, value| {
+            if let Some(c) = c.upgrade() {
+                c.stream_motion(index, sensor, value);
             }
         });
         // Physical keys by position, and every finger and pen, below the
@@ -1291,6 +1298,11 @@ impl Controller {
         #[cfg(target_os = "linux")]
         if device_result.is_ok() {
             crate::desktop_pads::set_source(edited.gamepad_source);
+        }
+        // A stream goes without it until the permission is there. Android
+        // stops showing the question once it was refused for good.
+        if edited.microphone && !crate::platform::microphone_allowed() {
+            crate::platform::request_microphone();
         }
         let host_result = selected.as_deref().map(|id| core.set_host_settings(id, &edited));
         match (device_result, host_result) {

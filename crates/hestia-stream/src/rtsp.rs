@@ -9,6 +9,8 @@
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hestia_crypto::stream::{gcm_decrypt, gcm_encrypt};
@@ -22,6 +24,10 @@ pub const DEFAULT_RTSP_PORT: u16 = 48010;
 const ENCRYPTED_BIT: u32 = 0x8000_0000;
 const ENC_HEADER_LEN: usize = 4 + 4 + 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PRECONNECT_HEADER: &str = "X-Hestia-RTSP-Preconnect";
+const PRECONNECT_MIN_OPTIONS_TIME: Duration = Duration::from_millis(40);
+const PRECONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const PRECONNECT_WAIT: Duration = Duration::from_millis(10);
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE: usize = 1024 * 1024;
 const RTSP_CLIENT_VERSION: u32 = 14;
@@ -315,6 +321,7 @@ pub struct HandshakeConfig {
     pub hdr_game_peak_nits: Option<u16>,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
+    pub microphone: bool,
     pub streaming_remotely: bool,
 }
 
@@ -327,6 +334,9 @@ pub struct Negotiated {
     pub audio_port: u16,
     pub video_port: u16,
     pub control_port: u16,
+    /// Where the host takes this device's microphone; `None` if it was not
+    /// asked to, or does not.
+    pub microphone_port: Option<u16>,
     pub audio_ping_payload: Option<[u8; 16]>,
     pub video_ping_payload: Option<[u8; 16]>,
     pub control_connect_data: u32,
@@ -340,6 +350,7 @@ pub struct Negotiated {
     pub audio_encrypted: bool,
     pub packet_size: u32,
     pub host_feature_flags: u32,
+    pub controller_protocol: crate::input::ControllerProtocol,
     pub supports_fec_status: bool,
 }
 
@@ -370,6 +381,29 @@ struct RtspClient {
     seq: u32,
     session: Option<String>,
     local: Option<SocketAddr>,
+    preconnect_enabled: bool,
+    pending_socket: Option<Receiver<Option<TcpStream>>>,
+}
+
+// Use the target and fields already consumed by the CLI's --timing collector.
+fn timed<T>(
+    operation: &'static str,
+    phase: &'static str,
+    work: impl FnOnce() -> Result<T, RtspError>,
+) -> Result<T, RtspError> {
+    if !log::log_enabled!(target: "hestia_timing", log::Level::Debug) {
+        return work();
+    }
+
+    let start = Instant::now();
+    let result = work();
+    debug!(
+        target: "hestia_timing",
+        "op={operation} transport=rtsp phase={phase} elapsed_ms={:.3} ok={}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        result.is_ok()
+    );
+    result
 }
 
 impl RtspClient {
@@ -400,20 +434,104 @@ impl RtspClient {
             None => plaintext,
         };
 
-        // The host may not be listening yet right after /launch.
+        let operation = match (method, target) {
+            ("OPTIONS", _) => "rtsp_options",
+            ("DESCRIBE", _) => "rtsp_describe",
+            ("SETUP", "streamid=audio/0/0") => "rtsp_setup_audio",
+            ("SETUP", "streamid=video/0/0") => "rtsp_setup_video",
+            ("SETUP", "streamid=control/13/0") => "rtsp_setup_control",
+            ("ANNOUNCE", _) => "rtsp_announce",
+            ("PLAY", _) => "rtsp_play",
+            _ => "rtsp_other",
+        };
+        let mut stream = timed(operation, "connect", || self.next_connection())?;
+        if self.preconnect_enabled && method != "PLAY" {
+            self.prepare_next_connection();
+        }
+        timed(operation, "exchange", || {
+            self.exchange(method, target, &mut stream, &wire)
+        })
+    }
+
+    fn prepare_next_connection(&mut self) {
+        let remote = self.remote;
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::Builder::new().name("hestia-rtsp-connect".into());
+        if worker
+            .spawn(move || {
+                let stream = TcpStream::connect_timeout(&remote, PRECONNECT_TIMEOUT).ok();
+                let _ = sender.send(stream);
+            })
+            .is_ok()
+        {
+            self.pending_socket = Some(receiver);
+        } else {
+            self.preconnect_enabled = false;
+        }
+    }
+
+    fn next_connection(&mut self) -> Result<TcpStream, RtspError> {
+        if let Some(pending) = self.pending_socket.take() {
+            if let Ok(Some(stream)) = pending.recv_timeout(PRECONNECT_WAIT)
+                && Self::idle_and_configured(&stream)
+            {
+                return Ok(stream);
+            }
+            // Abandon overlap for the rest of this handshake when the host or
+            // route cannot accept the speculative socket in time.
+            self.preconnect_enabled = false;
+        }
+        self.connect()
+    }
+
+    fn idle_and_configured(stream: &TcpStream) -> bool {
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let idle = matches!(
+            stream.peek(&mut [0]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        );
+        idle && stream.set_nonblocking(false).is_ok() && Self::configure(stream).is_ok()
+    }
+
+    fn configure(stream: &TcpStream) -> std::io::Result<()> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(RECEIVE_TIMEOUT))
+    }
+
+    fn connect(&self) -> Result<TcpStream, RtspError> {
+        // The host can start listening shortly after /launch returns.
         let started = Instant::now();
-        let mut stream = loop {
-            match TcpStream::connect_timeout(&self.remote, CONNECT_TIMEOUT) {
-                Ok(s) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && started.elapsed() < CONNECT_TIMEOUT => {
-                    std::thread::sleep(Duration::from_millis(500));
+        let mut remaining = CONNECT_TIMEOUT;
+        let mut retry_delay = Duration::from_millis(25);
+        let stream = loop {
+            match TcpStream::connect_timeout(&self.remote, remaining) {
+                Ok(stream) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    let remaining_before_retry = CONNECT_TIMEOUT.saturating_sub(started.elapsed());
+                    std::thread::sleep(retry_delay.min(remaining_before_retry));
+                    remaining = CONNECT_TIMEOUT.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(error.into());
+                    }
+                    retry_delay = (retry_delay * 2).min(Duration::from_millis(100));
                 }
-                Err(e) => return Err(e.into()),
+                Err(error) => return Err(error.into()),
             }
         };
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(RECEIVE_TIMEOUT))?;
-        stream.write_all(&wire)?;
+        Self::configure(&stream)?;
+        Ok(stream)
+    }
+
+    fn exchange(
+        &mut self,
+        method: &'static str,
+        target: &str,
+        stream: &mut TcpStream,
+        wire: &[u8],
+    ) -> Result<Message, RtspError> {
+        stream.write_all(wire)?;
 
         let mut buf = Vec::new();
         let mut chunk = [0u8; 16384];
@@ -570,10 +688,12 @@ pub(crate) fn handshake_with_decoder(
     prepare: impl FnMut(VideoFormat, bool) -> Result<(), String>,
 ) -> Result<Negotiated, RtspError> {
     let url = &cfg.session_url;
-    let remote = (url.host.as_str(), url.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or(RtspError::Malformed("RTSP host did not resolve"))?;
+    let remote = timed("rtsp_handshake", "resolve", || {
+        (url.host.as_str(), url.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or(RtspError::Malformed("RTSP host did not resolve"))
+    })?;
     let host_for_url = match remote {
         SocketAddr::V6(a) => format!("[{}]", a.ip()),
         SocketAddr::V4(a) => a.ip().to_string(),
@@ -590,13 +710,18 @@ pub(crate) fn handshake_with_decoder(
         seq: 1,
         session: None,
         local: None,
+        preconnect_enabled: false,
+        pending_socket: None,
     };
     info!(
         "RTSP handshake with {remote} ({})",
         if url.encrypted { "encrypted" } else { "plain" }
     );
 
-    client.transact("OPTIONS", &target, vec![], None)?;
+    let options_started = Instant::now();
+    let options = client.transact("OPTIONS", &target, vec![], None)?;
+    client.preconnect_enabled =
+        options.get(PRECONNECT_HEADER) == Some("1") && options_started.elapsed() >= PRECONNECT_MIN_OPTIONS_TIME;
 
     let describe = client.transact(
         "DESCRIBE",
@@ -609,7 +734,8 @@ pub(crate) fn handshake_with_decoder(
     )?;
     let host_sdp = HostSdp::new(String::from_utf8_lossy(&describe.body).into_owned());
     let encryption = negotiate_encryption(&host_sdp, cfg.media_encryption, accelerated_video_encryption())?;
-    let (video_format, hdr10plus, hevc_dolby_vision) = select_video(cfg, &host_sdp, prepare)?;
+    let (video_format, hdr10plus, hevc_dolby_vision) =
+        timed("rtsp_decoder", "prepare", || select_video(cfg, &host_sdp, prepare))?;
     let (normal_audio, high_audio) = host_sdp.opus_configs(cfg.audio_channels);
     let high_quality_audio = cfg.bitrate_kbps >= 15_000 && cfg.audio_channels > 2 && high_audio.is_some();
     let audio_format = if high_quality_audio { high_audio } else { normal_audio }
@@ -638,6 +764,17 @@ pub(crate) fn handshake_with_decoder(
     client.session = Some(session);
     let video = setup(&mut client, "streamid=video/0/0")?;
     let control = setup(&mut client, "streamid=control/13/0")?;
+    // The stream is worth having without the microphone.
+    let microphone_port = (cfg.microphone && host_sdp.encryption_supported() & sdp::SS_ENC_MICROPHONE != 0)
+        .then(|| match setup(&mut client, "streamid=mic/0/0") {
+            Ok(reply) => server_port(&reply),
+            Err(e) => {
+                warn!("the host offered to take the microphone but refused it: {e}");
+                None
+            }
+        })
+        .flatten();
+    let encryption = encryption | microphone_port.map_or(0, |_| sdp::SS_ENC_MICROPHONE);
 
     let packet_size = cfg.packet_size - cfg.packet_size % 16;
     let mut negotiated = Negotiated {
@@ -645,6 +782,7 @@ pub(crate) fn handshake_with_decoder(
         local: None,
         audio_port: server_port(&audio).unwrap_or(48000),
         video_port: server_port(&video).unwrap_or(47998),
+        microphone_port,
         control_port: server_port(&control).unwrap_or_else(|| {
             warn!("RTSP SETUP returned no usable control server_port; using UDP 47999");
             47999
@@ -664,6 +802,7 @@ pub(crate) fn handshake_with_decoder(
         audio_encrypted: encryption & sdp::SS_ENC_AUDIO != 0,
         packet_size,
         host_feature_flags: host_sdp.feature_flags(),
+        controller_protocol: host_sdp.controller_protocol(),
         // Sunshine-family protocol extension, independent of host input feature bits.
         supports_fec_status: host_sdp.raw.lines().any(|line| line.trim().starts_with("a=x-ss-"))
             || video.get("X-SS-Ping-Payload").is_some(),
@@ -741,6 +880,83 @@ pub(crate) fn handshake_with_decoder(
 mod tests {
     use super::*;
 
+    fn local_rtsp_client(remote: SocketAddr) -> RtspClient {
+        RtspClient {
+            remote,
+            host_header: remote.ip().to_string(),
+            cipher: None,
+            seq: 1,
+            session: None,
+            local: None,
+            preconnect_enabled: true,
+            pending_socket: None,
+        }
+    }
+
+    #[test]
+    fn preconnect_opens_the_next_socket_while_the_request_is_in_flight() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = local_rtsp_client(listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            fn accept(listener: &std::net::TcpListener) -> TcpStream {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            return stream;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("RTSP fixture accept failed: {error}"),
+                    }
+                }
+            }
+            fn read_method(mut stream: &TcpStream, expected: &[u8]) {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(request.starts_with(expected));
+            }
+
+            let mut describe = accept(&listener);
+            read_method(&describe, b"DESCRIBE ");
+            let mut play = accept(&listener);
+            play.set_nonblocking(true).unwrap();
+            assert_eq!(play.peek(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            play.set_nonblocking(false).unwrap();
+
+            describe.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n").unwrap();
+            drop(describe);
+            read_method(&play, b"PLAY ");
+            play.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n").unwrap();
+        });
+        client.transact("DESCRIBE", "/", vec![], None).unwrap();
+        client.transact("PLAY", "/", vec![], None).unwrap();
+        assert!(client.pending_socket.is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_discarded_preconnection_uses_a_fresh_socket_and_disables_overlap() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = local_rtsp_client(listener.local_addr().unwrap());
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        client.pending_socket = Some(receiver);
+        let stream = client.next_connection().unwrap();
+        let (_, peer) = listener.accept().unwrap();
+        assert_eq!(stream.local_addr().unwrap(), peer);
+        assert!(!client.preconnect_enabled);
+        assert!(client.pending_socket.is_none());
+    }
+
     const AV1_HDR: VideoFormat = VideoFormat {
         codec: crate::sink::VideoCodec::Av1,
         ten_bit: true,
@@ -773,6 +989,7 @@ mod tests {
             hdr_game_peak_nits: None,
             audio_channels: 2,
             audio_channel_mask: 3,
+            microphone: false,
             streaming_remotely: false,
         }
     }

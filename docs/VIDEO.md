@@ -90,6 +90,58 @@ colour information. When the host also sends HDR10 mastering metadata on
 the control stream, Hestia passes it to the running Android decoder. Decoder
 support for this update varies. A rejected update leaves playback running.
 
+### HDR on Linux (beta)
+
+In **Settings → High Definition Media**, **HDR (beta)** asks the host for
+HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
+10-bit only when all of these hold when the stream starts:
+
+* the VA-API driver decodes the codec in 10 bits;
+* the window's GPU renderer draws 10-bit pictures (16-bit textures);
+* the compositor has colour management (`wp_color_manager_v1`) that takes PQ
+  BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
+  Display → Enable HDR).
+
+Otherwise the stream is SDR and a short notice says 10-bit wasn't
+negotiated; the log and the stream report's "HDR on this client" section
+say which piece was missing ("VA-API HDR10 offer").
+
+HDR10 video goes on a 10-bit Wayland surface below the window, tagged PQ
+BT.2020 for the compositor, which maps it to the screen. The window draws
+nothing over the picture except its overlays (stats, menu, notices), so they
+stay on top and input stays with the window. The surface is desynchronised:
+each picture reaches the compositor as soon as it is drawn. The picture is
+placed as **Video scale** says; zoom and pan don't apply to HDR video.
+
+Pictures come straight from the decoder's DMA-BUFs (P010 imported as
+`R16` and `GR1616`), with no copy. The NVIDIA VA-API driver copies every
+picture, 8-bit included; 10-bit pictures are copied there too. With **Strict
+GPU-only**, 10-bit is offered only without a copy.
+
+With **Vulkan Video decoding (beta)** on, Vulkan Video decodes HEVC Main10
+and AV1 10-bit when the driver says it can
+(`vkGetPhysicalDeviceVideoCapabilitiesKHR` with a 10-bit 4:2:0 profile) and
+the same conditions hold. Each picture is copied on the GPU into a P010
+DMA-BUF, as 8-bit pictures go into NV12 ones; nothing goes through CPU
+memory, so it counts under Strict GPU-only. This is the GPU-only HDR route
+on NVIDIA. The stream report's "Vulkan Video HDR10 offer" row says what it
+found. Where Vulkan Video offers no 10-bit and VA-API does, VA-API decodes
+HDR streams (under Strict GPU-only, only without a copy) and a short notice
+says so; otherwise Vulkan Video decodes it in SDR.
+
+The host's HDR10 static metadata (mastering display primaries and
+luminance, MaxCLL, MaxFALL) goes to the compositor with the surface's
+description, so it can map the content to the screen's own range. Only values
+the compositor accepts are sent: it must advertise mastering metadata for the
+primaries and luminance, primaries must lie within BT.2020 (or within 0.002 of
+it, as DCI-P3's red does), and MaxFALL must not exceed MaxCLL. The surface is
+described again when the host's metadata changes.
+
+If the HDR surface can't be made, or the screen leaves HDR mode before the
+stream starts, 10-bit video is tone-mapped into the window (BT.2390, from the
+host's MaxCLL or mastering peak, or 1000 cd/m² when it sends neither, to SDR
+white at 203 cd/m²).
+
 ### VA-API (Linux)
 
 `hestia-media`'s `vaapi` module, built with the `vaapi` feature (on by
@@ -351,6 +403,11 @@ and the screen's own delay after the refresh.
 * GStreamer decoders on real ARM boards (Raspberry Pi, RK3588): latency
   next to OpenH264, and DMA-BUF output instead of copied planes.
 * Verify BT.2020/PQ presentation on Linux and test HDR10 across Android TV decoders.
+  `hestia check-hdr` and the stream report's "HDR on this client" section show
+  what this machine offers: the compositor's colour management
+  (`wp_color_manager_v1`: PQ, BT.2020, and whether each output is in HDR now),
+  10-bit EGL window configs, VA-API 10-bit (P010) decoding and whether HDR10
+  was offered.
 
 ### PyroWave with Hermes
 
@@ -400,6 +457,22 @@ Run the CLI from the unpacked Linux archive.
 ./hestia check-decode --backend software --codec h264 --height 1080 --fps 30
 RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --codec h264 --height 1080 --fps 60
 RUST_LOG=info timeout 15s env HESTIA_VAAPI_SURFACES=driver ./hestia check-decode --backend vaapi --codec h264 --height 1080 --fps 60
+~~~
+
+10-bit (HEVC Main10, AV1 10-bit) decodes a bundled 720p HDR10 clip into P010
+surfaces and reads it back (streams offer 10-bit as in "HDR on Linux" above):
+
+~~~sh
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --readback --ten-bit --codec hevc
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vaapi --readback --ten-bit --codec av1
+~~~
+
+Vulkan Video decodes the same clips into P010 DMA-BUFs (no HDR screen
+needed for the check):
+
+~~~sh
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vulkan-video --ten-bit --codec hevc
+RUST_LOG=info timeout 15s ./hestia check-decode --backend vulkan-video --ten-bit --codec av1
 ~~~
 
 Run each VA-API case for H.264, HEVC and AV1 where the target driver advertises

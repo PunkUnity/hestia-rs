@@ -97,6 +97,43 @@ pub(crate) fn hdr_display_peak_nits() -> Option<u16> {
     peak
 }
 
+/// Whether the user lets Hestia use the microphone.
+pub(crate) fn microphone_allowed() -> bool {
+    let mut allowed = false;
+    let result = with_helper(|env, activity, class| {
+        allowed = env
+            .call_static_method(
+                class,
+                "microphoneAllowed",
+                "(Landroid/app/Activity;)Z",
+                &[jni::objects::JValue::Object(activity)],
+            )?
+            .z()?;
+        Ok(())
+    });
+    if let Err(e) = result {
+        log::warn!("reading the microphone permission failed: {e}");
+    }
+    allowed
+}
+
+/// Has Android ask the user for the microphone. It shows nothing once they
+/// refused for good; a stream then says what to do.
+pub(crate) fn request_microphone() {
+    let result = with_helper(|env, activity, class| {
+        env.call_static_method(
+            class,
+            "requestMicrophone",
+            "(Landroid/app/Activity;)V",
+            &[jni::objects::JValue::Object(activity)],
+        )?;
+        Ok(())
+    });
+    if let Err(e) = result {
+        log::warn!("asking for the microphone failed: {e}");
+    }
+}
+
 type VideoDecoders = Vec<(VideoCodec, String)>;
 
 pub(crate) fn hdr_display_luminance() -> String {
@@ -255,6 +292,16 @@ fn load_helper(
     let class = JClass::from(class);
     let methods = [
         jni::NativeMethod {
+            name: "nativeControllerChanged".into(),
+            sig: "(IZ)V".into(),
+            fn_ptr: native_controller_changed as *mut std::ffi::c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeControllerMotion".into(),
+            sig: "(IZFFFI)V".into(),
+            fn_ptr: native_controller_motion as *mut std::ffi::c_void,
+        },
+        jni::NativeMethod {
             name: "nativeCommitText".into(),
             sig: "(Ljava/lang/String;)V".into(),
             fn_ptr: native_commit_text as *mut std::ffi::c_void,
@@ -273,6 +320,29 @@ fn load_helper(
     env.register_native_methods(&class, &methods)?;
     log::info!("Android helper loaded");
     env.new_global_ref(class)
+}
+
+extern "system" fn native_controller_changed(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    id: jni::sys::jint,
+    removed: jni::sys::jboolean,
+) {
+    super::gamepads::android_devices::changed(id, removed != 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "system" fn native_controller_motion(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    id: jni::sys::jint,
+    gyroscope: jni::sys::jboolean,
+    x: jni::sys::jfloat,
+    y: jni::sys::jfloat,
+    z: jni::sys::jfloat,
+    rotation: jni::sys::jint,
+) {
+    super::gamepads::android_motion(id, gyroscope != 0, [x, y, z], rotation);
 }
 
 extern "system" fn native_commit_text(

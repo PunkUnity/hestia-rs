@@ -1,9 +1,12 @@
+import io
+import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from capture import collect, read_timings, stage_profiles, summarize
+from capture import capture, collect, main, read_timings, stage_profiles, summarize
 from compare import compare
 
 
@@ -21,6 +24,80 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(entries[0]["elapsed_ms"], 4.2)
         self.assertNotIn("private host", repr(entries))
 
+    def test_keeps_completed_rtsp_phases_when_the_stream_times_out(self):
+        stderr = (
+            b"[2026-12-19T10:00:00Z DEBUG hestia_timing] "
+            b"op=rtsp_options transport=rtsp phase=connect elapsed_ms=65.0 ok=true\n"
+            b"[2026-12-19T10:00:00Z INFO hestia_stream] connected to private host\n"
+        )
+        error = subprocess.TimeoutExpired(["hestia"], 10, stderr=stderr)
+        with patch("capture.subprocess.run", side_effect=error):
+            report = capture(["hestia"], "stream", [], 10)
+
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"], "timeout")
+        self.assertEqual(report["timings"], [{
+            "op": "rtsp_options", "transport": "rtsp", "phase": "connect",
+            "elapsed_ms": 65.0, "ok": True,
+        }])
+
+    def test_alternating_stream_only_captures_compare_both_builds(self):
+        args = [
+            "capture.py", "fixture", "--route", "lan", "--rtt-ms", "2",
+            "--client-revision", "client", "--host-revision", "host",
+            "--baseline-hestia", "before", "--baseline-client-revision", "reference",
+            "--data-dir", "fixture-profile", "--runs", "1", "--app", "Fixture app",
+            "--stream-only", "--quit-after",
+        ]
+        sample = {
+            "workload": "stream", "ok": True, "launch_operation": "launch",
+            "timings": [
+                {"request": 1, "op": "launch", "transport": "https", "phase": "tls_handshake",
+                 "elapsed_ms": 1.0, "ok": True},
+                {"op": "stream_connect", "elapsed_ms": 5.0, "ok": True},
+                {"op": "first_frame_ready", "elapsed_ms": 20.0, "ok": True},
+            ],
+        }
+        output = io.StringIO()
+        with (
+            patch("sys.argv", args),
+            patch("sys.stdout", output),
+            patch("sys.stderr", io.StringIO()),
+            patch("capture.subprocess.check_output", return_value="hestia fixture"),
+            patch("capture.stage_profiles"),
+            patch("capture.capture", return_value=sample) as capture_workload,
+        ):
+            self.assertEqual(main(), 0)
+
+        report = json.loads(output.getvalue())
+        self.assertEqual([run["workload"] for run in report["runs"]], ["stream"])
+        self.assertEqual([run["workload"] for run in report["baseline"]["runs"]], ["stream"])
+        self.assertEqual(report["comparison"]["workloads"][0]["launch_operation"], "launch")
+        self.assertNotIn("artwork_per_trial", report["comparison"])
+        self.assertEqual([call.args[1] for call in capture_workload.call_args_list], ["stream", "stream"])
+
+    def test_stream_only_runs_the_stream_workload(self):
+        args = [
+            "capture.py", "fixture", "--route", "lan", "--rtt-ms", "2",
+            "--client-revision", "client", "--host-revision", "host",
+            "--runs", "1", "--app", "Fixture app", "--stream-only", "--quit-after",
+        ]
+        sample = {"workload": "stream", "ok": True, "launch_operation": "launch", "timings": []}
+        output = io.StringIO()
+        with (
+            patch("sys.argv", args),
+            patch("sys.stdout", output),
+            patch("sys.stderr", io.StringIO()),
+            patch("capture.subprocess.check_output", return_value="hestia fixture"),
+            patch("capture.capture", return_value=sample) as capture_workload,
+        ):
+            self.assertEqual(main(), 0)
+
+        self.assertEqual([run["workload"] for run in json.loads(output.getvalue())["runs"]], ["stream"])
+        capture_workload.assert_called_once()
+        self.assertEqual(capture_workload.call_args.args[2][:3], ["stream", "fixture", "Fixture app"])
+        self.assertIn("--quit", capture_workload.call_args.args[2])
+
     def test_groups_launch_and_resume_without_failed_samples(self):
         def run(launch, elapsed, ok=True):
             return {
@@ -32,7 +109,6 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual([row["samples"] for row in rows], [2, 1])
         self.assertEqual([row["median_ms"] for row in rows], [25, 10])
         self.assertEqual([row["p95_ms"] for row in rows], [30, 10])
-
 
     @patch("capture.capture", return_value={"ok": True})
     @patch("builtins.print")

@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use hestia_core::stream::InputEvent;
-use hestia_core::stream::input::{Modifiers, MouseButton, PenTool, TouchPhase, vk};
+use hestia_core::stream::input::{Modifiers, MotionSensor, MouseButton, PenTool, TouchPhase, vk};
 
 use crate::input::{PointerPhase, PointerTool, RawPointer, TouchRouter};
 use crate::keymap::{self, Mapped};
@@ -70,6 +70,9 @@ pub(crate) enum ImeEvent {
 pub(crate) struct Held {
     keys: Vec<u16>,
     buttons: Vec<MouseButton>,
+    /// Controllers whose gyroscope last said they were turning. The host
+    /// keeps the last reading, so it would go on turning.
+    turning: Vec<u8>,
 }
 
 impl Held {
@@ -88,6 +91,16 @@ impl Held {
                     self.buttons.push(button);
                 }
             }
+            InputEvent::GamepadMotion {
+                index,
+                sensor: MotionSensor::Gyroscope,
+                value,
+            } => {
+                self.turning.retain(|&i| i != index);
+                if value != [0.0; 3] {
+                    self.turning.push(index);
+                }
+            }
             _ => {}
         }
     }
@@ -103,7 +116,8 @@ impl Held {
         }
     }
 
-    /// Releases for everything held: keys, then modifiers, then buttons.
+    /// Releases for everything held: keys, then modifiers, then buttons, then
+    /// the gyroscopes.
     pub(crate) fn release_all(&mut self) -> Vec<InputEvent> {
         let mut keys = std::mem::take(&mut self.keys);
         keys.sort_by_key(|&k| vk::is_modifier(k));
@@ -118,6 +132,15 @@ impl Held {
                 buttons
                     .into_iter()
                     .map(|button| InputEvent::MouseButton { button, pressed: false }),
+            )
+            .chain(
+                std::mem::take(&mut self.turning)
+                    .into_iter()
+                    .map(|index| InputEvent::GamepadMotion {
+                        index,
+                        sensor: MotionSensor::Gyroscope,
+                        value: [0.0; 3],
+                    }),
             )
             .collect()
     }
@@ -822,6 +845,26 @@ mod tests {
         );
         assert!(held.release_all().is_empty(), "nothing twice");
         assert_eq!(held.modifiers(), Modifiers::default());
+    }
+
+    #[test]
+    fn a_turning_controller_stops_with_the_rest() {
+        let gyro = |index, value| InputEvent::GamepadMotion {
+            index,
+            sensor: MotionSensor::Gyroscope,
+            value,
+        };
+        let mut held = Held::default();
+        held.track(&gyro(0, [0.0, 90.0, 0.0]));
+        held.track(&gyro(1, [1.0, 0.0, 0.0]));
+        held.track(&gyro(1, [0.0; 3]));
+        held.track(&InputEvent::GamepadMotion {
+            index: 2,
+            sensor: MotionSensor::Accelerometer,
+            value: [0.0, 9.8, 0.0],
+        });
+        assert_eq!(held.release_all(), [gyro(0, [0.0; 3])]);
+        assert!(held.release_all().is_empty(), "nothing twice");
     }
 
     #[test]

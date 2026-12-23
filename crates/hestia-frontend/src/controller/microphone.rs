@@ -1,0 +1,125 @@
+//! This device's microphone during a stream: open while the stream runs,
+//! unless the stream's menu mutes it. Muted, the device itself is closed.
+
+use std::sync::Arc;
+
+use hestia_core::stream::MicrophoneSender;
+use hestia_media::microphone::Microphone;
+
+use super::{Controller, Shared, spawn};
+use crate::platform;
+
+/// The notice for a microphone the settings ask for and the stream lacks.
+pub(super) const NOT_ALLOWED: &str =
+    "Android does not let Hestia use the microphone. Allow it in the app's permissions.";
+pub(super) const NOT_TAKEN: &str =
+    "This host does not take the microphone. In Hermes, turn on \"Stream the client's microphone\".";
+
+#[derive(Default)]
+pub(super) struct StreamMicrophone {
+    /// None where the host does not take it.
+    sender: Option<Arc<MicrophoneSender>>,
+    open: Option<Microphone>,
+}
+
+impl StreamMicrophone {
+    pub(super) fn new(sender: Option<Arc<MicrophoneSender>>) -> Self {
+        Self { sender, open: None }
+    }
+
+    /// For the stream's menu: None hides the entry.
+    fn state(&self) -> Option<bool> {
+        self.sender.as_ref().map(|_| self.open.is_some())
+    }
+}
+
+/// Whether to ask the host to take the microphone, and what to tell the
+/// user if that is not possible.
+pub(super) fn wanted(setting: bool) -> (bool, Option<&'static str>) {
+    match (setting, setting && platform::microphone_allowed()) {
+        (true, false) => (false, Some(NOT_ALLOWED)),
+        (_, ask) => (ask, None),
+    }
+}
+
+impl Controller {
+    /// The stream menu's Microphone entry.
+    pub fn toggle_microphone(self: &Shared) {
+        let (generation, open) = {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut() else { return };
+            (active.generation, active.microphone.open.take())
+        };
+        if let Some(open) = open {
+            // Closing waits for the device.
+            spawn("hestia-microphone-stop", move || drop(open));
+            self.show_microphone(generation);
+        } else {
+            self.open_microphone(generation);
+        }
+    }
+
+    /// Opens the microphone for the stream if its host takes it.
+    pub(super) fn open_microphone(self: &Shared, generation: u64) {
+        {
+            // Held until the microphone is stored: a failure waits for it.
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut().filter(|a| a.generation == generation) else {
+                return;
+            };
+            if let Some(sender) = active.microphone.sender.clone() {
+                let c = self.clone();
+                match Microphone::start(sender, move |e| c.microphone_failed(generation, &e)) {
+                    Ok(microphone) => active.microphone.open = Some(microphone),
+                    Err(e) => log::warn!("microphone: {e}"),
+                }
+            }
+        }
+        self.show_microphone(generation);
+    }
+
+    fn microphone_failed(self: &Shared, generation: u64, error: &str) {
+        {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut().filter(|a| a.generation == generation) else {
+                return;
+            };
+            active.microphone.open = None;
+        }
+        self.toast(format!("The microphone is off: {error}"));
+        self.show_microphone(generation);
+    }
+
+    fn show_microphone(self: &Shared, generation: u64) {
+        let c = self.clone();
+        self.ui(move |ui| {
+            // Read here, so that the last update to run shows the last state.
+            let state = {
+                let guard = c.active_stream();
+                let Some(active) = guard.as_ref().filter(|a| a.generation == generation) else {
+                    return;
+                };
+                active.microphone.state()
+            };
+            ui.set_stream_microphone(state);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_is_asked_only_when_the_setting_is_on() {
+        assert_eq!(wanted(false), (false, None));
+        // Only Android has a permission to withhold.
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(wanted(true), (true, None));
+    }
+
+    #[test]
+    fn a_host_that_takes_no_microphone_shows_no_menu_entry() {
+        assert_eq!(StreamMicrophone::default().state(), None);
+    }
+}

@@ -8,7 +8,7 @@
 
 use hestia_core::settings::ControllerDeadzones;
 use hestia_core::shortcuts::{GamepadAction, GamepadShortcuts};
-use hestia_core::stream::input::{GamepadState, buttons};
+use hestia_core::stream::input::{GamepadState, MotionSensor, buttons};
 
 /// Most controllers GameStream addresses.
 pub const MAX_CONTROLLERS: usize = 4;
@@ -216,6 +216,20 @@ fn trigger(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// A phone or handheld's motion reading, as a controller held with it: the
+/// sensors keep to the device's natural orientation, the player to what the
+/// screen shows. `rotation` is Android's `Display.getRotation`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn held_motion([x, y, z]: [f32; 3], rotation: i32) -> [f32; 3] {
+    let (right, up) = match rotation {
+        1 => (-y, x),
+        2 => (-x, -y),
+        3 => (y, -x),
+        _ => (x, y),
+    };
+    [right, z, -up]
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     device: i32,
@@ -225,6 +239,8 @@ struct Slot {
     hat: u32,
     keys: u32,
     analog_triggers: (bool, bool),
+    /// Motion sensor readings a second the host wants.
+    motion: [u16; 2],
 }
 
 /// Every controller seen in this stream.
@@ -248,7 +264,7 @@ impl Controllers {
         }
     }
 
-    fn mask(&self) -> u16 {
+    pub(crate) fn mask(&self) -> u16 {
         self.slots.iter().fold(0u16, |m, s| m | 1 << s.state.index)
     }
 
@@ -270,12 +286,40 @@ impl Controllers {
             hat: 0,
             keys: 0,
             analog_triggers: (false, false),
+            motion: [0; 2],
         });
         let mask = self.mask();
         for s in &mut self.slots {
             s.state.active_mask = mask;
         }
         self.slots.last_mut().map(|slot| (slot, true))
+    }
+
+    /// A newly connected controller must arrive before its first button.
+    pub fn connect(&mut self, device: i32) -> Option<GamepadState> {
+        let (slot, joining) = self.slot(device)?;
+        joining.then_some(slot.state)
+    }
+
+    /// The host wants `sensor` of controller `index`, `hz` times a second
+    /// (0: no more). Lasts until the controller goes away. Its device, if
+    /// that changed anything.
+    pub fn set_motion_rate(&mut self, index: u8, sensor: MotionSensor, hz: u16) -> Option<i32> {
+        let slot = self.slots.iter_mut().find(|s| s.state.index == index)?;
+        let rate = &mut slot.motion[sensor as usize - 1];
+        (std::mem::replace(rate, hz) != hz).then_some(slot.device)
+    }
+
+    /// What the host wants from `device`, in [`MotionSensor::ALL`] order.
+    pub fn motion_rates(&self, device: i32) -> [u16; 2] {
+        self.slots
+            .iter()
+            .find(|s| s.device == device)
+            .map_or([0; 2], |s| s.motion)
+    }
+
+    pub fn index_of(&self, device: i32) -> Option<u8> {
+        self.slots.iter().find(|s| s.device == device).map(|s| s.state.index)
     }
 
     /// Android device id of controller `index`, for rumble.
@@ -491,6 +535,59 @@ mod tests {
         assert!(!is_controller_source(0x101), "keyboard");
         assert!(!is_controller_source(SOURCE_DPAD), "TV remote d-pad");
         assert!(!is_controller_source(0x1002), "touchscreen");
+    }
+
+    #[test]
+    fn a_handheld_moves_like_a_controller() {
+        const G: f32 = 9.8;
+        for rotation in 0..4 {
+            assert_eq!(held_motion([0.0, 0.0, G], rotation), [0.0, G, 0.0], "flat on a table");
+        }
+        // Upright, whichever edge is at the top: what points at the player
+        // on a controller lying flat points down.
+        for (gravity, rotation) in [
+            ([0.0, G, 0.0], 0),
+            ([G, 0.0, 0.0], 1),
+            ([0.0, -G, 0.0], 2),
+            ([-G, 0.0, 0.0], 3),
+        ] {
+            assert_eq!(held_motion(gravity, rotation), [0.0, 0.0, -G], "rotation {rotation}");
+        }
+    }
+
+    #[test]
+    fn motion_requests_end_with_the_controller() {
+        let mut pads = Controllers::new();
+        pads.connect(17);
+        pads.connect(18);
+        assert_eq!(pads.set_motion_rate(1, MotionSensor::Gyroscope, 100), Some(18));
+        assert_eq!(pads.set_motion_rate(1, MotionSensor::Gyroscope, 100), None);
+        assert_eq!(pads.set_motion_rate(2, MotionSensor::Gyroscope, 100), None);
+        assert_eq!((pads.motion_rates(17), pads.motion_rates(18)), ([0, 0], [0, 100]));
+        // The next controller in the slot gets its own request.
+        pads.remove(18);
+        pads.connect(19);
+        assert_eq!(pads.index_of(19), Some(1));
+        assert_eq!(pads.motion_rates(19), [0, 0]);
+    }
+
+    #[test]
+    fn connection_precedes_input_and_reconnection_reuses_a_released_slot() {
+        let mut pads = Controllers::new();
+        let first = pads.connect(17).unwrap();
+        assert_eq!((first.index, first.active_mask, first.buttons), (0, 1, 0));
+        assert_eq!(pads.connect(17), None);
+        assert_eq!(pads.key(17, 96, true).unwrap().index, first.index);
+        let second = pads.connect(18).unwrap();
+        assert_eq!((second.index, second.active_mask), (1, 3));
+        assert_eq!(pads.remove(17).unwrap().active_mask, 2);
+        let replacement = pads.connect(19).unwrap();
+        assert_eq!(
+            (replacement.index, replacement.active_mask, replacement.buttons),
+            (0, 3, 0)
+        );
+        pads.reset();
+        assert_eq!(pads.connect(18).unwrap().index, 0);
     }
 
     #[test]

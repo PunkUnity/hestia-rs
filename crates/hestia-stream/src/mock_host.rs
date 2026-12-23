@@ -21,6 +21,8 @@ pub struct MockHost {
     pub rtsp_addr: SocketAddr,
     pub announce: Arc<Mutex<Option<String>>>,
     pub control_messages: ControlLog,
+    /// Offered with protected media only.
+    pub microphone: UdpSocket,
     stop: Arc<AtomicBool>,
 }
 
@@ -78,10 +80,13 @@ impl MockHost {
         let video = UdpSocket::bind((addr, 0)).unwrap();
         let audio = UdpSocket::bind((addr, 0)).unwrap();
         let ctl = UdpSocket::bind((addr, 0)).unwrap();
+        let microphone = UdpSocket::bind((addr, 0)).unwrap();
+        microphone.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let ports = (
             audio.local_addr().unwrap().port(),
             video.local_addr().unwrap().port(),
             ctl.local_addr().unwrap().port(),
+            microphone.local_addr().unwrap().port(),
         );
         let rtsp = TcpListener::bind((addr, 0)).unwrap();
         let rtsp_addr = rtsp.local_addr().unwrap();
@@ -123,7 +128,7 @@ impl MockHost {
                     .header("CSeq", seq);
                     match method.as_str() {
                         "DESCRIBE" => {
-                            let supported = if protected_media { 7 } else { 1 };
+                            let supported = if protected_media { 15 } else { 1 };
                             let mut body = format!(
                                 "a=x-ss-general.featureFlags:3\na=x-ss-general.encryptionSupported:{supported}\na=x-ss-general.encryptionRequested:1\na=fmtp:97 surround-params=21101\n"
                             ).into_bytes();
@@ -137,6 +142,8 @@ impl MockHost {
                                 ports.0
                             } else if target.contains("video") {
                                 ports.1
+                            } else if target.contains("mic") {
+                                ports.3
                             } else {
                                 ports.2
                             };
@@ -350,6 +357,7 @@ impl MockHost {
             rtsp_addr,
             announce,
             control_messages,
+            microphone,
             stop,
         }
     }

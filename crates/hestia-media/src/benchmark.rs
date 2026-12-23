@@ -77,6 +77,27 @@ fn clip(codec: VideoCodec, width: u32, height: u32) -> Option<Clip> {
     Some(Clip { width, height, data })
 }
 
+/// The 10-bit reference clip (720p, HDR10 signalling) of `codec`.
+fn ten_bit_clip(codec: VideoCodec) -> Option<Clip> {
+    let data = match codec {
+        VideoCodec::Hevc => include_bytes!("benchmark/samples/720.hevc10.au").as_slice(),
+        VideoCodec::Av1 => include_bytes!("benchmark/samples/720.av1-10.au").as_slice(),
+        VideoCodec::H264 | VideoCodec::PyroWave => return None,
+    };
+    Some(Clip {
+        width: 1280,
+        height: 720,
+        data,
+    })
+}
+
+/// The 10-bit reference clip as access units (IDR first), for decoders
+/// configured for a 10-bit stream to check themselves on.
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+pub(crate) fn ten_bit_reference_access_units(codec: VideoCodec) -> Result<Vec<&'static [u8]>, String> {
+    ten_bit_clip(codec).ok_or("no 10-bit reference clip")?.access_units()
+}
+
 /// The reference clip nearest `width`x`height`, as access units (IDR
 /// first), for decoders to check themselves on before a stream.
 #[cfg(target_os = "linux")]
@@ -94,8 +115,17 @@ pub enum CheckBackend {
 }
 
 /// Exercises the GUI's reference decode trial with an explicit backend and
-/// codec. Hardware pictures must stay native.
-pub fn check_reference(backend: CheckBackend, codec: VideoCodec, height: u32, fps: u32) -> Result<String, String> {
+/// codec. Hardware pictures must stay native. `ten_bit` decodes the 10-bit
+/// clip instead (720p, whatever `height` says; VA-API reads it back, Vulkan
+/// Video copies it into P010 DMA-BUFs).
+pub fn check_reference(
+    backend: CheckBackend,
+    codec: VideoCodec,
+    height: u32,
+    fps: u32,
+    ten_bit: bool,
+) -> Result<String, String> {
+    let height = if ten_bit { 720 } else { height };
     let width = match height {
         720 => 1280,
         1080 => 1920,
@@ -105,7 +135,11 @@ pub fn check_reference(backend: CheckBackend, codec: VideoCodec, height: u32, fp
     if !(24..=120).contains(&fps) {
         return Err("reference frame rate must be between 24 and 120".into());
     }
-    let sample = clip(codec, width, height).ok_or("no reference clip for this codec")?;
+    let sample = if ten_bit {
+        ten_bit_clip(codec).ok_or("no 10-bit reference clip for this codec (HEVC and AV1 have one)")?
+    } else {
+        clip(codec, width, height).ok_or("no reference clip for this codec")?
+    };
     let colorimetry = crate::Colorimetry::default();
     let surface_output = matches!(
         backend,
@@ -125,17 +159,33 @@ pub fn check_reference(backend: CheckBackend, codec: VideoCodec, height: u32, fp
         CheckBackend::VulkanVideo => {
             #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
             {
-                crate::vulkan_video::probe(colorimetry, Some(check_gpu_output()))
+                crate::vulkan_video::probe_for_check(colorimetry, check_gpu_output())
                     .ok_or("no working Vulkan Video device")?
             }
             #[cfg(not(all(target_os = "linux", feature = "vulkan-video")))]
             return Err("this build has no Vulkan Video backend".into());
         }
     };
-    let format = formats
-        .into_iter()
-        .find(|format| format.codec == codec && !format.ten_bit && !format.yuv444)
-        .ok_or_else(|| format!("{} does not offer {codec:?} SDR 4:2:0", decoder.name()))?;
+    let format = if ten_bit {
+        // Not offered to hosts yet, so not among `formats`.
+        let format = VideoFormat {
+            codec,
+            ten_bit: true,
+            yuv444: false,
+        };
+        if matches!(backend, CheckBackend::Vaapi { readback: false }) {
+            return Err("VA-API checks 10-bit pictures read back: add --readback".into());
+        }
+        if !decoder.supports(format) {
+            return Err(format!("{} does not decode {codec:?} in 10 bits", decoder.name()));
+        }
+        format
+    } else {
+        formats
+            .into_iter()
+            .find(|format| format.codec == codec && !format.ten_bit && !format.yuv444)
+            .ok_or_else(|| format!("{} does not offer {codec:?} SDR 4:2:0", decoder.name()))?
+    };
     if surface_output {
         decoder.require_gpu_output()?;
     }
@@ -144,7 +194,8 @@ pub fn check_reference(backend: CheckBackend, codec: VideoCodec, height: u32, fp
         CheckBackend::Vaapi { readback: true } => "CPU readback",
         _ => "native output",
     };
-    let trial = format!("{} ({path}) {codec:?} {width}x{height}@{fps}", decoder.name());
+    let bits = if ten_bit { " 10-bit" } else { "" };
+    let trial = format!("{} ({path}) {codec:?}{bits} {width}x{height}@{fps}", decoder.name());
     let score = measure(
         decoder.as_mut(),
         format,
@@ -463,6 +514,30 @@ mod tests {
             yuv444: false,
         }
     }
+    #[test]
+    fn ten_bit_clips_hold_twelve_access_units() {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            let units = ten_bit_clip(codec).unwrap().access_units().unwrap();
+            assert_eq!(units.len(), 12, "{codec:?}");
+        }
+        // HEVC Main10: the SPS (NAL type 33) comes first in the keyframe and
+        // says 10 bits; checking the profile byte (general_profile_idc 2)
+        // is enough to tell the clip was not regenerated as 8-bit.
+        let first = ten_bit_clip(VideoCodec::Hevc).unwrap().access_units().unwrap()[0];
+        let sps = first
+            .windows(5)
+            .position(|w| w[..3] == [0, 0, 1] && (w[3] >> 1) & 0x3f == 33)
+            .unwrap();
+        // NAL header (2), vps id/max sub layers/nesting (1), then profile
+        // space, tier and idc.
+        assert_eq!(first[sps + 3 + 2 + 1] & 0x1f, 2, "general_profile_idc");
+        assert!(ten_bit_clip(VideoCodec::H264).is_none());
+        // Every unit opens with a 4-byte start code, as hosts send them.
+        for unit in ten_bit_clip(VideoCodec::Hevc).unwrap().access_units().unwrap() {
+            assert_eq!(unit[..4], [0, 0, 0, 1]);
+        }
+    }
+
     const H264: VideoFormat = format(VideoCodec::H264);
     const HEVC: VideoFormat = format(VideoCodec::Hevc);
     const AV1: VideoFormat = format(VideoCodec::Av1);

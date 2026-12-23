@@ -104,6 +104,10 @@ max_sdk_version = 30
 [[package.metadata.android.uses_permission]]
 name = "android.permission.VIBRATE"
 
+# The microphone for the host. Asked for when its setting is turned on.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.RECORD_AUDIO"
+
 [package.metadata.android.application]
 label = "Hestia RS"
 

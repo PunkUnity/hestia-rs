@@ -11,6 +11,8 @@ use hestia_core::{DeviceInfo, HestiaClient, HostRecord, HostSnapshot};
 use sha2::{Digest, Sha256};
 
 mod stream;
+#[cfg(feature = "webtransport-status")]
+mod transport_status;
 
 #[derive(Parser)]
 #[command(name = "hestia", version, about = "Hestia RS command-line client for Hermes hosts")]
@@ -44,7 +46,13 @@ enum Command {
     /// List known hosts.
     List,
     /// Contact a host and print its status (and Hermes capabilities).
-    Status { host: String },
+    Status {
+        host: String,
+        /// Probe paired WebTransport readiness with GameStream fallback.
+        #[cfg(feature = "webtransport-status")]
+        #[arg(long)]
+        probe_transport: bool,
+    },
     /// Pair with a host. Without --otp, type the printed PIN into the host's web UI.
     Pair {
         host: String,
@@ -108,6 +116,14 @@ enum Command {
         /// Play the audio on this machine.
         #[arg(long)]
         audio: bool,
+        /// Opt in to H.264 SDR video over paired WebTransport with GameStream fallback.
+        #[cfg(feature = "webtransport-video")]
+        #[arg(long)]
+        webtransport_video: bool,
+        /// Opt in to H.264 SDR video and stereo Opus over paired WebTransport.
+        #[cfg(feature = "webtransport-video")]
+        #[arg(long, conflicts_with = "webtransport_video")]
+        webtransport_media: bool,
     },
     /// Decode a bundled reference clip without pairing or opening a stream.
     CheckDecode {
@@ -123,7 +139,14 @@ enum Command {
         height: u32,
         #[arg(long, default_value_t = 60)]
         fps: u32,
+        /// Decode the 10-bit HDR10 clip (HEVC or AV1, 720p; VA-API with
+        /// --readback, or Vulkan Video).
+        #[arg(long)]
+        ten_bit: bool,
     },
+    /// Report what this machine offers for HDR video: the compositor's colour
+    /// management and the GPU's 10-bit decoding (Linux).
+    CheckHdr,
     /// Test UDP media bandwidth on a paired Hermes host without launching a game.
     NetworkTest {
         host: String,
@@ -256,8 +279,48 @@ fn fetch_artwork(client: &hestia_core::nvhttp::NvHttpClient, apps: &[hestia_core
     found
 }
 
+/// `hestia check-hdr`: what each piece of the Linux HDR video path finds on
+/// this machine. Nothing is changed and no stream is needed.
+fn check_hdr() {
+    #[cfg(target_os = "linux")]
+    {
+        let compositor = match hestia_media::wayland_colour::ColourManagement::query() {
+            Ok(c) => c.summary(),
+            Err(e) => e,
+        };
+        println!("Compositor: {compositor}");
+    }
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    for line in hestia_media::vaapi::describe_devices() {
+        println!("VA-API: {line}");
+    }
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    println!("VA-API: to try 10-bit decoding: hestia check-decode --backend vaapi --readback --ten-bit --codec hevc");
+    #[cfg(not(all(target_os = "linux", feature = "vaapi")))]
+    println!("VA-API: not in this build");
+    println!(
+        "EGL: the Hestia app checks for 10-bit window configs when its window opens (see its log and stream report)"
+    );
+    #[cfg(target_os = "linux")]
+    println!("Vulkan Video: to try 10-bit decoding: hestia check-decode --backend vulkan-video --ten-bit --codec hevc");
+    println!(
+        "Streams: the Hestia app offers HDR10 with HDR (beta) on, a 10-bit decoder and a screen in HDR mode (see its stream report)"
+    );
+}
+
 fn run(cli: Cli) -> Result<()> {
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    #[cfg(feature = "webtransport-status")]
+    if matches!(
+        &cli.command,
+        Command::Status {
+            probe_transport: true,
+            ..
+        }
+    ) && !data_dir.join("identity.json").is_file()
+    {
+        return Err("Hestia data directory has no existing paired-client identity".into());
+    }
     // A plain scan doesn't need (or create) an identity.
     if let Command::Discover { seconds, save: false } = cli.command {
         return discover(None, seconds);
@@ -268,6 +331,7 @@ fn run(cli: Cli) -> Result<()> {
         codec,
         height,
         fps,
+        ten_bit,
     } = cli.command
     {
         use hestia_media::VideoCodec;
@@ -286,7 +350,11 @@ fn run(cli: Cli) -> Result<()> {
             CheckCodec::Hevc => VideoCodec::Hevc,
             CheckCodec::Av1 => VideoCodec::Av1,
         };
-        println!("{}", benchmark::check_reference(backend, codec, height, fps)?);
+        println!("{}", benchmark::check_reference(backend, codec, height, fps, ten_bit)?);
+        return Ok(());
+    }
+    if let Command::CheckHdr = cli.command {
+        check_hdr();
         return Ok(());
     }
     let client = HestiaClient::open(&data_dir)?;
@@ -320,9 +388,17 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Command::Status { host } => {
-            let id = resolve(&client, &host)?.id;
-            print_snapshot(&timed("host_check", || client.refresh(&id))?);
+        Command::Status {
+            host,
+            #[cfg(feature = "webtransport-status")]
+            probe_transport,
+        } => {
+            let host = resolve(&client, &host)?;
+            #[cfg(feature = "webtransport-status")]
+            if probe_transport {
+                return transport_status::show(&client, &host);
+            }
+            print_snapshot(&timed("host_check", || client.refresh(&host.id))?);
         }
         Command::Pair { host, otp, passphrase } => {
             let id = resolve(&client, &host)?.id;
@@ -424,6 +500,10 @@ fn run(cli: Cli) -> Result<()> {
             snapshot,
             quit,
             audio,
+            #[cfg(feature = "webtransport-video")]
+            webtransport_video,
+            #[cfg(feature = "webtransport-video")]
+            webtransport_media,
         } => {
             let id = resolve(&client, &host)?.id;
             let mut settings = client.settings();
@@ -450,6 +530,10 @@ fn run(cli: Cli) -> Result<()> {
                     snapshot,
                     quit_after: quit,
                     play_audio: audio,
+                    #[cfg(feature = "webtransport-video")]
+                    webtransport_video,
+                    #[cfg(feature = "webtransport-video")]
+                    webtransport_media,
                 },
             )?;
         }
@@ -508,6 +592,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::CheckDecode { .. } => unreachable!("handled before opening the client"),
+        Command::CheckHdr => unreachable!("handled before opening the client"),
         Command::NetworkTest {
             host,
             bitrate,

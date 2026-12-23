@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use hestia_core::diagnosis::{self, Bottleneck, SpikeHistory};
 use hestia_core::report::StatsSample;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, Shortcuts};
-use hestia_core::stream::input::{GamepadState, Modifiers};
+use hestia_core::stream::input::{GamepadInfo, GamepadState, Modifiers, MotionSensor};
 use hestia_core::stream::{InputEvent, SessionListener, StreamEvent, StreamStats};
 use hestia_core::{HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
 use hestia_core::{StatsLayout, TouchMode, VideoRange};
@@ -17,6 +17,7 @@ use hestia_media::{DecodeStats, DecodingSink};
 use log::{info, warn};
 
 use super::launch::{Launch, LaunchAudio, LaunchStatus};
+use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
 use super::{Controller, Shared, spawn};
 use crate::controller_mouse::{self, ControllerMouse};
@@ -58,7 +59,7 @@ fn types_ascii_as_keys(snapshot: &HostSnapshot) -> bool {
 pub(super) struct ActiveStream {
     launch: Launch,
     revealed: Arc<AtomicBool>,
-    generation: u64,
+    pub(super) generation: u64,
     out: Output,
     host_id: String,
     /// Type printable ASCII from the on-screen keyboard as key taps.
@@ -71,6 +72,7 @@ pub(super) struct ActiveStream {
     present: Arc<Presentation>,
     /// The audio playback path's counters, for the report at the end.
     audio: Arc<hestia_media::AudioStats>,
+    pub(super) microphone: StreamMicrophone,
     /// Bluetooth, Wi-Fi and the audio route while the stream runs.
     radio: Arc<Mutex<RadioWatch>>,
     hdr: Arc<Mutex<HdrStatus>>,
@@ -215,6 +217,7 @@ struct Output {
     /// Local commands, as the device settings had them when the stream
     /// started (read once, not on every key).
     shortcuts: Shortcuts,
+    controller_model: Option<hestia_core::stream::input::ControllerModel>,
     /// Keys whose press ran a shortcut: their release must not reach the
     /// host either, or it would get a key-up without the key-down.
     swallowed_keys: Mutex<HashSet<u16>>,
@@ -646,6 +649,7 @@ impl SessionListener for Listener {
             }
             StreamEvent::Connected => report::lock(&self.report).event("connected"),
             StreamEvent::Rumble { gamepad, low, high } => platform::rumble(gamepad, low, high),
+            StreamEvent::MotionRate { gamepad, sensor, hz } => platform::set_motion_rate(gamepad, sensor, hz),
             StreamEvent::Terminated { reason, graceful } => {
                 info!("stream ended (graceful: {graceful}): {reason}");
                 *self.terminated.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
@@ -670,7 +674,7 @@ impl Controller {
         }
     }
 
-    fn active_stream(&self) -> std::sync::MutexGuard<'_, Option<ActiveStream>> {
+    pub(super) fn active_stream(&self) -> std::sync::MutexGuard<'_, Option<ActiveStream>> {
         self.stream.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -704,6 +708,8 @@ impl Controller {
     ) -> Result<(), String> {
         let (decoder, formats) = video.decoder;
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
+        let (ask_microphone, mut microphone_notice) = microphone::wanted(launched.settings.microphone);
+        config.microphone = ask_microphone;
         let requested = launched.settings.video_range;
         if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
             config.hdr10plus_codecs = video.hdr10plus_codecs.clone();
@@ -745,7 +751,8 @@ impl Controller {
         #[cfg(target_os = "android")]
         let config = platform::configure_stream_network(config);
         hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut report::lock(&session_report));
-        let decoder_notice = vulkan_decode_notice(launched.settings.vulkan_decode, decoder.name());
+        let decoder_notice =
+            vulkan_decode_notice(launched.settings.vulkan_decode, launched.request.hdr, decoder.name());
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,
@@ -909,6 +916,10 @@ impl Controller {
             }
             return Err("cancelled".into());
         }
+        let microphone = session.microphone();
+        if ask_microphone && microphone.is_none() {
+            microphone_notice = Some(microphone::NOT_TAKEN);
+        }
         let previous = streams.replace(ActiveStream {
             launch,
             revealed,
@@ -917,6 +928,7 @@ impl Controller {
                 session,
                 held: Mutex::new(Held::default()),
                 shortcuts: launched.settings.shortcuts,
+                controller_model: launched.settings.controller_model,
                 swallowed_keys: Mutex::new(HashSet::new()),
             },
             host_id,
@@ -928,6 +940,7 @@ impl Controller {
             decode,
             present,
             audio,
+            microphone: StreamMicrophone::new(microphone),
             radio,
             hdr,
             host_notices: launched
@@ -937,18 +950,24 @@ impl Controller {
                 .unwrap_or_default()
                 .into_iter()
                 .chain(decoder_notice)
+                .chain(microphone_notice.map(str::to_owned))
                 .collect(),
         });
         drop(streams);
         if let Some(previous) = previous {
             previous.present.close();
-            spawn("hestia-stream-stop", move || previous.out.session.stop());
+            spawn("hestia-stream-stop", move || {
+                drop(previous.microphone);
+                previous.out.session.stop();
+            });
         }
         if let Some(reason) = listener.terminated.lock().unwrap_or_else(|p| p.into_inner()).take() {
             self.end_stream(Some(generation), Some(reason), false);
             return Ok(());
         }
+        self.open_microphone(generation);
         let pad = launched.settings.onscreen_controller;
+        platform::set_device_motion(launched.settings.device_motion);
         if clipboard && launched.settings.clipboard_sync {
             self.start_clipboard_sync(generation, clipboard_host);
         }
@@ -1087,9 +1106,11 @@ impl Controller {
                 present,
                 launch,
                 audio,
+                microphone,
                 radio,
                 ..
             } = active;
+            drop(microphone);
             let totals = session.stop_with_stats();
             let radio = std::mem::take(&mut *radio.lock().unwrap_or_else(|p| p.into_inner()));
             let radio_at_end = if radio.start.is_empty() {
@@ -1139,6 +1160,47 @@ impl Controller {
                     "decoder",
                     *decode.decoder.lock().unwrap_or_else(|p| p.into_inner()),
                 );
+                #[cfg(target_os = "linux")]
+                {
+                    // What the HDR video path found here: 10-bit is offered
+                    // only with HDR on, a 10-bit decoder and an HDR screen.
+                    let section = "HDR on this client";
+                    r.field(
+                        section,
+                        "compositor",
+                        hestia_media::wayland_colour::checked().unwrap_or("not checked"),
+                    );
+                    r.field(
+                        section,
+                        "10-bit window (EGL)",
+                        c.gpu_window
+                            .status
+                            .ten_bit_window()
+                            .unwrap_or_else(|| "not checked".into()),
+                    );
+                    #[cfg(feature = "vaapi")]
+                    r.field(
+                        section,
+                        "VA-API 10-bit decoding",
+                        match hestia_media::vaapi::ten_bit_codecs() {
+                            Some([]) => "none".to_owned(),
+                            Some(codecs) => format!("{codecs:?}"),
+                            None => "not checked".to_owned(),
+                        },
+                    );
+                    #[cfg(feature = "vaapi")]
+                    r.field(
+                        section,
+                        "VA-API HDR10 offer",
+                        hestia_media::vaapi::ten_bit_offer().unwrap_or_else(|| "not checked".into()),
+                    );
+                    #[cfg(feature = "vulkan-video")]
+                    r.field(
+                        section,
+                        "Vulkan Video HDR10 offer",
+                        hestia_media::vulkan_video::ten_bit_offer().unwrap_or_else(|| "not checked".into()),
+                    );
+                }
                 r.field("Decoder totals", "decoded", decode.decoded.load(Ordering::Relaxed));
                 r.field("Decoder totals", "dropped", decode.dropped.load(Ordering::Relaxed));
                 r.field("Decoder totals", "errors", decode.errors.load(Ordering::Relaxed));
@@ -1261,6 +1323,7 @@ impl Controller {
                 }
                 for (stage, histogram) in [
                     ("GPU picture ready to draw submission", &gpu.ready_to_draw),
+                    ("copied picture upload (render thread)", &gpu.planar_upload),
                     ("first packet to GPU draw submission", &gpu.receive_to_draw),
                     ("GPU draw submission to on screen", &glass.draw_to_glass),
                     ("first packet to on screen", &glass.receive_to_glass),
@@ -1314,6 +1377,7 @@ impl Controller {
                 ui.set_stream_banner(String::new());
                 ui.set_pointer_capture(false);
                 ui.set_stream_mouse_capture(false);
+                ui.set_stream_microphone(None);
             });
             c.drop_ended_stream_notes();
             if let Some(reason) = reason {
@@ -1816,11 +1880,25 @@ impl Controller {
         }
     }
 
+    /// A controller's motion, unless the menu or another window has the input.
+    pub(super) fn stream_motion(&self, index: u8, sensor: MotionSensor, value: [f32; 3]) {
+        if let Some(active) = self.active_stream().as_ref().filter(|a| a.input.focused) {
+            active.out.send(&InputEvent::GamepadMotion { index, sensor, value });
+        }
+    }
+
     /// Take local commands out of the controller state before forwarding it.
-    pub(super) fn stream_gamepad(self: &Shared, mut state: GamepadState) {
+    pub(super) fn stream_gamepad(self: &Shared, mut state: GamepadState, arrival: Option<GamepadInfo>) {
         let (action, toggled, timer) = {
             let mut guard = self.active_stream();
             let Some(active) = guard.as_mut() else { return };
+            if let Some(mut info) = arrival {
+                info.model = active.out.controller_model.or(info.model);
+                active.out.send(&InputEvent::GamepadArrival {
+                    index: state.index,
+                    info,
+                });
+            }
             let pad = &mut active.pad_shortcuts[usize::from(state.index)];
             let focused = active.input.focused;
             let action = pad.route(&mut state, active.out.shortcuts.gamepad, focused);
@@ -1968,10 +2046,16 @@ impl Controller {
 }
 
 /// The short notice when Vulkan Video decoding was asked for but another
-/// decoder runs (the log says why).
-fn vulkan_decode_notice(requested: bool, decoder: &str) -> Option<String> {
-    (requested && cfg!(target_os = "linux") && !decoder.starts_with("Vulkan Video"))
-        .then(|| format!("Vulkan Video decoding is unavailable here, so {decoder} decodes this stream."))
+/// decoder runs (the log says why). With HDR on, that is usually because
+/// the other one decodes 10-bit.
+fn vulkan_decode_notice(requested: bool, hdr: bool, decoder: &str) -> Option<String> {
+    (requested && cfg!(target_os = "linux") && !decoder.starts_with("Vulkan Video")).then(|| {
+        if hdr {
+            format!("Vulkan Video can't decode HDR here, so {decoder} decodes this stream.")
+        } else {
+            format!("Vulkan Video decoding is unavailable here, so {decoder} decodes this stream.")
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1979,13 +2063,18 @@ mod tests {
 
     #[test]
     fn a_vulkan_decode_fallback_gets_a_notice() {
-        assert_eq!(super::vulkan_decode_notice(false, "VA-API (hardware)"), None);
+        assert_eq!(super::vulkan_decode_notice(false, false, "VA-API (hardware)"), None);
         assert_eq!(
-            super::vulkan_decode_notice(true, "Vulkan Video (FFmpeg, hardware)"),
+            super::vulkan_decode_notice(true, true, "Vulkan Video (FFmpeg, hardware)"),
             None
         );
-        let notice = super::vulkan_decode_notice(true, "VA-API (hardware)");
+        let notice = super::vulkan_decode_notice(true, false, "VA-API (hardware)");
         assert_eq!(notice.is_some(), cfg!(target_os = "linux"));
+        let hdr = super::vulkan_decode_notice(true, true, "VA-API (hardware)");
+        assert_eq!(
+            hdr.is_some_and(|n| n.contains("can't decode HDR")),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]

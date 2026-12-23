@@ -8,6 +8,9 @@ use crate::sink::{AudioFormat, VideoCodec, VideoFormat};
 pub const SS_ENC_CONTROL_V2: u32 = 0x01;
 pub const SS_ENC_VIDEO: u32 = 0x02;
 pub const SS_ENC_AUDIO: u32 = 0x04;
+/// Apollo's microphone passthrough: the host takes the client's microphone,
+/// always encrypted.
+pub const SS_ENC_MICROPHONE: u32 = 0x08;
 
 // Host feature bits (`x-ss-general.featureFlags`).
 
@@ -90,6 +93,25 @@ impl HostSdp {
 
     pub fn supports_rfi(&self) -> bool {
         self.raw.contains("x-nv-video[0].refPicInvalidation")
+    }
+
+    pub fn controller_protocol(&self) -> crate::input::ControllerProtocol {
+        use crate::input::ControllerProtocol;
+        if self
+            .raw
+            .lines()
+            .any(|l| l.trim() == "a=x-hermes-general.controllerModels:1")
+        {
+            ControllerProtocol::ModelV1
+        } else if self
+            .raw
+            .lines()
+            .any(|l| l.trim().starts_with("a=x-ss-general.featureFlags:"))
+        {
+            ControllerProtocol::Family
+        } else {
+            ControllerProtocol::StateOnly
+        }
     }
 
     pub fn feature_flags(&self) -> u32 {
@@ -426,6 +448,26 @@ pub fn build_announce(p: &AnnounceParams) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_models_require_explicit_version_support() {
+        use crate::input::ControllerProtocol;
+        assert_eq!(HostSdp::new("").controller_protocol(), ControllerProtocol::StateOnly);
+        assert_eq!(
+            HostSdp::new("a=x-ss-general.featureFlags:0\r\n").controller_protocol(),
+            ControllerProtocol::Family
+        );
+        assert_eq!(
+            HostSdp::new("a=x-ss-general.featureFlags:3\r\na=x-hermes-general.controllerModels:1\r\n")
+                .controller_protocol(),
+            ControllerProtocol::ModelV1
+        );
+        assert_eq!(
+            HostSdp::new("a=x-ss-general.featureFlags:3\na=x-hermes-general.controllerModels:10\n")
+                .controller_protocol(),
+            ControllerProtocol::Family
+        );
+    }
 
     const HERMES_DESCRIBE: &str = "a=x-ss-general.featureFlags:3\n\
 a=x-ss-general.encryptionSupported:7\n\

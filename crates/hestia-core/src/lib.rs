@@ -34,7 +34,7 @@ use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
     AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LaunchRequest, LaunchResponse, NvHttpClient,
-    PairingOutcome, PairingPin, ServerInfo,
+    PairingOutcome, PairingPin, ServerInfo, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -429,6 +429,11 @@ impl StreamDetails {
 }
 
 impl ManagedStream {
+    /// Where to send the microphone, if the host takes it.
+    pub fn microphone(&self) -> Option<std::sync::Arc<stream::MicrophoneSender>> {
+        self.stream.microphone()
+    }
+
     pub fn details(&self) -> StreamDetails {
         let details = self.stream.negotiated();
         StreamDetails {
@@ -598,6 +603,8 @@ impl LaunchedSession {
             hdr_game_peak_nits: None,
             audio_channels: self.request.audio.channel_count() as u8,
             audio_channel_mask: self.request.audio.channel_mask(),
+            // For callers that open one: the host makes it its input.
+            microphone: false,
             remote_input_key: self.request.remote_input_key,
             remote_input_key_id: self.request.remote_input_key_id,
             streaming_remotely,
@@ -1505,6 +1512,64 @@ impl HestiaClient {
         device: &DeviceInfo,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
+        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Off, select)
+    }
+
+    /// Opt in to an experimental mirrored media offer for this launch only.
+    /// The regular GameStream configuration is still returned.
+    pub fn launch_with_media_mirror(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        settings: StreamSettings,
+    ) -> Result<LaunchedSession> {
+        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Native, |_| Ok((settings, ())))
+            .map(|(session, ())| session)
+    }
+
+    /// Request a media offer for one enrolled browser while starting a GameStream session.
+    pub fn launch_with_browser_media_mirror(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        settings: StreamSettings,
+        public_key: [u8; 65],
+    ) -> Result<LaunchedSession> {
+        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Browser(public_key), |_| {
+            Ok((settings, ()))
+        })
+        .map(|(session, ())| session)
+    }
+
+    /// Request a browser mirror with controller input for this paired launch.
+    pub fn launch_with_browser_gamepad_mirror(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        settings: StreamSettings,
+        public_key: [u8; 65],
+    ) -> Result<LaunchedSession> {
+        self.launch_with_video_options(
+            id,
+            app_id,
+            device,
+            MediaMirrorRequest::BrowserGamepad(public_key),
+            |_| Ok((settings, ())),
+        )
+        .map(|(session, ())| session)
+    }
+
+    fn launch_with_video_options<T>(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        media_mirror: MediaMirrorRequest,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+    ) -> Result<(LaunchedSession, T)> {
         let record = self.host(id)?;
         if !record.is_paired() {
             return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
@@ -1553,6 +1618,7 @@ impl HestiaClient {
         request.virtual_display = settings.virtual_display && server_info.virtual_display_capable;
         request.prefer_vulkan_video = settings.prefers_vulkan_encoder();
         request.strict_gpu_only = settings.strict_gpu_only;
+        request.media_mirror = media_mirror;
         if settings.scale_factor != 100 {
             request.scale_factor = Some(settings.scale_factor);
         }
@@ -1736,6 +1802,7 @@ pub fn add_stream_config_to_report(c: &hestia_stream::StreamConfig, decoder: &st
     r.field("Stream", "packet size", c.packet_size);
     r.field("Stream", "remote (WAN)", c.streaming_remotely);
     r.field("Stream", "media encryption policy", c.media_encryption.label());
+    r.field("Stream", "microphone", if c.microphone { "requested" } else { "off" });
 }
 
 /// Adds what the RTSP handshake settled on to a report.
@@ -1857,6 +1924,8 @@ mod tests {
                 codec_mode_support: None,
                 authenticated_peer: None,
                 strict_gpu_only: false,
+                webtransport_media: None,
+                browser_media: None,
             },
             server_info: ServerInfo {
                 codec_mode_support: 0x0101,

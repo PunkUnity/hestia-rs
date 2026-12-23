@@ -57,8 +57,11 @@ def capture(cli, workload, args, timeout):
             [*cli, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, errors="replace", timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
-        return {"workload": workload, "ok": False, "error": "timeout", "timings": []}
+    except subprocess.TimeoutExpired as error:
+        stderr = error.stderr or ""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        return {"workload": workload, "ok": False, "error": "timeout", "timings": read_timings(stderr)}
     except OSError:
         return {"workload": workload, "ok": False, "error": "cli_unavailable", "timings": []}
     measurements = read_timings(result.stderr)
@@ -163,6 +166,7 @@ def main():
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--app", help="opt in to launch/resume timing for this app")
+    parser.add_argument("--stream-only", action="store_true", help="capture stream timing without status or artwork")
     parser.add_argument("--quit-after", action="store_true", help="quit the named app after each stream sample")
     args = parser.parse_args()
     if args.runs < 1:
@@ -171,6 +175,8 @@ def main():
         parser.error("--rtt-ms must be finite and nonnegative")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
+    if args.stream_only and args.app is None:
+        parser.error("--stream-only requires --app")
     if args.quit_after and args.app is None:
         parser.error("--quit-after requires --app")
     if (args.baseline_hestia is None) != (args.baseline_client_revision is None):
@@ -197,10 +203,12 @@ def main():
         except (OSError, subprocess.SubprocessError) as error:
             parser.exit(1, f"Hestia {label} CLI version check failed: {error}\n")
         clients[label] = [binary, "--timing"]
-    workloads = [
-        ("status", ["status", args.host]),
-        ("apps", ["apps", args.host, "--artwork"]),
-    ]
+    workloads = []
+    if not args.stream_only:
+        workloads.extend([
+            ("status", ["status", args.host]),
+            ("apps", ["apps", args.host, "--artwork"]),
+        ])
     if args.app is not None:
         stream = [
             "stream", args.host, args.app, "--width", "1920", "--height", "1080",
@@ -234,6 +242,9 @@ def main():
         }
         for label, (_, revision) in builds.items()
     }
+    if args.stream_only:
+        for report in reports.values():
+            report["stream_only"] = True
     report = reports["candidate"]
     if "baseline" in reports:
         from compare import compare

@@ -685,11 +685,10 @@ impl Renderer {
                     if self.planar.is_none() {
                         self.planar = Some(YuvPass::new(*get_proc_address)?);
                     }
-                    self.planar
-                        .as_mut()
-                        .unwrap()
-                        .draw_picture(picture)
-                        .map(|draw| (draw, None))
+                    let started = Instant::now();
+                    let draw = self.planar.as_mut().unwrap().draw_picture(picture)?;
+                    presentation.gpu.planar_upload.record(started.elapsed());
+                    Ok((draw, None))
                 })()
             }
             _ => return,

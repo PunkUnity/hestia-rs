@@ -524,6 +524,10 @@ impl View for SlintView<'_> {
     fn stream_video_scale(&self) -> Option<i32> {
         Some(self.0.get_stream_video_scale())
     }
+    fn set_stream_microphone(&self, on: Option<bool>) {
+        self.0.set_stream_microphone_available(on.is_some());
+        self.0.set_stream_microphone(on == Some(true));
+    }
     fn set_stream_mouse_capture(&self, on: bool) {
         self.0.set_stream_mouse_capture(on);
     }
@@ -580,6 +584,7 @@ impl View for SlintView<'_> {
         w.set_cfg_virtual_display(form.virtual_display);
         w.set_cfg_prefer_vulkan_video(form.prefer_vulkan_video);
         w.set_cfg_host_audio(form.host_audio);
+        w.set_cfg_microphone(form.microphone);
         w.set_cfg_media_encryption(form.media_encryption);
         w.set_cfg_gamescope(form.gamescope);
         w.set_cfg_optimize(form.optimize);
@@ -594,6 +599,8 @@ impl View for SlintView<'_> {
         w.set_cfg_gpu_video(form.gpu_video);
         w.set_cfg_direct_video(form.direct_video);
         w.set_cfg_allow_tearing(form.allow_tearing);
+        w.set_cfg_controller_model(form.controller_model);
+        w.set_cfg_device_motion(form.device_motion);
         w.set_cfg_frame_pacing(form.frame_pacing);
         w.set_cfg_show_video_through_loss(form.show_video_through_loss);
         w.set_cfg_strict_gpu_only(form.strict_gpu_only);
@@ -621,6 +628,7 @@ impl View for SlintView<'_> {
             virtual_display: w.get_cfg_virtual_display(),
             prefer_vulkan_video: w.get_cfg_prefer_vulkan_video(),
             host_audio: w.get_cfg_host_audio(),
+            microphone: w.get_cfg_microphone(),
             media_encryption: w.get_cfg_media_encryption(),
             gamescope: w.get_cfg_gamescope(),
             optimize: w.get_cfg_optimize(),
@@ -635,6 +643,8 @@ impl View for SlintView<'_> {
             gpu_video: w.get_cfg_gpu_video(),
             direct_video: w.get_cfg_direct_video(),
             allow_tearing: w.get_cfg_allow_tearing(),
+            controller_model: w.get_cfg_controller_model(),
+            device_motion: w.get_cfg_device_motion(),
             frame_pacing: w.get_cfg_frame_pacing(),
             show_video_through_loss: w.get_cfg_show_video_through_loss(),
             strict_gpu_only: w.get_cfg_strict_gpu_only(),
@@ -791,6 +801,8 @@ pub(crate) fn wire(ui: &AppWindow, controller: &Arc<Controller>) {
     ui.on_stream_input_focus(move |on| c.stream_input_focus(on));
     let c = controller.clone();
     ui.on_stream_toggle_mouse_capture(move || c.toggle_mouse_capture());
+    let c = controller.clone();
+    ui.on_stream_toggle_microphone(move || c.toggle_microphone());
     let c = controller.clone();
     ui.on_settings_custom_resolution(move |text| c.custom_resolution(&text));
     let c = controller.clone();

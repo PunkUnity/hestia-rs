@@ -32,6 +32,36 @@ provide measurement and parsing support for the next step.
    changes. Report new connections, reuses, stale retries, and latency from
    the same workloads used for the baseline.
 
+### Packaged Hermes HTTPS comparison
+
+The signed baseline from [#142](https://github.com/Open-Pantheon/hestia/pull/142)
+and the signed reuse client from [#144](https://github.com/Open-Pantheon/hestia/pull/144)
+were tested against Hermes `0.8.1+e36d94d` from the
+[Ubuntu 24.04 package build](https://github.com/Open-Pantheon/Hermes/actions/runs/50608841446).
+Each four-worker batch on the original reuse client received 18 of 20 covers.
+The two failed handshakes attempted TLS session resumption. The corrected
+client performed full TLS authentication on new sockets and kept negotiated
+HTTP/1.1 connections open for eligible reads.
+
+The candidate was rebuilt from `9c8700a` with the same NVHTTP fix as
+`6f3f945`. A TUN relay delayed both directions between separate Linux
+network namespaces. The table uses the mean RTT from ICMP probes and five
+fresh CLI trials per build at each delay. Each workload entry gives median
+and p95 in milliseconds. With five trials, p95 is the largest sample.
+
+| Observed RTT (ms) | Host check baseline | Host check with reuse | Artwork batch baseline | Artwork batch with reuse |
+| ---: | ---: | ---: | ---: | ---: |
+| 5.3 | 136 / 213 | 156 / 189 | 785 / 1,062 | 169 / 242 |
+| 54.6 | 644 / 728 | 526 / 634 | 1,729 / 1,921 | 526 / 661 |
+| 108.5 | 1,161 / 1,475 | 953 / 1,023 | 2,564 / 3,066 | 860 / 1,027 |
+
+Both builds received all 20 covers in all 15 trials. For the app-list and
+artwork workload, median TLS handshakes fell from 21 to 5 and reused reads
+rose from 0 to 16. A host check used two handshakes instead of three. The
+5.3 ms profile had a slower candidate median host check. These measurements
+cover a packaged host on simulated routes. Physical LAN and internet runs,
+launch and resume timing, and sustained media measurements are still pending.
+
 ### Measure the baseline
 
 Use a paired client and the same Hermes build, app, artwork library, codec,
@@ -94,6 +124,64 @@ header, and HTTP/1.0. The fixture exercised a closing mutation response and
 an artwork error. Hermes checks the current paired-device record on each
 GameStream request.
 
+### Packaged Hermes RTSP launch and resume
+
+The release CLI at `6a1d086` connected to Hermes `0.8.1+e36d94d` from the
+[Ubuntu 24.04 package build](https://github.com/Open-Pantheon/Hermes/actions/runs/50608841446).
+The host captured a 1920×1080 X11 display under Xvfb and encoded H.264 with
+libx264. The client counted received frames. A TUN relay delayed IP packets in
+both directions between two Linux network namespaces. Three fresh CLI runs
+per cohort produced these medians and p95s in milliseconds. With three
+trials, p95 is the largest sample.
+
+| Operation | Observed RTT (ms) | RTSP through stream connect | First frame ready |
+| --- | ---: | ---: | ---: |
+| Launch | 4.4 | 51 / 68 | 782 / 995 |
+| Launch | 73.9 | 777 / 887 | 2,414 / 2,724 |
+| Launch | 100.8 | 1,773 / 1,778 | 4,362 / 5,011 |
+| Resume | 10.7 | 56 / 83 | 517 / 1,615 |
+| Resume | 51.4 | 788 / 791 | 1,903 / 2,651 |
+| Resume | 100.7 | 1,640 / 1,649 | 3,544 / 4,136 |
+
+At about 100 ms RTT, each of the seven RTSP exchanges spent roughly one RTT
+opening TCP and another on the request and response. A separate five-second
+stream sent a tone to the PulseAudio sink selected by Hermes. With libx264
+video and Opus audio enabled, the client received 876 audio packets with zero
+missing audio packets. The client counted packets and the first received video
+frame. Playback quality, display presentation, sustained motion, and physical
+LAN and internet measurements remain open.
+
+### Negotiated RTSP socket preconnection
+
+Hermes advertises support in its OPTIONS reply. The Hestia draft starts
+opening the next socket during an exchange when the initial OPTIONS
+transaction takes at least 40 ms. Requests still go out in order. A missing
+capability or an unusable speculative socket leaves the rest of the handshake
+on the serial connection path.
+
+The comparison used the Ubuntu 24.04 package built for Hermes #282 and one
+Hestia test binary with a benchmark switch for the optimization. Each row
+alternated three cold launches per variant. The host captured a 1080p60 X11
+fixture and the client counted frames. The RTT column is the median of four
+ICMP probes on each shaped link.
+
+| ICMP median RTT | Median stream connect, serial → preconnect | Median launch to first frame ready |
+| ---: | ---: | ---: |
+| 3.5 ms | 61 → 54 ms | 568 → 510 ms |
+| 60.1 ms | 945 → 553 ms | 2,569 → 2,377 ms |
+| 101.7 ms | 1,534 → 1,031 ms | 3,728 → 3,206 ms |
+
+All 18 launches succeeded. The connection phase stayed serial in both
+variants at 3.5 ms because OPTIONS was below the threshold. That RTT profile
+had one 184 ms ICMP outlier. At 101.7 ms the total wait in the seven TCP
+connect phases fell from 708 ms to 203 ms. The rest of first-frame ready
+includes host app startup and capture. These samples use simulated delay
+and a headless fixture. Physical network and presentation measurements
+remain open.
+
+[Hestia client draft](https://github.com/PunkUnity/hestia-rs/pull/10) ·
+[Hermes CI package](https://github.com/Open-Pantheon/Hermes/actions/runs/50621173091)
+
 ### HTTPS artwork fixture
 
 Five runs per delay used a paired HTTPS fixture, one app list and 20 covers
@@ -135,8 +223,56 @@ connections.
 At 200 ms of configured payload delay, the same candidate completed the app
 list and artwork in a median of 2.74 s without the offer and 1.88 s with it.
 The matrix covers the release client, negotiation, and stale-connection
-fallback against the fixture. Paired Hermes LAN and WAN data and launch
-and resume measurements remain pending.
+fallback against the fixture. Physical LAN and internet measurements remain pending.
+
+### Packet-level LAN and internet simulation
+
+A userspace TUN relay joined separate Linux network namespaces. It delayed
+IP packets in each direction, including TCP and TLS handshakes. ICMP probes
+measured the resulting RTT. The fixtures used signed release CLI builds from
+[#142](https://github.com/Open-Pantheon/hestia/pull/142) and
+[#144](https://github.com/Open-Pantheon/hestia/pull/144).
+
+Each workload used five fresh-process trials per build and four artwork
+workers. The table gives median wall time per operation. All app-list runs
+returned 20 covers. App list plus artwork used 21 TLS handshakes in the
+baseline and five with reuse across all four RTT profiles. Host check used
+three and two handshakes, respectively.
+
+| Measured RTT | Host check before / after | 20-cover batch before / after |
+| ---: | ---: | ---: |
+| 2.8 ms | 105 / 82 ms | 299 / 49 ms |
+| 50.7 ms | 548 / 457 ms | 1158 / 416 ms |
+| 102.4 ms | 1037 / 826 ms | 2109 / 727 ms |
+| 201.1 ms | 2044 / 1622 ms | 4158 / 1431 ms |
+
+The launch fixture served a prerecorded frame through Hestia's GameStream
+test host. The table gives median first frame ready for decoding over three
+trials per build. The launch and resume workloads used five TLS handshakes
+with either build.
+
+| Operation | Measured RTT | First frame ready before / after |
+| --- | ---: | ---: |
+| launch | 4.5 ms | 149 / 136 ms |
+| launch | 51.0 ms | 1641 / 1594 ms |
+| launch | 101.1 ms | 3208 / 3113 ms |
+| resume | 101.5 ms | 3107 / 3199 ms |
+
+The native status probe from [#145](https://github.com/Open-Pantheon/hestia/pull/145)
+used the linked [Hermes adapter](https://github.com/Open-Pantheon/Hermes/pull/277)
+and a fixture for paired capability discovery. The status clock starts
+after discovery. Each row contains five runs.
+
+| Measured RTT | UDP | WebTransport selected | Median status time |
+| ---: | --- | ---: | ---: |
+| 3.8 ms | available | 5/5 | 70 ms |
+| 102.8 ms | available | 3/5 | 483 ms |
+| 102.5 ms | blocked | 0/5 | 507 ms |
+
+The probe used GameStream when the capability advertisement was absent and
+refused status after pairing was revoked in each profile. Physical-network
+timing, production capture, decoding and presentation require a deployed
+host and a client.
 
 ### LAN and internet measurements
 
@@ -162,6 +298,29 @@ pass with sustained motion to expose queue growth. Measure first-frame-ready
 and first-frame-present separately. Keep timing traces from different clocks
 out of an end-to-end sum unless the clocks were synchronized and their
 measurement error was recorded.
+
+### RTSP connection overlap experiment
+
+The current handshake opens seven sequential TCP sockets. A local experiment
+started connecting the next socket while receiving the current response. Each
+RTSP request still waited for the preceding request to finish. The comparison
+alternated three cold launches per variant at each delay, using one Hestia
+binary and the same packaged Hermes host under Xvfb. Delay was shaped in an
+isolated network fixture.
+
+| Measured RTT | Median stream connect, serial → overlap | Median TCP wait per handshake | Median first frame ready |
+| ---: | ---: | ---: | ---: |
+| 3.5 ms | 65 → 64 ms | 20 → 6 ms | 745 → 1,143 ms |
+| 72.5 ms | 801 → 476 ms | 369 → 51 ms | 2,294 → 2,055 ms |
+| 103.2 ms | 1,574 → 943 ms | 721 → 104 ms | 3,967 → 3,897 ms |
+
+All 18 launches succeeded. Total first-frame time includes variable app
+startup and capture time. The prototype ran from the first OPTIONS exchange.
+A negotiated implementation would need to learn host support before opening
+an extra socket, so this experiment represents an upper bound on the number
+of exchanges it could overlap. The later negotiated implementation ships in
+[Hestia #153](https://github.com/Open-Pantheon/hestia/pull/153) and
+[Hermes #282](https://github.com/Open-Pantheon/Hermes/pull/282).
 
 ## WebTransport and protocol v2
 
