@@ -162,7 +162,8 @@ and OpenH264 decodes.
   let a surface be exported as a DMA-BUF and imported back, which decoding
   into shared memory needs, or at least exported (see **Memory**; the
   NVIDIA driver exports one layer per plane and its pictures are always
-  copied out, see `copies_only`). The formats
+  copied out, see `copies_only`). If another GPU than the window's decodes,
+  its pictures are copied too, and Strict GPU-only refuses it. The formats
   offered to the host are the codecs the device decodes, plus OpenH264's
   H.264 when the device has none.
 * **Negotiation**: during the RTSP handshake each candidate format is
