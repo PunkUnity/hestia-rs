@@ -492,8 +492,22 @@ async fn send_reliable_track(
         header[4..8].copy_from_slice(&packet.sequence.to_be_bytes());
         header[8..].copy_from_slice(&packet.timestamp_us.to_be_bytes());
         tokio::time::timeout(RELIABLE_WRITE_TIMEOUT, async {
-            stream.write_all(&header).await?;
-            stream.write_all(payload).await
+            match track {
+                Track::Video => {
+                    stream.write_all(&header).await?;
+                    stream.write_all(payload).await
+                }
+                Track::Opus => {
+                    // Keep the header and the small Opus payload in one QMux
+                    // write. Copying a large video access unit would be costly.
+                    let mut record = [0; 16 + MAX_OPUS_PACKET_BYTES];
+                    let record = &mut record[..header.len() + payload.len()];
+                    let (record_header, record_payload) = record.split_at_mut(header.len());
+                    record_header.copy_from_slice(&header);
+                    record_payload.copy_from_slice(payload);
+                    stream.write_all(record).await
+                }
+            }
         })
         .await??;
         counters_track.record_submission(age, started.elapsed());
@@ -674,6 +688,7 @@ mod tests {
     #[derive(Default)]
     struct TestStream {
         bytes: Vec<u8>,
+        writes: Vec<usize>,
         stall_payload: bool,
     }
 
@@ -683,6 +698,7 @@ mod tests {
                 std::future::pending::<()>().await;
             }
             self.bytes.extend_from_slice(bytes);
+            self.writes.push(bytes.len());
             Ok(())
         }
     }
@@ -719,6 +735,8 @@ mod tests {
             ]
             .concat()
         );
+        assert_eq!(video.writes, [1, 16, 3]);
+        assert_eq!(opus.writes, [1, 18]);
         assert_eq!(counters.video.submitted, 1);
         assert_eq!(counters.opus.submitted, 1);
     }
