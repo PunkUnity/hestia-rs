@@ -71,8 +71,10 @@ and rotate the browser TLS identity. The native paired listener authenticates
 its own sessions with the GameStream client certificate.
 
 To sample controller arrival with and without media, run the opt-in
-loopback benchmark from the repository root. The report measures from
-each client write to the host's controller queue poll.
+loopback benchmark from the repository root. It exercises the same
+load on a direct socket and through a relay that holds each packet for
+50 ms in each direction. The report measures from each client write
+to the host's controller queue poll.
 
 ```sh
 cargo test --locked --manifest-path tools/webtransport-control-spike/Cargo.toml \

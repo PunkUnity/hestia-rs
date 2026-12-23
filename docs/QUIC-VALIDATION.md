@@ -483,6 +483,23 @@ the Rust WebTransport client and measures through the controller
 queue. Platform injection and input-to-presentation latency still
 need device measurements.
 
+The follow-up ran fresh direct and delayed sessions with the same workload.
+A loopback UDP relay held packets for 50 ms in each direction, giving a
+configured 100 ms round trip. The relay applied a fixed delay to intact
+packets. Each row is three runs of 120 inputs, all received in order.
+
+| One-way delay | Media | Median per-run p50 | Median per-run p95 | Largest observed delay |
+| ---: | --- | ---: | ---: | ---: |
+| 0 ms | Idle | 3.48 ms | 6.57 ms | 161.16 ms |
+| 0 ms | Video and Opus | 3.64 ms | 9.61 ms | 126.56 ms |
+| 50 ms | Idle | 54.85 ms | 60.81 ms | 181.15 ms |
+| 50 ms | Video and Opus | 56.44 ms | 141.17 ms | 191.00 ms |
+
+The delayed per-run p95 ranged from 57.49 to 134.77 ms idle and from
+59.09 to 144.27 ms with media. These ranges include scheduler variation
+in the single-process fixture. The measurements end at the host
+controller queue and leave hardware and internet path timing open.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
