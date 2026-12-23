@@ -151,6 +151,37 @@ missing audio packets. The client counted packets and the first received video
 frame. Playback quality, display presentation, sustained motion, and physical
 LAN and internet measurements remain open.
 
+### Negotiated RTSP socket preconnection
+
+Hermes advertises support in its OPTIONS reply. The Hestia draft starts
+opening the next socket during an exchange when the initial OPTIONS
+transaction takes at least 40 ms. Requests still go out in order. A missing
+capability or an unusable speculative socket leaves the rest of the handshake
+on the serial connection path.
+
+The comparison used the Ubuntu 24.04 package built for Hermes #282 and one
+Hestia test binary with a benchmark switch for the optimization. Each row
+alternated three cold launches per variant. The host captured a 1080p60 X11
+fixture and the client counted frames. The RTT column is the median of four
+ICMP probes on each shaped link.
+
+| ICMP median RTT | Median stream connect, serial → preconnect | Median launch to first frame ready |
+| ---: | ---: | ---: |
+| 3.5 ms | 61 → 54 ms | 568 → 510 ms |
+| 60.1 ms | 945 → 553 ms | 2,569 → 2,377 ms |
+| 101.7 ms | 1,534 → 1,031 ms | 3,728 → 3,206 ms |
+
+All 18 launches succeeded. The connection phase stayed serial in both
+variants at 3.5 ms because OPTIONS was below the threshold. That RTT profile
+had one 184 ms ICMP outlier. At 101.7 ms the total wait in the seven TCP
+connect phases fell from 708 ms to 203 ms. The rest of first-frame ready
+includes host app startup and capture. These samples use simulated delay
+and a headless fixture. Physical network and presentation measurements
+remain open.
+
+[Hestia client draft](https://github.com/PunkUnity/hestia-rs/pull/10) ·
+[Hermes CI package](https://github.com/Open-Pantheon/Hermes/actions/runs/50621173091)
+
 ### HTTPS artwork fixture
 
 Five runs per delay used a paired HTTPS fixture, one app list and 20 covers
