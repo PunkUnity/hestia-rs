@@ -16,14 +16,15 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use hestia_stream::{EncodedFrame, VideoCodec, VideoFormat};
 use libloading::Library;
-use log::{debug, info};
+use log::{debug, info, warn};
 
-use crate::decode::{DecodedFrame, FrameDecoder, FrameTiming};
+use crate::decode::{DecodeStats, DecodedFrame, FrameDecoder, FrameTiming};
 use crate::native_picture::{GpuOutput, PlanarOutput, Yuv420Planes};
 use crate::video_decoder::DecoderChoice;
 use crate::{Colorimetry, benchmark};
@@ -251,8 +252,11 @@ pub(crate) struct GstDecoder {
     api: &'static Api,
     backend: Backend,
     pipeline: Option<Pipeline>,
+    /// The open pipeline has given a picture.
+    used: bool,
     fps: u32,
     output: PlanarOutput,
+    stats: Option<Arc<DecodeStats>>,
 }
 
 impl GstDecoder {
@@ -261,9 +265,28 @@ impl GstDecoder {
             api,
             backend,
             pipeline: None,
+            used: false,
             fps: 60,
             output: PlanarOutput::new(colorimetry, output),
+            stats: None,
         }
+    }
+
+    fn decode_once(
+        &mut self,
+        frame: &EncodedFrame,
+        out: &mut DecodedFrame,
+        mut timing: FrameTiming,
+    ) -> Result<Option<FrameTiming>, String> {
+        if self.pipeline.is_none() {
+            self.reset()?;
+        }
+        let pipeline = self.pipeline.as_mut().ok_or("the pipeline is closed")?;
+        let picture = pipeline.decode(&frame.data)?;
+        self.used = true;
+        timing.codec_output_at = Instant::now();
+        self.output.write(picture.planes, picture.width, picture.height, out)?;
+        Ok(Some(timing))
     }
 }
 
@@ -278,15 +301,26 @@ impl FrameDecoder for GstDecoder {
 
     fn configure(&mut self, _format: VideoFormat, _width: u32, _height: u32, fps: u32) -> Result<(), String> {
         self.fps = fps.max(1);
+        self.reset()
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.used = false;
+        // Closed before the new one opens, which needs the same device.
         self.pipeline = None;
         self.pipeline = Some(Pipeline::open(self.api, self.backend, self.fps)?);
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), String> {
-        self.pipeline = None;
-        self.pipeline = Some(Pipeline::open(self.api, self.backend, self.fps)?);
-        Ok(())
+    fn attach_stats(&mut self, stats: Arc<DecodeStats>) {
+        self.stats = Some(stats);
+    }
+
+    /// Reopening the pipeline (and with it a V4L2 device) takes longer than
+    /// many frames. Each picture came out before the next access unit went
+    /// in, and an IDR needs nothing that came before it.
+    fn resumes_at_keyframe(&self) -> bool {
+        self.pipeline.is_some()
     }
 
     fn decode(&mut self, frame: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
@@ -299,16 +333,22 @@ impl FrameDecoder for GstDecoder {
         &mut self,
         frame: &EncodedFrame,
         out: &mut DecodedFrame,
-        mut timing: FrameTiming,
+        timing: FrameTiming,
     ) -> Result<Option<FrameTiming>, String> {
-        let pipeline = match &mut self.pipeline {
-            Some(pipeline) => pipeline,
-            None => self.pipeline.insert(Pipeline::open(self.api, self.backend, self.fps)?),
-        };
-        let picture = pipeline.decode(&frame.data)?;
-        timing.codec_output_at = Instant::now();
-        self.output.write(picture.planes, picture.width, picture.height, out)?;
-        Ok(Some(timing))
+        let used = self.used;
+        match self.decode_once(frame, out, timing) {
+            // A failing keyframe ends hardware decoding (see `LinuxDecoder`),
+            // so it has to fail on a new pipeline too.
+            Err(e) if frame.keyframe && used => {
+                warn!("{}: {e}. Trying the keyframe again on a new pipeline", self.name());
+                if let Some(stats) = &self.stats {
+                    stats.resets.fetch_add(1, Ordering::Relaxed);
+                }
+                self.reset()?;
+                self.decode_once(frame, out, timing)
+            }
+            result => result,
+        }
     }
 }
 
@@ -361,6 +401,104 @@ mod tests {
         }
     }
 
+    /// A stand-in for the C library's decoder, driven by the access unit's
+    /// first byte. Once it has failed, only a new one works.
+    struct FakePipeline {
+        broken: bool,
+        pixels: [u8; 6],
+    }
+
+    const GOOD: u8 = 0;
+    /// Fails on a pipeline that has decoded something, and breaks it.
+    const BAD_WHEN_USED: u8 = 1;
+    const BAD: u8 = 2;
+
+    static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    unsafe extern "C" fn fake_open(_: u32, _: u32) -> *mut c_void {
+        OPENED.fetch_add(1, Ordering::Relaxed);
+        Box::into_raw(Box::new(FakePipeline {
+            broken: false,
+            pixels: [0; 6],
+        }))
+        .cast()
+    }
+
+    unsafe extern "C" fn fake_decode(handle: *mut c_void, data: *const u8, _: usize, out: *mut Picture) -> c_int {
+        // SAFETY: the handle comes from `fake_open`; the tests never send
+        // empty access units.
+        let (pipeline, unit, out) = unsafe { (&mut *handle.cast::<FakePipeline>(), *data, &mut *out) };
+        let used = pipeline.pixels[0] != 0;
+        pipeline.broken |= unit == BAD || (unit == BAD_WHEN_USED && used);
+        if pipeline.broken {
+            return 0;
+        }
+        pipeline.pixels = [128; 6];
+        let y = pipeline.pixels.as_ptr();
+        out.data = [y, y.wrapping_add(4), std::ptr::null()];
+        out.stride = [2, 2, 0];
+        (out.width, out.height, out.nv12) = (2, 2, 1);
+        1
+    }
+
+    unsafe extern "C" fn fake_error(_: *const c_void) -> *const c_char {
+        c"broken".as_ptr()
+    }
+
+    unsafe extern "C" fn fake_close(handle: *mut c_void) {
+        // SAFETY: the handle comes from `fake_open` and is closed once.
+        drop(unsafe { Box::from_raw(handle.cast::<FakePipeline>()) });
+    }
+
+    #[test]
+    fn only_errors_reopen_the_pipeline() {
+        let api = Box::leak(Box::new(Api {
+            open: fake_open,
+            decode: fake_decode,
+            error: fake_error,
+            close: fake_close,
+            _library: libloading::os::unix::Library::this().into(),
+        }));
+        let opened = || OPENED.load(Ordering::Relaxed);
+        let mut decoder = GstDecoder::new(api, Backend::V4l2, Colorimetry::default(), None);
+        let stats = Arc::new(DecodeStats::default());
+        decoder.attach_stats(stats.clone());
+        assert!(!decoder.resumes_at_keyframe(), "nothing to resume yet");
+        decoder.configure(OpenH264Decoder::formats()[0], 2, 2, 60).unwrap();
+        let mut decode = |keyframe, unit| {
+            let frame = EncodedFrame {
+                frame_number: 1,
+                keyframe,
+                data: vec![unit].into(),
+                received_at: Instant::now(),
+                idr_requested_at: None,
+                loss_detected_at: None,
+                host_latency: None,
+            };
+            let result = decoder.decode(&frame, &mut DecodedFrame::default());
+            assert!(decoder.resumes_at_keyframe());
+            result.is_ok()
+        };
+
+        assert!(decode(true, GOOD) && decode(false, GOOD) && decode(true, GOOD));
+        assert_eq!(opened(), 1);
+        // A keyframe the running pipeline can't take gets a new one...
+        assert!(decode(true, BAD_WHEN_USED));
+        assert_eq!(opened(), 2);
+        // ...and one that fails there too is an error, as is any other frame:
+        // the caller resets the decoder and asks for a keyframe.
+        assert!(!decode(true, BAD));
+        assert_eq!(opened(), 3);
+        assert!(!decode(true, GOOD), "a new pipeline is tried once");
+        assert_eq!(
+            stats.resets.load(Ordering::Relaxed),
+            2,
+            "both retries are in the report"
+        );
+        decoder.reset().unwrap();
+        assert_eq!(opened(), 4);
+    }
+
     /// Needs the library built with GStreamer's FFmpeg plugin installed
     /// (gstreamer1.0-libav): `scripts/build-gst-decoder.sh DIR`, then
     /// `HESTIA_GST_LIBRARY=DIR/libhestia-gst.so.0 cargo test -p hestia-media
@@ -395,6 +533,21 @@ mod tests {
                     height: h,
                 });
                 assert!(rows(&picture) == want, "{backend:?} picture {i} differs from OpenH264");
+            }
+        }
+
+        // A keyframe after a gap restarts the same pipeline, without the
+        // reset a dropped backlog would otherwise cost.
+        for backend in [Backend::Software, Backend::SoftwareNv12] {
+            let units = benchmark::reference_access_units(VideoCodec::H264, 1280, 720).unwrap();
+            let mut pipeline = Pipeline::open(api, backend, 60).unwrap();
+            let first: Vec<_> = units[..3]
+                .iter()
+                .map(|unit| rows(&pipeline.decode(unit).unwrap()))
+                .collect();
+            for (i, unit) in units[..3].iter().enumerate() {
+                let again = rows(&pipeline.decode(unit).unwrap());
+                assert!(again == first[i], "{backend:?} picture {i} after the gap");
             }
         }
 

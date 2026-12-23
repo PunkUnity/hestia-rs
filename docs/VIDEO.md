@@ -57,6 +57,11 @@ then it counts as a decoder error. Decoder errors flush the queue and
 request an IDR too; repeated failures space the requests out, up to 4 s
 apart, instead of flooding the host.
 
+The decoder is reset before it takes that IDR. The exception is GStreamer's,
+when it was only too slow: it returns every picture from the call that fed
+it, so the IDR is all it needs, and reopening its pipeline would start the
+next backlog.
+
 ## 3. Decoders
 
 | Platform | Decoder | Output |
@@ -232,8 +237,10 @@ run time, so GStreamer stays optional.
 * **Output**: NV12 (what most of these decoders write, so `videoconvert`
   passes it through) or I420, copied into pooled planes for the GPU
   renderer or converted to RGBA on the CPU, as for OpenH264.
-* **Failures**: as for VA-API's H.264, a failing keyframe hands the stream
-  to OpenH264.
+* **Failures**: an error, or a picture that doesn't come out within 100 ms,
+  reopens the pipeline for the next keyframe. A keyframe that fails is tried
+  again on a new pipeline at once; if it fails there too, OpenH264 takes over,
+  as for VA-API's H.264.
 * **Checked** in CI through FFmpeg's software decoder (`avdec_h264`) in the
   same pipeline: its pictures, as NV12 and I420, must equal OpenH264's. The
   hardware decoders themselves have not been tried on a board yet.

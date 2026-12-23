@@ -178,6 +178,14 @@ pub trait FrameDecoder: Send {
         Ok(())
     }
 
+    /// Whether a keyframe alone restarts this decoder after frames were left
+    /// out before it, because nothing it was fed is still pending when
+    /// `decode_timed` returns a picture. Dropping a backlog then costs no
+    /// [`FrameDecoder::reset`]; one that failed is always reset.
+    fn resumes_at_keyframe(&self) -> bool {
+        false
+    }
+
     /// Time to wait for input before collecting pending output on the decoder thread.
     fn output_poll_interval(&self) -> Option<Duration> {
         None
@@ -800,6 +808,8 @@ fn decode_loop(
         .max(4) as usize;
     let mut stuck_checks = 0u32;
     let mut keyframe_fed_at: Option<Instant> = None;
+    // An error since the last reset, whatever became of its frame.
+    let mut failed = false;
     loop {
         let queue = shared.queue();
         let wait_for_input = |q: &mut Queue| q.frames.is_empty() && !q.closed;
@@ -856,15 +866,16 @@ fn decode_loop(
                 // decoding: its decode is legitimately slow.
                 keyframe_fed_at = Some(Instant::now());
             }
-            let result = if decoder_generation != generation {
+            let reset = if decoder_generation != generation && (failed || !decoder.resumes_at_keyframe()) {
                 shared.stats.resets.fetch_add(1, Ordering::Relaxed);
-                decoder.reset().and_then(|()| {
-                    decoder_generation = generation;
-                    decoder.decode_timed(&frame, &mut picture, timing)
-                })
+                decoder.reset().map(|()| failed = false)
             } else {
-                decoder.decode_timed(&frame, &mut picture, timing)
+                Ok(())
             };
+            let result = reset.and_then(|()| {
+                decoder_generation = generation;
+                decoder.decode_timed(&frame, &mut picture, timing)
+            });
             (result, generation, Some(frame.frame_number))
         } else if queue.closed {
             break;
@@ -874,6 +885,7 @@ fn decode_loop(
         } else {
             continue;
         };
+        failed |= result.is_err();
 
         follow_up = matches!(&result, Ok(Some(_)));
         if input_number.is_none() && matches!(&result, Ok(None)) && decoder.terminal_error().is_none() {
@@ -1385,8 +1397,101 @@ mod tests {
         assert!(request.try_recv().is_err());
         let stats = sink.stats();
         assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.resets.load(Ordering::Relaxed), 1);
         assert_eq!(stats.decoded.load(Ordering::Relaxed), 3);
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 4);
+    }
+
+    /// What a [`Steps`] decoder does with one frame.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Picture,
+        Error,
+    }
+
+    /// Takes each frame's outcome from the test, so frames can be queued or
+    /// dropped while it works on one.
+    struct Steps {
+        resumes: bool,
+        started: mpsc::Sender<u32>,
+        steps: mpsc::Receiver<Step>,
+    }
+
+    impl FrameDecoder for Steps {
+        fn name(&self) -> &'static str {
+            "steps"
+        }
+        fn supports(&self, _: VideoFormat) -> bool {
+            true
+        }
+        fn resumes_at_keyframe(&self) -> bool {
+            self.resumes
+        }
+        fn decode(&mut self, frame: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
+            self.started.send(frame.frame_number).unwrap();
+            match self.steps.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Step::Picture => {
+                    out.reshape(1, 1);
+                    Ok(true)
+                }
+                Step::Error => Err("no picture came out".into()),
+            }
+        }
+    }
+
+    /// Drops a backlog while the decoder works on frame 2, which then ends
+    /// with `step`, and recovers at keyframe 5. Returns the pictures shown
+    /// and how often the decoder was reset.
+    fn backlog_during(resumes: bool, step: Step) -> (Vec<u32>, u64) {
+        let (started, decoding) = mpsc::channel();
+        let (go, steps) = mpsc::channel();
+        let (presented, pictures) = mpsc::channel();
+        let mut sink = DecodingSink::new(
+            Box::new(Steps {
+                resumes,
+                started,
+                steps,
+            }),
+            Box::new(move |f: &DecodedFrame| presented.send(f.frame_number).unwrap()),
+        );
+        sink.setup(H264, 1, 1, 60).unwrap();
+        let starts = |n: u32| assert_eq!(decoding.recv_timeout(Duration::from_secs(5)), Ok(n));
+        sink.shared.queue().max_age = Duration::MAX;
+        sink.submit(frame(1, true));
+        starts(1);
+        go.send(Step::Picture).unwrap();
+        sink.submit(frame(2, false));
+        starts(2);
+        // Frame 3 waits longer than allowed, so frame 4 finds a backlog.
+        sink.submit(frame(3, false));
+        sink.shared.queue().max_age = Duration::ZERO;
+        std::thread::sleep(Duration::from_millis(1));
+        assert_eq!(
+            sink.submit(frame(4, false)),
+            SubmitResult::NeedKeyframe(KeyframeCause::Backlog)
+        );
+        sink.shared.queue().max_age = Duration::MAX;
+        go.send(step).unwrap();
+        sink.submit(frame(5, true));
+        starts(5);
+        go.send(Step::Picture).unwrap();
+        sink.cleanup();
+        let resets = sink.stats().resets.load(Ordering::Relaxed);
+        drop(sink);
+        (pictures.iter().collect(), resets)
+    }
+
+    #[test]
+    fn a_dropped_backlog_only_resets_decoders_that_need_it() {
+        assert_eq!(backlog_during(true, Step::Picture), (vec![1, 5], 0));
+        assert_eq!(backlog_during(false, Step::Picture), (vec![1, 5], 1));
+    }
+
+    /// The failed frame belongs to the dropped backlog, but the decoder that
+    /// failed on it still has to be reset.
+    #[test]
+    fn an_error_behind_a_dropped_backlog_still_resets_the_decoder() {
+        assert_eq!(backlog_during(true, Step::Error), (vec![1, 5], 1));
     }
 
     /// A burst that fits in the queue is decoded in order without requesting a keyframe.
