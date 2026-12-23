@@ -473,6 +473,47 @@ jobs:
           arch: x86_64
           script: bash scripts/check-android-install.sh apks/hestia-rs-android-universal.apk
 
+  webtransport:
+    name: Optional WebTransport and browser receiver
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: optional-webtransport
+          workspaces: |
+            crates/hestia-webtransport -> target
+            tools/webtransport-control-spike -> target
+
+      - name: Format the standalone Rust workspaces
+        run: |
+          cargo fmt --manifest-path crates/hestia-webtransport/Cargo.toml --check
+          cargo fmt --manifest-path tools/webtransport-control-spike/Cargo.toml --check
+
+      - name: Native transport and Hermes ABI
+        run: cargo test --locked --manifest-path crates/hestia-webtransport/Cargo.toml --features hermes-abi,browser-websocket
+
+      - name: Native probe and integration tests
+        run: cargo test --locked --manifest-path tools/webtransport-control-spike/Cargo.toml
+
+      - name: Compile the browser receiver
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg=web_sys_unstable_apis
+        run: cargo check --locked --manifest-path tools/webtransport-control-spike/Cargo.toml --target wasm32-unknown-unknown --lib
+
+      - name: Browser playout and input tests
+        run: node --test tools/webtransport-control-spike/browser/*.test.mjs
+
   # Every push to main replaces the "nightly" pre-release with fresh builds.
   nightly:
     name: Nightly release

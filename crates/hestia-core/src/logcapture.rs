@@ -5,14 +5,22 @@
 //! Hestia's own crates (from every crate with [`set_verbose`]), are also
 //! kept in a bounded ring buffer. A report takes a [`mark`] when a session
 //! starts and collects [`lines_since`] it.
+//!
+//! Other crates' log lines that repeat from one place in their code (a
+//! decoder warning about every frame of a stream, say) are limited: the
+//! first few, then one at most every few seconds saying how many were left
+//! out, so they can't push everything else out of the buffer. Hestia's own
+//! lines, and everything with [`set_verbose`], are never limited.
 
-use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use log::{LevelFilter, Log, Metadata, Record};
 
@@ -161,6 +169,63 @@ fn captured(meta: &Metadata<'_>) -> bool {
             && (meta.target().starts_with("hestia") || VERBOSE.load(Ordering::Relaxed)))
 }
 
+/// Lines from one place in another crate's code shown before limiting.
+const REPEAT_BURST: u64 = 5;
+/// After the burst, at most one line from that place per this interval.
+const REPEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct RepeatLimit {
+    sites: HashMap<u64, Site>,
+}
+
+struct Site {
+    shown: u64,
+    left_out: u64,
+    last_shown: Instant,
+}
+
+impl RepeatLimit {
+    /// Whether a line from `site` is shown at `now`, and if so how many from
+    /// it were left out since the last one shown.
+    fn admit(&mut self, site: u64, now: Instant) -> Option<u64> {
+        let s = self.sites.entry(site).or_insert(Site {
+            shown: 0,
+            left_out: 0,
+            last_shown: now,
+        });
+        if s.shown < REPEAT_BURST || now.saturating_duration_since(s.last_shown) >= REPEAT_INTERVAL {
+            s.shown += 1;
+            s.last_shown = now;
+            Some(std::mem::take(&mut s.left_out))
+        } else {
+            s.left_out += 1;
+            None
+        }
+    }
+}
+
+static REPEATS: Mutex<Option<RepeatLimit>> = Mutex::new(None);
+
+/// Whether `record` is limited at all: another crate's line, without the
+/// verbose log.
+fn limited(record: &Record<'_>) -> bool {
+    !record.target().starts_with("hestia") && !VERBOSE.load(Ordering::Relaxed)
+}
+
+/// `Some(left out)` when `record` is shown.
+fn admit(record: &Record<'_>) -> Option<u64> {
+    if !limited(record) {
+        return Some(0);
+    }
+    let mut hasher = DefaultHasher::new();
+    (record.target(), record.file(), record.line(), record.level()).hash(&mut hasher);
+    let mut repeats = REPEATS.lock().unwrap_or_else(|p| p.into_inner());
+    repeats
+        .get_or_insert_with(RepeatLimit::default)
+        .admit(hasher.finish(), Instant::now())
+}
+
 struct Tee {
     inner: Box<dyn Log>,
 }
@@ -171,12 +236,31 @@ impl Log for Tee {
     }
 
     fn log(&self, record: &Record<'_>) {
-        if self.inner.enabled(record.metadata()) {
-            self.inner.log(record);
+        let to_inner = self.inner.enabled(record.metadata());
+        let to_buffer = captured(record.metadata());
+        if !to_inner && !to_buffer {
+            return;
         }
-        if captured(record.metadata()) {
+        let Some(left_out) = admit(record) else { return };
+        let note = if left_out > 0 {
+            format!(" [{left_out} more like this left out]")
+        } else {
+            String::new()
+        };
+        if to_inner {
+            self.inner.log(
+                &Record::builder()
+                    .args(format_args!("{}{note}", record.args()))
+                    .metadata(record.metadata().clone())
+                    .module_path(record.module_path())
+                    .file(record.file())
+                    .line(record.line())
+                    .build(),
+            );
+        }
+        if to_buffer {
             let line = format!(
-                "{} {:<5} {}: {}",
+                "{} {:<5} {}: {}{note}",
                 crate::report::clock(SystemTime::now()),
                 record.level(),
                 record.target(),
@@ -222,6 +306,40 @@ mod tests {
     }
 
     #[test]
+    fn repeats_from_one_place_are_limited() {
+        let mut limit = RepeatLimit::default();
+        let t0 = Instant::now();
+        for _ in 0..REPEAT_BURST {
+            assert_eq!(limit.admit(1, t0), Some(0));
+        }
+        // Past the burst: left out, and counted.
+        for _ in 0..7 {
+            assert_eq!(limit.admit(1, t0 + Duration::from_secs(1)), None);
+        }
+        // Another place has its own burst.
+        assert_eq!(limit.admit(2, t0 + Duration::from_secs(1)), Some(0));
+        // One per interval, saying how many were left out.
+        assert_eq!(limit.admit(1, t0 + REPEAT_INTERVAL), Some(7));
+        assert_eq!(limit.admit(1, t0 + REPEAT_INTERVAL), None);
+        assert_eq!(limit.admit(1, t0 + REPEAT_INTERVAL * 2), Some(1));
+    }
+
+    /// Tests that switch the global verbose flag take turns.
+    static VERBOSE_FLAG: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn own_lines_and_verbose_are_never_limited() {
+        let _flag = VERBOSE_FLAG.lock().unwrap_or_else(|p| p.into_inner());
+        let record = |target: &'static str| Record::builder().level(log::Level::Warn).target(target).build();
+        assert!(!limited(&record("hestia_media::vaapi")));
+        assert!(limited(&record("cros_codecs::decoder")));
+        set_verbose(true);
+        let verbose = limited(&record("cros_codecs::decoder"));
+        set_verbose(false);
+        assert!(!verbose);
+    }
+
+    #[test]
     fn capture_does_not_enable_timing_logs() {
         let timing = Metadata::builder()
             .level(log::Level::Debug)
@@ -232,6 +350,7 @@ mod tests {
 
     #[test]
     fn verbose_keeps_debug_from_every_crate() {
+        let _flag = VERBOSE_FLAG.lock().unwrap_or_else(|p| p.into_inner());
         let at = |level, target| Metadata::builder().level(level).target(target).build();
         assert!(captured(&at(log::Level::Debug, "hestia_stream::video")));
         assert!(captured(&at(log::Level::Info, "cros_codecs")));
