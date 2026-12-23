@@ -13,3 +13,4 @@ hestia-crypto.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 log.workspace = true
+url = "2"

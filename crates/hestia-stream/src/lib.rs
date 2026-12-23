@@ -26,6 +26,7 @@ pub mod enet;
 pub mod fec;
 pub mod input;
 pub mod media_probe;
+pub mod media_route;
 #[cfg(test)]
 mod mock_host;
 pub mod qos;

@@ -14,6 +14,10 @@ path = "src/main.rs"
 
 [features]
 default = ["openh264", "audio", "vaapi"]
+# Opt in to paired WebTransport H.264 with GameStream fallback.
+webtransport-video = ["dep:hestia-webtransport", "dep:tokio"]
+# Build the same native transport with the video and stereo audio command options.
+webtransport-media = ["webtransport-video"]
 # Software H.264 decoding for `hestia stream`.
 openh264 = ["hestia-media/openh264"]
 # Hardware decoding through VA-API for `hestia stream` (Linux).
@@ -23,6 +27,7 @@ audio = ["hestia-media/audio"]
 
 [dependencies]
 hestia-core.workspace = true
+hestia-webtransport = { path = "../../crates/hestia-webtransport", optional = true }
 hestia-media.workspace = true
 clap.workspace = true
 env_logger.workspace = true
@@ -30,3 +35,4 @@ log.workspace = true
 serde_json.workspace = true
 directories.workspace = true
 sha2.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }

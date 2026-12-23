@@ -13,7 +13,7 @@ use rustls::pki_types::ServerName;
 
 use crate::apps::{AppInfo, parse_app_list};
 use crate::http::{self, Request, Response};
-use crate::launch::{LaunchRequest, LaunchResponse};
+use crate::launch::{BrowserMediaOffer, LaunchRequest, LaunchResponse, MediaMirrorRequest, WebTransportMediaOffer};
 use crate::serverinfo::ServerInfo;
 use crate::timing::Timing;
 use crate::xml::{self, Element};
@@ -477,6 +477,13 @@ impl NvHttpClient {
         if !ok && session_url.is_empty() {
             return Err(NvHttpError::InvalidResponse(format!("{verb} did not start a session")));
         }
+        let (webtransport_media, browser_media) = match (ok, authenticated_peer, request.media_mirror) {
+            (true, Some(peer), MediaMirrorRequest::Native) => (WebTransportMediaOffer::from_launch(&root, peer), None),
+            (true, Some(peer), MediaMirrorRequest::Browser(_) | MediaMirrorRequest::BrowserGamepad(_)) => {
+                (None, BrowserMediaOffer::from_launch(&root, peer))
+            }
+            _ => (None, None),
+        };
         Ok(LaunchResponse {
             session_url,
             resumed: verb == "resume",
@@ -485,6 +492,8 @@ impl NvHttpClient {
                 .and_then(|value| value.parse().ok()),
             authenticated_peer,
             strict_gpu_only: root.child_text("strictGpuOnly") == Some("1"),
+            webtransport_media,
+            browser_media,
         })
     }
 
@@ -749,6 +758,126 @@ mod tests {
             b"single"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    #[test]
+    fn browser_media_offer_requires_an_opted_in_paired_launch_or_resume() {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let identity = Arc::new(ClientIdentity::generate().unwrap());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(identity.cert_der().to_vec())],
+                PrivatePkcs8KeyDer::from(identity.key_der().to_vec()).into(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut key = [0x43; 65];
+        key[0] = 4;
+        let ticket = "01".repeat(16);
+        let pin = "9e".repeat(32);
+        let client = NvHttpClient::new("127.0.0.1", DEFAULT_HTTP_PORT, identity.clone())
+            .with_https_port(address.port())
+            .with_server_cert(Some(identity.cert_der().to_vec()));
+        let host_ticket = ticket.clone();
+        let host_pin = pin.clone();
+        let host = std::thread::spawn(move || {
+            let config = Arc::new(server_config);
+            let websocket = "<hestiaBrowserWebSocketUrl>wss://fallback.example:8443/hestia/browser/control</hestiaBrowserWebSocketUrl>";
+            let malformed =
+                "<hestiaBrowserWebSocketUrl>ws://fallback.example/hestia/browser/control</hestiaBrowserWebSocketUrl>";
+            let duplicate = format!("{websocket}{websocket}");
+            for (verb, requested, gamepad, result, certificate, extra) in [
+                ("launch", true, true, "1", Some(host_pin.as_str()), websocket),
+                ("resume", true, true, "1", Some(host_pin.as_str()), malformed),
+                ("resume", true, true, "1", Some(host_pin.as_str()), duplicate.as_str()),
+                ("resume", true, true, "1", Some(host_pin.as_str()), ""),
+                ("launch", false, false, "1", Some(host_pin.as_str()), websocket),
+                ("resume", true, false, "1", Some("invalid"), websocket),
+                ("resume", true, false, "1", None, websocket),
+                ("launch", true, false, "0", Some(host_pin.as_str()), websocket),
+            ] {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET /{verb}?")));
+                assert_eq!(line.contains("hestiaBrowserWebTransportKey="), requested);
+                assert_eq!(line.contains("hestiaBrowserWebTransportInput=1"), gamepad);
+                if requested {
+                    assert!(line.contains(&format!("hestiaBrowserWebTransportKey={}", hex::encode(&key))));
+                }
+                assert!(!line.contains("hestiaWebTransportMedia="));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+
+                let flag = if verb == "launch" { "gamesession" } else { "resume" };
+                let mut body = format!(
+                    "<root status_code=\"200\"><{flag}>{result}</{flag}><sessionUrl0>rtsp://localhost:48010</sessionUrl0>"
+                );
+                if let Some(certificate) = certificate {
+                    body.push_str(&format!(
+                        "<hestiaBrowserWebTransportPort>47990</hestiaBrowserWebTransportPort>\
+                         <hestiaBrowserWebTransportTicket>{host_ticket}</hestiaBrowserWebTransportTicket>\
+                         <hestiaBrowserWebTransportCertificateSha256>{certificate}</hestiaBrowserWebTransportCertificateSha256>"
+                    ));
+                }
+                body.push_str(extra);
+                body.push_str("</root>");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut request = LaunchRequest::new(1, 1920, 1080, 60);
+        request.media_mirror = MediaMirrorRequest::BrowserGamepad(key);
+        for (response, expected_url) in [
+            (
+                client.launch(&request).unwrap(),
+                Some("wss://fallback.example:8443/hestia/browser/control"),
+            ),
+            (client.resume(&request).unwrap(), None),
+            (client.resume(&request).unwrap(), None),
+            (client.resume(&request).unwrap(), None),
+        ] {
+            let offer = response.browser_media.unwrap();
+            assert_eq!(offer.media.endpoint, "127.0.0.1:47990".parse().unwrap());
+            assert_eq!(offer.media.ticket, [1; 16]);
+            assert_eq!(offer.certificate_sha256, [0x9e; 32]);
+            assert_eq!(offer.websocket_url.as_ref().map(|url| url.as_str()), expected_url);
+            assert!(!format!("{offer:?}").contains(&ticket));
+            assert!(response.webtransport_media.is_none());
+        }
+        request.media_mirror = MediaMirrorRequest::Off;
+        assert!(client.launch(&request).unwrap().browser_media.is_none());
+        request.media_mirror = MediaMirrorRequest::Browser(key);
+        assert!(client.resume(&request).unwrap().browser_media.is_none());
+        let ordinary = client.resume(&request).unwrap();
+        assert!(ordinary.browser_media.is_none());
+        assert_eq!(ordinary.session_url, "rtsp://localhost:48010");
+        assert!(client.launch(&request).unwrap().browser_media.is_none());
+        host.join().unwrap();
     }
 
     #[test]
