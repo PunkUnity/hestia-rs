@@ -1050,3 +1050,27 @@ Every run drew video and scheduled decoded audio. One baseline run
 failed the nonquiet signal assertion. Chromium decoder drops and host
 producer drops varied across the trials. The results verify compatibility
 and the smaller write count. They leave the latency comparison open.
+
+#### Keep expired packets out of the browser decoder queue
+
+Web Audio buffer sources discard a decoded block when its scheduled
+start has already passed. The paired browser now checks the same deadline
+before submitting encoded Opus to WebCodecs. AudioWorklet can play a
+partially late block and retains its existing 120 ms expiry test.
+
+A test-only 550 ms pause on Chromium's main thread began at the 60th
+received Opus packet during the same source-paced WSS fixture. Six
+audio-only playout trials kept network video traffic and disabled video
+decoding to isolate the audio queue. The browser received 387–400 Opus
+packets per run.
+
+| Buffer-source behavior | Expired before decode | Decoder-queue drops | Decoded | Scheduled |
+| --- | --- | --- | --- | --- |
+| Previous | 0, 0, 0 | 129, 99, 154 | 271, 301, 233 | 53, 55, 39 |
+| Skip expired at admission | 115, 74, 70 | 167, 82, 120 | 118, 244, 209 | 56, 15, 51 |
+
+Skipping packets with elapsed deadlines reduced decoder work. In these
+trials neither variant scheduled audio after the injected pause. The
+video-decoding trials also varied and only one of three runs in each arm
+passed the combined tone and canvas check. The overload recovery and
+physical audio timing remain open.

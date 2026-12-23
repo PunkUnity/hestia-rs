@@ -528,7 +528,8 @@ playout clock. Even the longest Opus packet would have ended by then.
 The report distinguishes those skips from decoder queue drops and
 render misses. It also records trimmed sample frames and signal onset
 measured in the worklet. Without the flag the probe uses Web Audio
-buffer sources.
+buffer sources and skips encoded packets whose scheduled start has passed.
+A packet that was on time when queued can still miss its start during decode.
 
 Use `--expect-transport quic` or `--expect-transport websocket` to require
 an authenticated browser media session on that transport and both encoded

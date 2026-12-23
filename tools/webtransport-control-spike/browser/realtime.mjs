@@ -49,6 +49,14 @@ export async function createRealtimeProbe(draw, audioWorklet = false) {
         return (context.currentTime - epoch) * 1000;
     }
 
+    function audioFrame(timestampUs) {
+        return Math.round(timestampUs * context.sampleRate / 1_000_000);
+    }
+
+    function audioTargetTime(frame) {
+        return epoch + frame / context.sampleRate;
+    }
+
     function tick() {
         const now = relativeMs();
         if (analyser && audioOnsetMs === undefined && now >= 0) {
@@ -75,17 +83,21 @@ export async function createRealtimeProbe(draw, audioWorklet = false) {
     return {
         startClock,
         playbackMs: relativeMs,
+        audioStartPassed(timestampUs) {
+            return audioTargetTime(audioFrame(timestampUs)) < context.currentTime;
+        },
         anchor() {
             startClock();
             return { sampledAtMs: performance.timeOrigin + performance.now(), playbackMs: relativeMs() };
         },
-        audio(offsetFrames, ...channels) {
+        audio(timestampUs, ...channels) {
             startClock();
+            const offsetFrames = audioFrame(timestampUs);
             if (worklet) {
                 worklet.enqueue(Math.round(epoch * context.sampleRate) + offsetFrames, channels);
                 return;
             }
-            const target = epoch + offsetFrames / context.sampleRate;
+            const target = audioTargetTime(offsetFrames);
             if (target < context.currentTime) {
                 audioMissed++;
                 return;
