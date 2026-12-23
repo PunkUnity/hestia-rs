@@ -88,6 +88,10 @@ fn coded_scale(picture: &DmabufPicture) -> [f32; 2] {
 #[cfg(target_os = "linux")]
 const HDR_SHOWN: u32 = 0;
 
+/// `AppWindow.screen` on the stream page.
+#[cfg(target_os = "linux")]
+const STREAM_SCREEN: i32 = 4;
+
 struct Renderer {
     weak: slint::Weak<AppWindow>,
     gpu: Arc<GpuWindow>,
@@ -123,58 +127,86 @@ struct Renderer {
 struct HdrVideo {
     /// Shows this stream's pictures.
     layer: Option<(u64, HdrLayer)>,
-    /// The compositor's answer for a stream: does a screen show HDR now?
-    /// Asked off the UI thread when the stream's first 10-bit picture comes.
-    output: Option<(u64, Arc<std::sync::OnceLock<bool>>)>,
+    /// A layer no longer wanted. It goes in the next frame, once the window
+    /// covers it: until then the desktop would show through.
+    retiring: Option<HdrLayer>,
+    screen: HdrScreen,
     /// The layer failed: tone-map from now on (logged once).
     failed: bool,
 }
 
+/// The compositor's answer: does a screen show HDR now? Asked off the UI
+/// thread; until it comes, the last answer counts.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HdrScreen {
+    hdr: bool,
+    asked: Option<Arc<std::sync::OnceLock<bool>>>,
+    /// The last 10-bit picture: its stream and whether it was SDR.
+    last: Option<(u64, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl HdrScreen {
+    /// Whether to show a 10-bit picture as HDR. Asks (with `ask`) on a
+    /// stream's first 10-bit picture, SDR or not, so the answer is there
+    /// before the first HDR one, and again when a stream turns HDR.
+    fn shows(&mut self, generation: u64, sdr: bool, ask: impl FnOnce(Arc<std::sync::OnceLock<bool>>)) -> bool {
+        let last = self.last.replace((generation, sdr));
+        let new_stream = last.is_none_or(|(g, _)| g != generation);
+        let turned_hdr = last == Some((generation, true)) && !sdr;
+        if let Some(hdr) = self.asked.as_ref().and_then(|a| a.get().copied()) {
+            self.hdr = hdr;
+            self.asked = None;
+        }
+        if new_stream || (turned_hdr && self.asked.is_none()) {
+            let answer = Arc::new(std::sync::OnceLock::new());
+            self.asked = Some(answer.clone());
+            ask(answer);
+        }
+        self.hdr && !sdr
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl HdrVideo {
-    /// Whether `generation`'s pictures should go to the HDR layer. The
-    /// first call for a stream starts the question and answers no; the
-    /// pictures until the answer are tone-mapped.
-    fn wanted(&mut self, generation: u64) -> bool {
-        if self.failed {
-            return false;
-        }
-        if let Some((asked, answer)) = &self.output
-            && *asked == generation
-        {
-            return answer.get().copied().unwrap_or(false);
-        }
-        let answer = Arc::new(std::sync::OnceLock::new());
-        self.output = Some((generation, answer.clone()));
-        let spawned = std::thread::Builder::new()
-            .name("hestia-hdr-output".into())
-            .spawn(move || {
-                let hdr = match hestia_media::wayland_colour::ColourManagement::query() {
-                    Ok(colour) => {
-                        let hdr = colour.takes_hdr_video() && colour.outputs.iter().any(|o| o.hdr());
-                        info!(
-                            "HDR video: {} ({})",
-                            if hdr {
-                                "a screen is in HDR mode: 10-bit video is shown as HDR"
-                            } else {
-                                "no screen is in HDR mode: 10-bit video is tone-mapped to SDR"
-                            },
-                            colour.summary()
-                        );
-                        hdr
-                    }
-                    Err(e) => {
-                        info!("HDR video: 10-bit video is tone-mapped to SDR ({e})");
-                        false
-                    }
-                };
-                let _ = answer.set(hdr);
-            });
-        if let Err(e) = spawned {
-            warn!("HDR video: could not ask the compositor ({e}); 10-bit video is tone-mapped to SDR");
-            self.failed = true;
-        }
-        false
+    /// Whether a 10-bit picture of `generation` goes to the HDR layer.
+    fn wanted(&mut self, generation: u64, sdr: bool) -> bool {
+        !self.failed && self.screen.shows(generation, sdr, ask_for_hdr_screen)
+    }
+}
+
+/// Answers whether the compositor shows HDR now, on a thread of its own.
+#[cfg(target_os = "linux")]
+fn ask_for_hdr_screen(answer: Arc<std::sync::OnceLock<bool>>) {
+    let asked = answer.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hestia-hdr-output".into())
+        .spawn(move || {
+            let hdr = match hestia_media::wayland_colour::ColourManagement::query() {
+                Ok(colour) => {
+                    let hdr = colour.takes_hdr_video() && colour.outputs.iter().any(|o| o.hdr());
+                    info!(
+                        "HDR video: {} ({})",
+                        if hdr {
+                            "a screen is in HDR mode: 10-bit video is shown as HDR"
+                        } else {
+                            "no screen is in HDR mode: 10-bit video is tone-mapped to SDR"
+                        },
+                        colour.summary()
+                    );
+                    hdr
+                }
+                Err(e) => {
+                    info!("HDR video: 10-bit video is tone-mapped to SDR ({e})");
+                    false
+                }
+            };
+            let _ = answer.set(hdr);
+        });
+    if let Err(e) = spawned {
+        warn!("HDR video: could not ask the compositor ({e}); 10-bit video is tone-mapped to SDR");
+        let _ = asked.set(false);
     }
 }
 
@@ -310,8 +342,7 @@ impl Renderer {
                 };
                 let generation = self.gpu.active().map(|p| p.generation);
                 if let Some(generation) = generation
-                    && !picture.sdr
-                    && self.hdr.wanted(generation)
+                    && self.hdr.wanted(generation, picture.sdr)
                 {
                     match self.show_hdr(generation, TenBitPicture::Planes(&planes), picture.hdr_metadata, None) {
                         // Nothing for the window to show: see `HDR_SHOWN`.
@@ -385,6 +416,15 @@ impl Renderer {
             // The window goes clear over the video; its old picture goes.
             self.clear_image();
             ui.set_stream_hdr_video(true);
+            // This frame was already filled with the opaque background. On
+            // another page (the launch screen) that background stays.
+            if ui.get_screen() == STREAM_SCREEN
+                && let Some(pass) = &self.pass
+            {
+                pass.clear_window();
+            }
+            // Slint may take the change above for part of this frame.
+            window.request_redraw();
         }
         Ok(fence)
     }
@@ -426,8 +466,7 @@ impl Renderer {
         };
         let generation = self.gpu.active().map(|p| p.generation);
         if let Some(generation) = generation
-            && !picture.sdr
-            && self.hdr.wanted(generation)
+            && self.hdr.wanted(generation, picture.sdr)
         {
             match self.show_hdr(
                 generation,
@@ -474,10 +513,29 @@ impl Renderer {
     /// Takes the HDR layer away and the window back to its own pictures.
     #[cfg(target_os = "linux")]
     fn hide_hdr(&mut self) {
-        if self.hdr.layer.take().is_some()
-            && let Some(ui) = self.weak.upgrade()
-        {
+        let Some((_, layer)) = self.hdr.layer.take() else {
+            return;
+        };
+        self.hdr.retiring = Some(layer);
+        if let Some(ui) = self.weak.upgrade() {
             ui.set_stream_hdr_video(false);
+            ui.window().request_redraw();
+        }
+    }
+
+    /// The window may have changed with no new picture to show in it.
+    #[cfg(target_os = "linux")]
+    fn fit_hdr_to_window(&mut self) {
+        let (Some((_, layer)), Some(ui)) = (self.hdr.layer.as_mut(), self.weak.upgrade()) else {
+            return;
+        };
+        let window = ui.window();
+        let size = window.size();
+        let scale = VideoScale::from_setting(ui.get_stream_video_scale());
+        if let Err(e) = layer.follow_window((size.width, size.height), window.scale_factor(), scale) {
+            warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
+            self.hdr.failed = true;
+            self.hide_hdr();
         }
     }
 
@@ -516,6 +574,9 @@ impl Renderer {
     }
 
     fn before_rendering(&mut self) {
+        // The frame that covers it has been swapped.
+        #[cfg(target_os = "linux")]
+        drop(self.hdr.retiring.take());
         #[cfg(target_os = "linux")]
         if let Some(glass) = &mut self.glass {
             glass.dispatch();
@@ -548,7 +609,11 @@ impl Renderer {
         {
             self.hide_hdr();
         }
-        let Some(frame) = presentation.take_gpu() else { return };
+        let Some(frame) = presentation.take_gpu() else {
+            #[cfg(target_os = "linux")]
+            self.fit_hdr_to_window();
+            return;
+        };
         if presentation.gpu_waiting()
             && let Some(ui) = self.weak.upgrade()
         {
@@ -660,6 +725,8 @@ impl Renderer {
             self.glass = None;
             self.drawn = None;
             self.hide_hdr();
+            // The window's surface goes next: no later frame to wait for.
+            self.hdr.retiring = None;
         }
         self.clear_image();
         if let Some(mut pass) = self.pass.take() {
@@ -703,5 +770,46 @@ pub(crate) fn install(ui: &AppWindow, gpu: Arc<GpuWindow>) {
     });
     if let Err(e) = result {
         warn!("GPU video colour conversion unavailable: {e:?}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn the_hdr_screen_is_asked_about_before_it_is_needed() {
+        let asked: RefCell<Vec<Arc<OnceLock<bool>>>> = RefCell::default();
+        let ask = |answer| asked.borrow_mut().push(answer);
+        let mut screen = HdrScreen::default();
+        // An SDR picture asks, once.
+        assert!(!screen.shows(1, true, ask));
+        assert!(!screen.shows(1, true, ask));
+        assert_eq!(asked.borrow().len(), 1);
+        asked.borrow()[0].set(true).unwrap();
+        // The first HDR picture is shown as HDR, and asks again.
+        assert!(screen.shows(1, false, ask));
+        assert!(screen.shows(1, false, ask));
+        assert_eq!(asked.borrow().len(), 2);
+        // The screen left HDR mode meanwhile.
+        asked.borrow()[1].set(false).unwrap();
+        assert!(!screen.shows(1, false, ask));
+        assert_eq!(asked.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_new_stream_starts_from_the_last_answer() {
+        let asked: RefCell<Vec<Arc<OnceLock<bool>>>> = RefCell::default();
+        let ask = |answer| asked.borrow_mut().push(answer);
+        let mut screen = HdrScreen::default();
+        assert!(!screen.shows(1, false, ask), "nothing known yet");
+        asked.borrow()[0].set(true).unwrap();
+        assert!(screen.shows(1, false, ask));
+        assert!(screen.shows(2, false, ask));
+        assert_eq!(asked.borrow().len(), 2);
+        asked.borrow()[1].set(false).unwrap();
+        assert!(!screen.shows(2, false, ask));
     }
 }

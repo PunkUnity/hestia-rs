@@ -79,6 +79,9 @@ pub(crate) struct HdrLayer {
     parametric: bool,
     /// The host metadata the description was last made for.
     metadata: Option<HdrStaticMetadata>,
+    /// The window size (pixels) and video scale of the last picture shown;
+    /// `logical` is its logical size.
+    shown: Option<((u32, u32), VideoScale)>,
 }
 
 /// What a parametric description says of the host's HDR10 metadata: only
@@ -335,6 +338,7 @@ impl HdrLayer {
             manager,
             parametric,
             metadata,
+            shown: None,
         })
     }
 
@@ -372,6 +376,36 @@ impl HdrLayer {
         video_scale: VideoScale,
         after_draw: impl FnOnce() -> R,
     ) -> Result<R, String> {
+        self.fit(physical, scale)?;
+        // Committed with the picture's buffer by the swap.
+        self.follow_metadata(metadata);
+        let after = self.gl.show(picture, physical, video_scale, after_draw)?;
+        self.shown = Some((physical, video_scale));
+        // Nothing is expected here; keeps the queue from growing.
+        let _ = self.queue.dispatch_pending(&mut self.state);
+        Ok(after)
+    }
+
+    /// Fits the picture already shown to a window that changed since; does
+    /// nothing when it didn't.
+    pub(crate) fn follow_window(
+        &mut self,
+        physical: (u32, u32),
+        scale: f32,
+        video_scale: VideoScale,
+    ) -> Result<(), String> {
+        let window = Some((physical, video_scale));
+        if self.shown.is_none() || (self.shown == window && logical_size(physical, scale) == self.logical) {
+            return Ok(());
+        }
+        self.fit(physical, scale)?;
+        self.gl.show_again(physical, video_scale)?;
+        self.shown = window;
+        Ok(())
+    }
+
+    /// Sizes the surface for the window; the next swap commits it.
+    fn fit(&mut self, physical: (u32, u32), scale: f32) -> Result<(), String> {
         let logical = logical_size(physical, scale);
         if logical != self.logical {
             if !size_surface(&self.surface, self.viewport.as_ref(), physical, logical) {
@@ -379,12 +413,7 @@ impl HdrLayer {
             }
             self.logical = logical;
         }
-        // Committed with the picture's buffer by the swap.
-        self.follow_metadata(metadata);
-        let after = self.gl.show(picture, physical, video_scale, after_draw)?;
-        // Nothing is expected here; keeps the queue from growing.
-        let _ = self.queue.dispatch_pending(&mut self.state);
-        Ok(after)
+        Ok(())
     }
 }
 

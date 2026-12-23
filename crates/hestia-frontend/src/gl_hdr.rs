@@ -296,8 +296,35 @@ impl TenBitSurface {
         scale: VideoScale,
         after_draw: impl FnOnce() -> R,
     ) -> Result<R, String> {
-        let window = (window.0.max(1), window.1.max(1));
         let _saved = Current::save(self.fns);
+        let window = self.start(window)?;
+        let pass = self.pass.as_mut().ok_or("no 10-bit video pass")?;
+        match picture {
+            TenBitPicture::Planes(planes) => pass.draw_p010(planes)?,
+            TenBitPicture::Images(images) => pass.draw_p010_images(images)?,
+        };
+        pass.present_ten_bit(window, scale)?;
+        let after = after_draw();
+        self.swap()?;
+        Ok(after)
+    }
+
+    /// Shows the last picture again, for a window whose size or `scale`
+    /// changed.
+    pub fn show_again(&mut self, window: (u32, u32), scale: VideoScale) -> Result<(), String> {
+        let _saved = Current::save(self.fns);
+        let window = self.start(window)?;
+        self.pass
+            .as_ref()
+            .ok_or("no 10-bit video pass")?
+            .present_ten_bit(window, scale)?;
+        self.swap()
+    }
+
+    /// Makes this surface's context current with a `window`-sized buffer, and
+    /// returns that size (never zero).
+    fn start(&mut self, window: (u32, u32)) -> Result<(u32, u32), String> {
+        let window = (window.0.max(1), window.1.max(1));
         let fns = self.fns;
         // SAFETY: this surface's own objects, alive while it is.
         unsafe {
@@ -312,20 +339,19 @@ impl TenBitSurface {
                 ));
             }
         }
-        let pass = self.pass.as_mut().ok_or("no 10-bit video pass")?;
-        match picture {
-            TenBitPicture::Planes(planes) => pass.draw_p010(planes)?,
-            TenBitPicture::Images(images) => pass.draw_p010_images(images)?,
-        };
-        pass.present_ten_bit(window, scale)?;
-        let after = after_draw();
-        // SAFETY: as above.
+        Ok(window)
+    }
+
+    /// Commits what was drawn since [`Self::start`].
+    fn swap(&self) -> Result<(), String> {
+        let fns = self.fns;
+        // SAFETY: this surface's own objects, alive while it is.
         unsafe {
             if (fns.swap_buffers)(self.display, self.surface) == 0 {
                 return Err(format!("swapping the 10-bit surface failed ({:#x})", (fns.get_error)()));
             }
         }
-        Ok(after)
+        Ok(())
     }
 }
 

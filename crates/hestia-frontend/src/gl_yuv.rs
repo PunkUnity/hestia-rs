@@ -1109,6 +1109,23 @@ impl YuvPass {
         }
     }
 
+    /// Makes the window (the framebuffer bound now) fully transparent, over
+    /// whatever background the toolkit cleared it with for this frame.
+    pub fn clear_window(&self) {
+        let gl = &self.gl;
+        // SAFETY: the context is current.
+        unsafe {
+            let saved = SavedState::save(gl);
+            for cap in DISABLED_CAPS {
+                (gl.glDisable)(cap);
+            }
+            (gl.glColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.glClearColor)(0.0, 0.0, 0.0, 0.0);
+            (gl.glClear)(GL_COLOR_BUFFER_BIT);
+            saved.restore(gl);
+        }
+    }
+
     /// The framebuffer holding the converted 10-bit picture (for tests
     /// reading it back).
     pub fn ten_bit_framebuffer(&self) -> Option<GLuint> {
