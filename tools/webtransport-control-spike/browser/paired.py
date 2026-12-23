@@ -106,10 +106,8 @@ def wait_report(state, browser, seconds):
     raise queue.Empty
 
 
-def check_sample(result, expected_transport, playout):
-    """Return the reason a requested transport acceptance check failed."""
-    if expected_transport is None:
-        return None
+def check_sample(result, expected_transport, playout, expect_audio_signal=False):
+    """Return the reason a requested browser or GameStream check failed."""
     if expected_transport == "gamestream":
         if result.get("browser_media_status") != "no offer":
             return "Expected the host to omit a browser media offer"
@@ -120,15 +118,21 @@ def check_sample(result, expected_transport, playout):
                 return f"GameStream delivered no {track} units"
         return None
 
-    if result.get("browser_transport") != expected_transport or result.get("attach_ms") is None:
-        return f"Expected an authenticated {expected_transport} media session"
-    for track in ("video", "opus"):
-        if not result.get(track, {}).get("units", 0):
-            return f"{expected_transport} delivered no {track} units"
-    if playout:
+    if expected_transport is not None:
+        if result.get("browser_transport") != expected_transport or result.get("attach_ms") is None:
+            return f"Expected an authenticated {expected_transport} media session"
+        for track in ("video", "opus"):
+            if not result.get(track, {}).get("units", 0):
+                return f"{expected_transport} delivered no {track} units"
+
+    if playout and (expected_transport is not None or expect_audio_signal):
         decoded = result.get("playout", {})
         if not (decoded.get("videoDecode") or {}).get("frames") or not decoded.get("audioDecoded"):
-            return f"{expected_transport} did not decode both video and Opus"
+            return "Browser playout did not decode both video and Opus"
+        if not decoded.get("videoDrawn") or not decoded.get("audioScheduled"):
+            return "Browser playout did not draw video and schedule audio"
+        if expect_audio_signal and decoded.get("audioOnsetMs") is None:
+            return "Browser playout did not observe a nonquiet audio signal"
     return None
 
 
@@ -221,7 +225,9 @@ def run(args):
                 try:
                     report = wait_report(state, browser, 90 + args.seconds)
                     result, status = state.finish(report)
-                    failure = check_sample(result, args.expect_transport, args.playout)
+                    failure = check_sample(
+                        result, args.expect_transport, args.playout, args.expect_audio_signal,
+                    )
                     if failure:
                         result["validation_error"] = failure
                     repaired = report.get("video_repair", {}).get("recovered") is True
@@ -257,6 +263,8 @@ def main():
                         help="fail the sample unless this transport delivers both video and Opus")
     parser.add_argument("--websocket-only", action="store_true", help="use the advertised WSS endpoint directly")
     parser.add_argument("--playout", action="store_true", help="decode and schedule browser video and audio")
+    parser.add_argument("--expect-audio-signal", action="store_true",
+                        help="require a nonquiet signal in the browser playout probe")
     parser.add_argument("--video-worker", action="store_true", help="decode and draw video in a dedicated worker")
     parser.add_argument("--verify-video-repair", action="store_true",
                         help="discard one video fragment and require byte-for-byte repair")
@@ -278,6 +286,8 @@ def main():
         parser.error("--websocket-only requires sample")
     if args.playout and args.command != "sample":
         parser.error("--playout requires sample")
+    if args.expect_audio_signal and (not args.playout or args.expect_transport == "gamestream"):
+        parser.error("--expect-audio-signal requires browser playout")
     if args.verify_video_repair and args.command != "sample":
         parser.error("--verify-video-repair requires sample")
     if args.verify_video_repair and (args.websocket_only or args.expect_transport not in (None, "quic")):

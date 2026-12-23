@@ -1003,3 +1003,26 @@ The integrated sender tests also passed with deferred keyframe requests
 after a queue gap, live Opus send deadlines, and yields between live
 video datagram bursts enabled together. The table reports decode
 counts. The fixture does not measure physical display or audio output.
+
+#### Replay timing and browser playout
+
+Decode counts in the preceding loopback cases cannot establish continuous
+playout. The disposable host replay used a relative sleep after each audio
+and video unit. An A/B check kept the same media, WSS receiver, and browser
+playout and scheduled the second variant against the clip's original source
+timestamps. The 400 Opus packets span 2 seconds at their encoded rate.
+
+| Opus replay clock | Host submission span | Opus received | Decoded | Scheduled | Missed scheduling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Relative sleeps | 3,828 ms | 400 | 400 | 52 | 348 |
+| Relative sleeps | 4,377 ms | 400 | 400 | 7 | 393 |
+| Relative sleeps | 2,751 ms | 400 | 400 | 155 | 245 |
+| Source timestamps | 1,996 ms | 389 | 389 | 389 | 0 |
+| Source timestamps | 1,996 ms | 360 | 274 | 235 | 39 |
+| Source timestamps | 2,002 ms | 390 | 377 | 377 | 0 |
+
+Relative sleeps accumulated timer and scheduling delay. The source-clock
+replay kept the clip's duration and exposed capacity limits under load.
+The host producer rejected 11, 40, and 10 Opus packets in the three
+source-clock trials. The worst trial also saw 86 browser decoder-queue
+drops. These are headless loopback results with a silent output sink.
