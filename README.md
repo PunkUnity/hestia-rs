@@ -126,8 +126,8 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
     decodes other codecs, and a hardware H.264 decoder that fails mid-stream
     hands over to OpenH264 at the next keyframe.
   - *Linux on ARM boards* (no VA-API): GStreamer's V4L2 and Rockchip MPP
-    H.264 decoders when the system has them, else OpenH264 (with NEON, like
-    the colour conversion).
+    H.264 and HEVC decoders when the system has them, else OpenH264 (with
+    NEON, like the colour conversion).
   - Decoding runs on its own thread and never drops a compressed frame for
     being late (dropping one would cost a keyframe): bursts decode through
     and only the newest picture is shown. Keyframe requests back off when
@@ -380,8 +380,9 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   out rather than drawn in place). Intel's driver hasn't been tried. 8-bit
   only (no 10-bit HEVC or AV1 yet).
 - **ARM Linux** builds are tested in CI on ARM64 runners and the GUI has run
-  under emulation, but no physical board has streamed yet: GStreamer's
-  hardware decoders are checked only through its software decoder.
+  under emulation. GStreamer's hardware decoders are checked mostly through
+  its software decoders: only H.264 on a Snapdragon 865 tablet has streamed,
+  and HEVC has not been tried on a board yet.
 - No HDR presentation (10-bit) yet.
 - No stylus support yet.
 

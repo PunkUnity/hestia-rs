@@ -48,9 +48,10 @@ not a goal: no item here exists for them.
 - [x] Linux AArch64: native builds and tests in CI, NEON colour conversion,
       binaries for glibc 2.36 with libva and EGL optional (software
       renderer fallback)
-- [ ] ARM boards: GStreamer's V4L2 and MPP H.264 decoders on real hardware
-      (wired up and checked against OpenH264 through GStreamer's software
-      decoder)
+- [ ] ARM boards: GStreamer's V4L2 and MPP H.264 and HEVC decoders on real
+      hardware (wired up, pipelined and checked through GStreamer's software
+      decoders; H.264 has streamed on a Snapdragon 865 tablet, before it was
+      pipelined)
 - [x] Android MediaCodec (H.264/HEVC/AV1) via AImageReader, with output
       buffers (NV12/I420/Qualcomm NV12) and software H.264 as fallbacks
 - [x] Android zero-copy output (MediaCodec into GPU buffers, drawn as an

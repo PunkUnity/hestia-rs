@@ -105,6 +105,12 @@ pub(crate) fn reference_access_units(codec: VideoCodec, width: u32, height: u32)
     clip(codec, width, height).ok_or("no reference clip")?.access_units()
 }
 
+/// The picture size of that clip.
+#[cfg(target_os = "linux")]
+pub(crate) fn reference_size(codec: VideoCodec, width: u32, height: u32) -> Option<(u32, u32)> {
+    clip(codec, width, height).map(|clip| (clip.width, clip.height))
+}
+
 /// Offscreen decoder used by the packaged smoke check. Hardware selection
 /// never falls back to software.
 #[derive(Clone, Copy, Debug)]

@@ -128,6 +128,10 @@ impl FrameTiming {
     }
 }
 
+/// Tells the decoder thread, from any thread, that a decoder has output (or a
+/// failure) to collect.
+pub type OutputWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Consumes compressed access units. Decoders with asynchronous output can
 /// return the timing of a previous input when that picture becomes available.
 pub trait FrameDecoder: Send {
@@ -167,6 +171,10 @@ pub trait FrameDecoder: Send {
     fn drain_output(&mut self, _out: &mut DecodedFrame) -> Result<Option<FrameTiming>, String> {
         Ok(None)
     }
+
+    /// Given before `configure`. A decoder that calls it when a picture is
+    /// ready gets `drain_output` at once, without polling for it.
+    fn attach_output_waker(&mut self, _waker: OutputWaker) {}
 
     fn attach_stats(&mut self, _stats: Arc<DecodeStats>) {}
 
@@ -406,6 +414,8 @@ struct Queue {
     max_age: Duration,
     /// Decoding failed and no picture has come out since.
     failing: bool,
+    /// The decoder has output to collect (see [`OutputWaker`]).
+    output_ready: bool,
     closed: bool,
 }
 
@@ -475,6 +485,7 @@ impl DecodingSink {
                     generation: 0,
                     max_age: Duration::ZERO,
                     failing: false,
+                    output_ready: false,
                     closed: false,
                 }),
                 ready: Condvar::new(),
@@ -505,6 +516,11 @@ impl DecodingSink {
             return Err(format!("{} cannot decode {format:?}", decoder.name()));
         }
         decoder.attach_stats(self.shared.stats.clone());
+        let shared = self.shared.clone();
+        decoder.attach_output_waker(Arc::new(move || {
+            shared.queue().output_ready = true;
+            shared.ready.notify_one();
+        }));
         decoder.configure(format, width, height, fps)?;
         self.prepared = Some(config);
         Ok(())
@@ -659,7 +675,7 @@ fn decode_loop(
     let mut decoder_generation = 0;
     loop {
         let queue = shared.queue();
-        let wait_for_input = |q: &mut Queue| q.frames.is_empty() && !q.closed;
+        let wait_for_input = |q: &mut Queue| q.frames.is_empty() && !q.closed && !q.output_ready;
         let poll = (queue.frames.is_empty() && queue.generation == decoder_generation)
             .then(|| decoder.output_poll_interval())
             .flatten();
@@ -675,6 +691,8 @@ fn decode_loop(
                 .wait_while(queue, wait_for_input)
                 .unwrap_or_else(|e| e.into_inner())
         };
+        // Cleared before collecting, so output that comes later wakes again.
+        queue.output_ready = false;
         let (result, generation, input_number) = if let Some(QueuedFrame {
             frame,
             queued_at,
@@ -951,6 +969,66 @@ mod tests {
         sink.cleanup();
         assert_eq!(stats.decoded.load(Ordering::Relaxed), 1);
         assert_eq!(stats.idle_output.load(Ordering::Relaxed), 1);
+    }
+
+    /// The poll interval alone would leave the picture for 10 s.
+    #[test]
+    fn collects_output_as_soon_as_the_decoder_wakes_it() {
+        struct Waking {
+            waker: Option<OutputWaker>,
+            output: Arc<Mutex<Option<FrameTiming>>>,
+        }
+
+        impl FrameDecoder for Waking {
+            fn name(&self) -> &'static str {
+                "waking"
+            }
+            fn supports(&self, _: VideoFormat) -> bool {
+                true
+            }
+            fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
+                unreachable!("the worker uses the timed API")
+            }
+            fn attach_output_waker(&mut self, waker: OutputWaker) {
+                self.waker = Some(waker);
+            }
+            fn decode_timed(
+                &mut self,
+                _: &EncodedFrame,
+                _: &mut DecodedFrame,
+                timing: FrameTiming,
+            ) -> Result<Option<FrameTiming>, String> {
+                let (waker, output) = (self.waker.clone().unwrap(), self.output.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    *output.lock().unwrap() = Some(timing);
+                    waker();
+                });
+                Ok(None)
+            }
+            fn output_poll_interval(&self) -> Option<Duration> {
+                Some(Duration::from_secs(10))
+            }
+            fn drain_output(&mut self, out: &mut DecodedFrame) -> Result<Option<FrameTiming>, String> {
+                out.reshape(1, 1);
+                Ok(self.output.lock().unwrap().take())
+            }
+        }
+
+        let (presented, pictures) = mpsc::channel();
+        let mut sink = DecodingSink::new(
+            Box::new(Waking {
+                waker: None,
+                output: Arc::default(),
+            }),
+            Box::new(move |f: &DecodedFrame| presented.send(f.frame_number).unwrap()),
+        );
+        sink.setup(H264, 1, 1, 1).unwrap();
+        for n in 1..=2 {
+            sink.submit(frame(n, true));
+            assert_eq!(pictures.recv_timeout(Duration::from_secs(2)), Ok(n));
+        }
+        sink.cleanup();
     }
 
     #[test]

@@ -137,7 +137,7 @@ keyframe recovery policy. Backends include OpenH264 (planes for the GPU, or
 RGBA through the SIMD converters in `color`), Android MediaCodec, Linux
 VA-API (`vaapi`, feature `vaapi`: cros-codecs' stateless decoders over libva,
 decoding into exported surfaces it shares as DMA-BUFs), GStreamer's hardware
-H.264 decoders on Linux ARM boards (`gst_decoder`, through a C library
+H.264 and HEVC decoders on Linux ARM boards (`gst_decoder`, through a C library
 opened at run time), desktop and Android Opus playback, and null and dump
 sinks.
 
