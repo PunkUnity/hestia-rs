@@ -389,6 +389,36 @@ while 59 GameStream packets crossed during the cut. All nine runs
 recorded zero decode errors. The synthetic encoder and short replay
 leave recovery timing with a live hardware encoder open.
 
+#### Recovered video keyframes during a pending handoff
+
+The client can resume WebTransport video if a fresh mirror keyframe arrives
+while the decoder is still waiting for the first GameStream keyframe.
+GameStream owns video after its keyframe is accepted. Audio can finish its own
+handoff independently.
+
+The paired native replay interrupted only mirror video for 17 source frame
+intervals at 60 fps. The synthetic encoder then sent a mirror IDR while
+GameStream continued its prerecorded cadence. The four-second samples used
+H.264 and 5 ms stereo Opus with a private PulseAudio output. Each row records
+one opt-in sample per build. The picture columns count WebTransport /
+GameStream submissions to the video decoder.
+
+| Clip | Target RTT | Measured RTT, original / updated | Original pictures | Updated pictures |
+| --- | ---: | ---: | ---: | ---: |
+| 320×180 | 2 ms | 4.0 / 23.2 ms | 17 / 118 | 207 / 0 |
+| 320×180 | 100 ms | 103.0 / 113.4 ms | 20 / 114 | 191 / 0 |
+| 160×90 | 2 ms | 5.6 / 2.6 ms | 20 / 168 | 213 / 0 |
+| 160×90 | 100 ms | 103.9 / 102.0 ms | 20 / 169 | 212 / 0 |
+
+The original client switched video to GameStream in all four samples. The
+updated client retained WebTransport video in all four, while Opus used both
+routes. With the advertised QUIC endpoint unavailable at 102.0 ms measured
+RTT, the updated client decoded 219 GameStream pictures and
+755 GameStream Opus packets. One standalone GameStream
+control sample on the 320×180 WAN profile failed to produce a report. These
+shaped replays establish the route-selection behavior under an induced
+interruption. Physical playback and A/V timing remain unmeasured.
+
 #### Native media through a rebinding
 
 Three paired loopback launches used the same H.264 and Opus replay as the
