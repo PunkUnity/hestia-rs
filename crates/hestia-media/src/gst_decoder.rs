@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use hestia_stream::{EncodedFrame, VideoCodec, VideoFormat};
 use libloading::Library;
-use log::{debug, info};
+use log::{debug, info, warn};
 
 use crate::decode::{DecodedFrame, FrameDecoder, FrameTiming};
 use crate::native_picture::{GpuOutput, PlanarOutput, Yuv420Planes};
@@ -251,6 +251,10 @@ pub(crate) struct GstDecoder {
     api: &'static Api,
     backend: Backend,
     pipeline: Option<Pipeline>,
+    /// The last access unit gave no picture, so the pipeline can't be trusted.
+    failed: bool,
+    /// The pipeline was kept for the keyframe that comes next.
+    kept: bool,
     fps: u32,
     output: PlanarOutput,
 }
@@ -261,9 +265,31 @@ impl GstDecoder {
             api,
             backend,
             pipeline: None,
+            failed: false,
+            kept: false,
             fps: 60,
             output: PlanarOutput::new(colorimetry, output),
         }
+    }
+}
+
+impl GstDecoder {
+    fn decode_once(
+        &mut self,
+        frame: &EncodedFrame,
+        out: &mut DecodedFrame,
+        mut timing: FrameTiming,
+    ) -> Result<Option<FrameTiming>, String> {
+        let pipeline = match &mut self.pipeline {
+            Some(pipeline) => pipeline,
+            None => self.pipeline.insert(Pipeline::open(self.api, self.backend, self.fps)?),
+        };
+        self.failed = true;
+        let picture = pipeline.decode(&frame.data)?;
+        self.failed = false;
+        timing.codec_output_at = Instant::now();
+        self.output.write(picture.planes, picture.width, picture.height, out)?;
+        Ok(Some(timing))
     }
 }
 
@@ -286,7 +312,20 @@ impl FrameDecoder for GstDecoder {
     fn reset(&mut self) -> Result<(), String> {
         self.pipeline = None;
         self.pipeline = Some(Pipeline::open(self.api, self.backend, self.fps)?);
+        self.failed = false;
         Ok(())
+    }
+
+    /// Opening a pipeline can take longer than ten frames, which would leave a
+    /// decoder that is only late further behind. Each picture comes out before
+    /// the next access unit goes in, so nothing old is left inside, and an IDR
+    /// needs nothing from before it.
+    fn restart(&mut self) -> Result<bool, String> {
+        if self.pipeline.is_some() && !self.failed {
+            self.kept = true;
+            return Ok(false);
+        }
+        self.reset().map(|()| true)
     }
 
     fn decode(&mut self, frame: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
@@ -299,16 +338,19 @@ impl FrameDecoder for GstDecoder {
         &mut self,
         frame: &EncodedFrame,
         out: &mut DecodedFrame,
-        mut timing: FrameTiming,
+        timing: FrameTiming,
     ) -> Result<Option<FrameTiming>, String> {
-        let pipeline = match &mut self.pipeline {
-            Some(pipeline) => pipeline,
-            None => self.pipeline.insert(Pipeline::open(self.api, self.backend, self.fps)?),
-        };
-        let picture = pipeline.decode(&frame.data)?;
-        timing.codec_output_at = Instant::now();
-        self.output.write(picture.planes, picture.width, picture.height, out)?;
-        Ok(Some(timing))
+        let kept = std::mem::take(&mut self.kept);
+        match self.decode_once(frame, out, timing) {
+            // A failing keyframe ends hardware decoding, and a new pipeline
+            // allows more time for its first picture: try that before.
+            Err(e) if kept && frame.keyframe => {
+                warn!("{}: {e}. Opening it again", self.name());
+                self.reset()?;
+                self.decode_once(frame, out, timing)
+            }
+            result => result,
+        }
     }
 }
 
@@ -414,5 +456,63 @@ mod tests {
         let mut out = DecodedFrame::default();
         assert!(decoder.decode(&frame, &mut out).unwrap());
         assert_eq!((out.width, out.height), (1280, 720));
+    }
+
+    #[test]
+    #[ignore = "needs libhestia-gst and GStreamer's FFmpeg plugin"]
+    fn gstreamer_keeps_its_pipeline_unless_it_failed() {
+        let api = Api::get().expect("HESTIA_GST_LIBRARY");
+        let units = benchmark::reference_access_units(VideoCodec::H264, 1280, 720).unwrap();
+        let frame = |n: usize, data: Vec<u8>| EncodedFrame {
+            frame_number: n as u32,
+            keyframe: n == 0,
+            data: data.into(),
+            received_at: Instant::now(),
+            idr_requested_at: None,
+            loss_detected_at: None,
+            host_latency: None,
+        };
+        let mut decoder = GstDecoder::new(api, Backend::Software, Colorimetry::default(), None);
+        decoder.configure(OpenH264Decoder::formats()[0], 1280, 720, 60).unwrap();
+        let decode = |decoder: &mut GstDecoder, n: usize| {
+            let mut out = DecodedFrame::default();
+            assert!(decoder.decode(&frame(n, units[n].to_vec()), &mut out).unwrap());
+            out.rgba().unwrap().to_vec()
+        };
+        let first = decode(&mut decoder, 0);
+        decode(&mut decoder, 1);
+        decode(&mut decoder, 2);
+        // Late: the same pipeline goes on, and the keyframe looks the same.
+        let handle = decoder.pipeline.as_ref().unwrap().handle;
+        assert_eq!(decoder.restart(), Ok(false));
+        assert_eq!(decoder.pipeline.as_ref().unwrap().handle, handle);
+        assert!(decode(&mut decoder, 0) == first);
+        decode(&mut decoder, 1);
+        // An access unit without a picture: another pipeline.
+        let mut damaged = vec![0, 0, 0, 1, 0x41];
+        damaged.extend([0xff; 64]);
+        assert!(
+            decoder
+                .decode(&frame(2, damaged), &mut DecodedFrame::default())
+                .is_err()
+        );
+        assert_eq!(decoder.restart(), Ok(true));
+        assert!(decode(&mut decoder, 0) == first);
+
+        // A kept pipeline that gives no picture for the keyframe in time: a
+        // new one gets it. Any other frame, or keyframe, reports the error.
+        unsafe extern "C" fn no_picture(_: *mut c_void, _: *const u8, _: usize, _: *mut Picture) -> c_int {
+            0
+        }
+        let stuck: &'static Api = Box::leak(Box::new(Api {
+            decode: no_picture,
+            ..Api::load().unwrap()
+        }));
+        assert_eq!(decoder.restart(), Ok(false));
+        decoder.pipeline.as_mut().unwrap().api = stuck;
+        assert!(decode(&mut decoder, 0) == first);
+        decoder.pipeline.as_mut().unwrap().api = stuck;
+        let mut out = DecodedFrame::default();
+        assert!(decoder.decode(&frame(0, units[0].to_vec()), &mut out).is_err());
     }
 }

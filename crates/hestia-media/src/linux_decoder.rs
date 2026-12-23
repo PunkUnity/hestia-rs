@@ -117,6 +117,10 @@ impl FrameDecoder for LinuxDecoder {
         self.decoder.reset()
     }
 
+    fn restart(&mut self) -> Result<bool, String> {
+        self.decoder.restart()
+    }
+
     fn terminal_error(&self) -> Option<&str> {
         self.decoder.terminal_error()
     }

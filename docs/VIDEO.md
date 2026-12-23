@@ -232,6 +232,9 @@ run time, so GStreamer stays optional.
 * **Output**: NV12 (what most of these decoders write, so `videoconvert`
   passes it through) or I420, copied into pooled planes for the GPU
   renderer or converted to RGBA on the CPU, as for OpenH264.
+* **Falling behind**: when only the queue was dropped, the pipeline stays
+  open for the next keyframe. It is opened again after an error or a missing
+  picture.
 * **Failures**: as for VA-API's H.264, a failing keyframe hands the stream
   to OpenH264.
 * **Checked** in CI through FFmpeg's software decoder (`avdec_h264`) in the

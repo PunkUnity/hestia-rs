@@ -178,6 +178,13 @@ pub trait FrameDecoder: Send {
         Ok(())
     }
 
+    /// Continues at a recovery IDR, after an error or because the decoder was
+    /// late and its queue was dropped. Returns whether it had to `reset`: a
+    /// healthy decoder that keeps nothing from before the IDR can go on.
+    fn restart(&mut self) -> Result<bool, String> {
+        self.reset().map(|()| true)
+    }
+
     /// Time to wait for input before collecting pending output on the decoder thread.
     fn output_poll_interval(&self) -> Option<Duration> {
         None
@@ -857,8 +864,11 @@ fn decode_loop(
                 keyframe_fed_at = Some(Instant::now());
             }
             let result = if decoder_generation != generation {
-                shared.stats.resets.fetch_add(1, Ordering::Relaxed);
-                decoder.reset().and_then(|()| {
+                let restarted = decoder.restart();
+                if !matches!(restarted, Ok(false)) {
+                    shared.stats.resets.fetch_add(1, Ordering::Relaxed);
+                }
+                restarted.and_then(|_| {
                     decoder_generation = generation;
                     decoder.decode_timed(&frame, &mut picture, timing)
                 })
@@ -1760,6 +1770,69 @@ mod tests {
         let stats = sink.stats();
         assert_eq!(stats.decoded.load(Ordering::Relaxed), 36);
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 90);
+    }
+
+    /// A dropped queue alone doesn't make a healthy decoder start over; an
+    /// error does. The report counts only the second.
+    #[test]
+    fn only_a_failed_decoder_starts_over() {
+        struct Recovers {
+            failed: bool,
+            log: mpsc::Sender<(u32, bool)>,
+            reset: bool,
+        }
+        impl FrameDecoder for Recovers {
+            fn name(&self) -> &'static str {
+                "recovers"
+            }
+            fn supports(&self, _: VideoFormat) -> bool {
+                true
+            }
+            fn reset(&mut self) -> Result<(), String> {
+                (self.failed, self.reset) = (false, true);
+                Ok(())
+            }
+            fn restart(&mut self) -> Result<bool, String> {
+                if self.failed {
+                    self.reset()?;
+                }
+                Ok(self.reset)
+            }
+            fn decode(&mut self, frame: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
+                self.log
+                    .send((frame.frame_number, std::mem::take(&mut self.reset)))
+                    .unwrap();
+                self.failed = frame.frame_number == 3;
+                out.reshape(1, 1);
+                if self.failed { Err("broken".into()) } else { Ok(true) }
+            }
+        }
+        let (log, fed) = mpsc::channel();
+        let decoder = Recovers {
+            failed: false,
+            log,
+            reset: false,
+        };
+        let mut sink = DecodingSink::new(Box::new(decoder), Box::new(|_: &DecodedFrame| {}));
+        sink.setup(H264, 1280, 720, 60).unwrap();
+        let wait = Duration::from_secs(2);
+        sink.submit(frame(1, true));
+        assert_eq!(fed.recv_timeout(wait).unwrap(), (1, false));
+        // Only late.
+        sink.shared.queue().flush_backlog();
+        sink.submit(frame(2, true));
+        assert_eq!(fed.recv_timeout(wait).unwrap(), (2, false));
+        // Failed.
+        sink.submit(frame(3, false));
+        assert_eq!(fed.recv_timeout(wait).unwrap(), (3, false));
+        let deadline = Instant::now() + wait;
+        while !sink.shared.queue().failing && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sink.submit(frame(4, true));
+        assert_eq!(fed.recv_timeout(wait).unwrap(), (4, true));
+        sink.cleanup();
+        assert_eq!(sink.stats().resets.load(Ordering::Relaxed), 1);
     }
 
     /// A decoder whose pipeline is simply deep — every picture held the
