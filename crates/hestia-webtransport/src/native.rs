@@ -22,6 +22,10 @@ use tokio::time::timeout;
 use web_transport::quinn::{self as transport, http::StatusCode};
 use web_transport::{Client, Session};
 
+mod keyframe;
+
+pub use keyframe::KeyframeRequests;
+
 use crate::encoded::{ACTIVE_AUTH_INTERVAL, EncodedSender, LIVE_VIDEO_MAX_AGE};
 use crate::offer::MediaOffers;
 use crate::{DENIED, MEDIA_KEYFRAME, MediaTicket, READY, STATUS, UNSUPPORTED, media_claim, read_message, send_message};

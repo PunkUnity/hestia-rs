@@ -117,20 +117,30 @@ pub fn decoder_with(colorimetry: Colorimetry, hardware: bool) -> Result<DecoderC
 /// `output`: the window's GPU renderer, when there is one.
 #[cfg(target_os = "linux")]
 pub fn probe_linux_hardware(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option<DecoderChoice> {
-    probe_linux_decoders(colorimetry, output, false)
+    probe_linux_decoders(colorimetry, output, false, false, false)
 }
 
 /// Like [`probe_linux_hardware`]; `vulkan_video` tries Vulkan Video first
-/// (beta), on the renderer's GPU.
+/// (beta), on the renderer's GPU. With `hdr` on, a decoder that offers
+/// 10-bit is taken over one that doesn't (under `strict_gpu_only`, only
+/// 10-bit it decodes without a copy counts).
 #[cfg(target_os = "linux")]
 pub fn probe_linux_decoders(
     colorimetry: Colorimetry,
     output: Option<Arc<GpuOutput>>,
     vulkan_video: bool,
+    hdr: bool,
+    strict_gpu_only: bool,
 ) -> Option<DecoderChoice> {
     #[cfg(feature = "vulkan-video")]
     if vulkan_video {
         if let Some(choice) = crate::vulkan_video::probe(colorimetry, output.clone()) {
+            #[cfg(feature = "vaapi")]
+            if hdr {
+                return Some(prefer_ten_bit(choice, strict_gpu_only, || {
+                    crate::vaapi::probe(colorimetry, output.clone())
+                }));
+            }
             return Some(choice);
         }
         log::warn!("Vulkan Video decoding is unavailable here; using the usual decoder");
@@ -146,7 +156,54 @@ pub fn probe_linux_decoders(
     if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
         return crate::gst_decoder::probe(colorimetry, output);
     }
+    let _ = (hdr, strict_gpu_only);
     None
+}
+
+/// For an HDR stream: keeps `first` when it offers 10-bit, else takes
+/// `other` when that one does, else keeps `first` (the stream is SDR either
+/// way). Under strict GPU-only, 10-bit counts only where the decoder takes
+/// it without a copy.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "vulkan-video", feature = "vaapi")),
+    allow(dead_code)
+)]
+fn prefer_ten_bit(
+    first: DecoderChoice,
+    strict_gpu_only: bool,
+    other: impl FnOnce() -> Option<DecoderChoice>,
+) -> DecoderChoice {
+    if offers_ten_bit(&first, strict_gpu_only) {
+        return first;
+    }
+    match other() {
+        Some(mut other) => {
+            if strict_gpu_only && other.0.require_gpu_output().is_err() {
+                return first;
+            }
+            if offers_ten_bit(&other, strict_gpu_only) {
+                log::info!(
+                    "{} doesn't decode 10-bit video, so {} decodes this HDR stream",
+                    first.0.name(),
+                    other.0.name()
+                );
+                other
+            } else {
+                first
+            }
+        }
+        None => first,
+    }
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "vulkan-video", feature = "vaapi")),
+    allow(dead_code)
+)]
+fn offers_ten_bit((decoder, formats): &DecoderChoice, strict_gpu_only: bool) -> bool {
+    formats
+        .iter()
+        .any(|&f| f.ten_bit && (!strict_gpu_only || decoder.supports(f)))
 }
 
 /// Constructs the MediaCodec choice from components already matched to the
@@ -289,5 +346,94 @@ mod tests {
         let (software, formats) = software_decoder(Colorimetry::default(), None).unwrap();
         let refused = select_strict(true, |_| Some((software, formats))).err().unwrap();
         assert!(refused.contains("copies pictures through CPU memory"), "{refused}");
+    }
+}
+
+#[cfg(test)]
+mod ten_bit_tests {
+    use super::*;
+    use crate::VideoCodec;
+
+    /// `copies`: its 10-bit goes through CPU memory (refused when strict).
+    struct Fake {
+        name: &'static str,
+        copies_ten_bit: bool,
+        gpu_only: bool,
+    }
+
+    impl FrameDecoder for Fake {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn supports(&self, format: VideoFormat) -> bool {
+            !format.ten_bit || !self.copies_ten_bit
+        }
+        fn decode(&mut self, _frame: &crate::EncodedFrame, _out: &mut crate::DecodedFrame) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn require_gpu_output(&mut self) -> Result<(), String> {
+            if self.gpu_only { Ok(()) } else { Err("copies".into()) }
+        }
+    }
+
+    fn choice(name: &'static str, ten_bit: bool, copies_ten_bit: bool, gpu_only: bool) -> DecoderChoice {
+        let mut formats = vec![VideoFormat {
+            codec: VideoCodec::Hevc,
+            ten_bit: false,
+            yuv444: false,
+        }];
+        if ten_bit {
+            formats.insert(
+                0,
+                VideoFormat {
+                    ten_bit: true,
+                    ..formats[0]
+                },
+            );
+        }
+        (
+            Box::new(Fake {
+                name,
+                copies_ten_bit,
+                gpu_only,
+            }),
+            formats,
+        )
+    }
+
+    fn pick(first: DecoderChoice, strict: bool, other: Option<DecoderChoice>) -> &'static str {
+        prefer_ten_bit(first, strict, || other).0.name()
+    }
+
+    #[test]
+    fn an_hdr_stream_takes_the_decoder_that_offers_ten_bit() {
+        // Vulkan Video without 10-bit, VA-API with it: VA-API.
+        let vaapi = || Some(choice("vaapi", true, false, true));
+        assert_eq!(pick(choice("vulkan", false, false, true), false, vaapi()), "vaapi");
+        // The first one already offers 10-bit, or nothing else does: kept.
+        assert_eq!(pick(choice("vulkan", true, false, true), false, vaapi()), "vulkan");
+        assert_eq!(pick(choice("vulkan", false, false, true), false, None), "vulkan");
+        assert_eq!(
+            pick(
+                choice("vulkan", false, false, true),
+                false,
+                Some(choice("vaapi", false, false, true))
+            ),
+            "vulkan"
+        );
+    }
+
+    #[test]
+    fn strict_gpu_only_never_trades_for_copied_ten_bit() {
+        // Copied 10-bit counts without strict, not with it.
+        let copied = || Some(choice("vaapi", true, true, true));
+        assert_eq!(pick(choice("vulkan", false, false, true), false, copied()), "vaapi");
+        assert_eq!(pick(choice("vulkan", false, false, true), true, copied()), "vulkan");
+        // A decoder that can't promise GPU output at all.
+        let cpu = Some(choice("vaapi", true, false, false));
+        assert_eq!(pick(choice("vulkan", false, false, true), true, cpu), "vulkan");
+        // Zero-copy 10-bit under strict: taken.
+        let zero_copy = Some(choice("vaapi", true, false, true));
+        assert_eq!(pick(choice("vulkan", false, false, true), true, zero_copy), "vaapi");
     }
 }

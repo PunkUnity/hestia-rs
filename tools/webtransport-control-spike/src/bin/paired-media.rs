@@ -29,11 +29,10 @@ use hestia_webtransport::browser_listener::BROWSER_CONTROL_PATH;
 use hestia_webtransport::media::{
     AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
 };
-use hestia_webtransport::{MediaTicket, attach_media, request_keyframe};
+use hestia_webtransport::native::KeyframeRequests;
+use hestia_webtransport::{MediaTicket, attach_media};
 use serde_json::json;
-use tokio::sync::oneshot;
-use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval_at, timeout};
+use tokio::sync::{Notify, oneshot};
 use webtransport_control_spike::paired_endpoint::{Result, connect};
 
 use failover::{Playback, Route};
@@ -45,7 +44,6 @@ const HEIGHT: u32 = 1080;
 const FPS: u32 = 60;
 
 const ATTACH_BUDGET: Duration = Duration::from_millis(750);
-const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 const FORMAT: VideoFormat = VideoFormat {
     codec: VideoCodec::H264,
     ten_bit: false,
@@ -348,7 +346,7 @@ struct Mirror {
     video_source_us: Option<u64>,
     opus_source_us: Option<u64>,
     decoder: Option<Box<dyn VideoSink>>,
-    decoder_keyframe_pending: Arc<AtomicBool>,
+    decoder_keyframe_pending: Arc<Notify>,
     opus_decoder: OpusProbe,
     playback: Option<Playback>,
     interruption: Option<udp_interruption::Stats>,
@@ -415,7 +413,7 @@ impl Mirror {
                                     .map_or(SubmitResult::Ok, |decoder| decoder.submit(frame))
                             };
                             if result == SubmitResult::NeedKeyframe {
-                                self.decoder_keyframe_pending.store(true, Ordering::Relaxed);
+                                self.decoder_keyframe_pending.notify_one();
                             }
                         }
                     }
@@ -501,7 +499,7 @@ async fn observe_mirror(
     stats.attached = Some(launch.elapsed());
     if let Some(decoder) = decoder.as_mut() {
         let pending = stats.decoder_keyframe_pending.clone();
-        decoder.attach_keyframe_requester(KeyframeRequester::new(move || pending.store(true, Ordering::Relaxed)));
+        decoder.attach_keyframe_requester(KeyframeRequester::new(move || pending.notify_one()));
         if let Err(error) = decoder.setup(FORMAT, WIDTH, HEIGHT, FPS) {
             eprintln!("WebTransport decoder setup: {error}");
             return ("decoder setup failed", stats);
@@ -514,26 +512,21 @@ async fn observe_mirror(
     }
     let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
     let mut audio = OpusReorderBuffer::for_live_stream();
-    // Attach requests the initial keyframe before the periodic retry starts.
-    let mut retry = interval_at(tokio::time::Instant::now() + KEYFRAME_RETRY, KEYFRAME_RETRY);
-    retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut requests = JoinSet::new();
+    let mut keyframes = KeyframeRequests::after_attach();
+    let decoder_feedback = stats.decoder_keyframe_pending.clone();
+    let mut decoder_needs_keyframe = false;
     loop {
+        keyframes.set_needed(decoder_needs_keyframe || assembler.needs_keyframe());
         tokio::select! {
             biased;
             _ = &mut stop => break,
-            _ = requests.join_next(), if !requests.is_empty() => {}
-            _ = retry.tick() => {
-                if requests.is_empty()
-                    && (stats.decoder_keyframe_pending.swap(false, Ordering::Relaxed) || assembler.needs_keyframe())
-                {
+            sent = keyframes.advance(&session) => {
+                if sent {
+                    decoder_needs_keyframe = false;
                     stats.keyframe_requests += 1;
-                    let session = session.clone();
-                    requests.spawn(async move {
-                        let _ = timeout(KEYFRAME_RETRY, request_keyframe(&session)).await;
-                    });
                 }
             }
+            _ = decoder_feedback.notified() => decoder_needs_keyframe = true,
             data = session.recv_datagram() => match data {
                 Ok(datagram) => stats.record(&mut assembler, &mut audio, &datagram, launch, &window),
                 Err(_) => {
@@ -543,7 +536,7 @@ async fn observe_mirror(
             },
         }
     }
-    requests.abort_all();
+    drop(keyframes);
     if let Some(mut decoder) = stats.decoder.take() {
         decoder.cleanup();
     }
