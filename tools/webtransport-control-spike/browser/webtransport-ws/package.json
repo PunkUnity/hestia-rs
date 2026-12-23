@@ -1,0 +1,23 @@
+{
+  "name": "@moq/web-transport-ws",
+  "author": "Luke Curley <kixelated@gmail.com>",
+  "version": "0.3.0",
+  "description": "WebTransport polyfill using WebSockets",
+  "type": "module",
+  "license": "(MIT OR Apache-2.0)",
+  "repository": "github:moq-dev/web-transport",
+  "exports": {
+    ".": "./index.js"
+  },
+  "types": "./index.ts",
+  "files": [
+    "."
+  ],
+  "keywords": [
+    "webtransport",
+    "websocket",
+    "polyfill",
+    "quic",
+    "streams"
+  ]
+}
