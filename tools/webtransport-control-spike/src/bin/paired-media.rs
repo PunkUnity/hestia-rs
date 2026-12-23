@@ -6,8 +6,8 @@ mod failover;
 #[path = "paired-media/opus_probe.rs"]
 mod opus_probe;
 
-#[path = "paired-media/udp_interruption.rs"]
-mod udp_interruption;
+#[path = "paired-media/udp_relay.rs"]
+mod udp_relay;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -37,7 +37,7 @@ use webtransport_control_spike::paired_endpoint::{Result, connect};
 
 use failover::{Playback, Route};
 use opus_probe::OpusProbe;
-use udp_interruption::Interruption;
+use udp_relay::{Mode as RelayMode, Relay};
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -155,6 +155,10 @@ struct TrackStats {
 struct Track(Mutex<TrackStats>);
 
 impl Track {
+    fn units(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).units
+    }
+
     fn record(&self, bytes: usize, launch: Instant, window: &OnceLock<SampleWindow>) {
         self.record_at(bytes, Instant::now(), launch, window.get());
     }
@@ -349,7 +353,8 @@ struct Mirror {
     decoder_keyframe_pending: Arc<Notify>,
     opus_decoder: OpusProbe,
     playback: Option<Playback>,
-    interruption: Option<udp_interruption::Stats>,
+    relay: Option<udp_relay::Stats>,
+    rebind_previous_inputs: Option<(u64, u64)>,
 }
 
 impl Mirror {
@@ -371,8 +376,14 @@ impl Mirror {
         if let Some(metrics) = self.opus_decoder.metrics() {
             metrics.print("webtransport_opus");
         }
-        if let Some(interruption) = &self.interruption {
-            interruption.print();
+        if let Some(relay) = &self.relay {
+            relay.print();
+        }
+        if let Some((video, opus)) = self.rebind_previous_inputs {
+            println!("rebind_previous_video_units={video}");
+            println!("rebind_previous_opus_units={opus}");
+            println!("rebind_new_path_video_units={}", self.video.units() - video);
+            println!("rebind_new_path_opus_units={}", self.opus.units() - opus);
         }
     }
 
@@ -457,7 +468,7 @@ async fn observe_mirror(
     mut stop: oneshot::Receiver<()>,
     mut decoder: Option<Box<dyn VideoSink>>,
     playback: Option<Playback>,
-    interruption: Option<Duration>,
+    relay_mode: Option<RelayMode>,
 ) -> (&'static str, Mirror) {
     let mut stats = Mirror {
         opus_decoder: OpusProbe::new(decoder.is_some()),
@@ -467,20 +478,20 @@ async fn observe_mirror(
     let Some(offer) = offer else {
         return ("no offer", stats);
     };
-    let relay = if let Some(duration) = interruption
+    let relay = if let Some(mode) = relay_mode
         && let Some(playback) = &stats.playback
     {
-        match Interruption::start(offer.endpoint, playback.mirror_ready(), duration).await {
+        match Relay::start(offer.endpoint, playback.mirror_ready(), mode).await {
             Ok(relay) => Some(relay),
             Err(error) => {
-                eprintln!("WebTransport interruption relay: {error}");
-                return ("interruption relay setup failed", stats);
+                eprintln!("WebTransport test relay: {error}");
+                return ("test relay setup failed", stats);
             }
         }
     } else {
         None
     };
-    let endpoint = relay.as_ref().map_or(offer.endpoint, Interruption::endpoint);
+    let endpoint = relay.as_ref().map_or(offer.endpoint, Relay::endpoint);
     let attach = async {
         let session = connect(&client, endpoint).await?;
         let accepted = attach_media(&session, MediaTicket::from_bytes(offer.ticket)).await?;
@@ -528,7 +539,12 @@ async fn observe_mirror(
             }
             _ = decoder_feedback.notified() => decoder_needs_keyframe = true,
             data = session.recv_datagram() => match data {
-                Ok(datagram) => stats.record(&mut assembler, &mut audio, &datagram, launch, &window),
+                Ok(datagram) => {
+                    if stats.rebind_previous_inputs.is_none() && relay.as_ref().is_some_and(Relay::has_rebound) {
+                        stats.rebind_previous_inputs = Some((stats.video.units(), stats.opus.units()));
+                    }
+                    stats.record(&mut assembler, &mut audio, &datagram, launch, &window);
+                }
                 Err(_) => {
                     stats.ended = true;
                     break;
@@ -543,17 +559,17 @@ async fn observe_mirror(
     session.close(0, "media probe complete");
     if let Some(relay) = relay {
         match relay.finish().await {
-            Ok(result) => stats.interruption = Some(result),
+            Ok(result) => stats.relay = Some(result),
             Err(error) => {
-                eprintln!("WebTransport interruption relay: {error}");
-                return ("interruption relay failed", stats);
+                eprintln!("WebTransport test relay: {error}");
+                return ("test relay failed", stats);
             }
         }
     }
     ("attached", stats)
 }
 
-type ProbeOptions = (u64, MediaMirrorRequest, Option<NonZeroU32>, bool, Option<Duration>);
+type ProbeOptions = (u64, MediaMirrorRequest, Option<NonZeroU32>, bool, Option<RelayMode>);
 
 fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOptions> {
     let mut args = args.peekable();
@@ -568,17 +584,18 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOpti
     let mut mirror = MediaMirrorRequest::Native;
     let mut bitrate = None;
     let mut failover = false;
-    let mut interruption = None;
+    let mut relay_mode = None;
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--failover") if !failover => failover = true,
-            Some("--interrupt-webtransport-ms") if interruption.is_none() => {
+            Some("--rebind-webtransport") if relay_mode.is_none() => relay_mode = Some(RelayMode::Rebind),
+            Some("--interrupt-webtransport-ms") if relay_mode.is_none() => {
                 let value = args.next().ok_or("missing WebTransport interruption duration")?;
                 let milliseconds: NonZeroU32 = value
                     .to_str()
                     .ok_or("invalid WebTransport interruption duration")?
                     .parse()?;
-                interruption = Some(Duration::from_millis(milliseconds.get().into()));
+                relay_mode = Some(RelayMode::Interrupt(Duration::from_millis(milliseconds.get().into())));
             }
             Some("--bitrate-kbps") if bitrate.is_none() => {
                 let value = args.next().ok_or("missing bitrate in kbps")?;
@@ -603,10 +620,10 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOpti
     if failover && mirror != MediaMirrorRequest::Native {
         return Err("--failover requires the native media probe".into());
     }
-    if interruption.is_some() && !failover {
-        return Err("--interrupt-webtransport-ms requires --failover".into());
+    if relay_mode.is_some() && !failover {
+        return Err("WebTransport relay options require --failover".into());
     }
-    Ok((seconds, mirror, bitrate, failover, interruption))
+    Ok((seconds, mirror, bitrate, failover, relay_mode))
 }
 
 fn write_browser_offer(mut output: impl Write, offer: Option<&BrowserMediaOffer>) -> io::Result<()> {
@@ -629,11 +646,11 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let (Some(data_dir), Some(host_id), Some(app_id)) = (args.next(), args.next(), args.next()) else {
         return Err(
-            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--failover [--interrupt-webtransport-ms MS]] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
+            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--failover [--interrupt-webtransport-ms MS | --rebind-webtransport]] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
                 .into(),
         );
     };
-    let (seconds, mirror, bitrate, failover, interruption) = parse_probe_options(args)?;
+    let (seconds, mirror, bitrate, failover, relay_mode) = parse_probe_options(args)?;
     if failover && !cfg!(feature = "software-decode") {
         return Err("--failover requires a build with the software-decode feature".into());
     }
@@ -697,8 +714,8 @@ fn main() -> Result<()> {
     println!("stream_bitrate_kbps={}", config.bitrate_kbps);
     let control = client.nvhttp(&launched.host);
     let offer = launched.response.webtransport_media;
-    if interruption.is_some() && !offer.as_ref().is_some_and(|offer| offer.endpoint.ip().is_loopback()) {
-        return Err("--interrupt-webtransport-ms requires a loopback WebTransport offer".into());
+    if relay_mode.is_some() && !offer.as_ref().is_some_and(|offer| offer.endpoint.ip().is_loopback()) {
+        return Err("WebTransport relay options require a loopback WebTransport offer".into());
     }
     let playback = if failover {
         let decoder = game_decode.sink.take().ok_or("no native software decoder")?;
@@ -751,7 +768,7 @@ fn main() -> Result<()> {
                         stopping,
                         mirror_decode.sink,
                         playback.clone(),
-                        interruption,
+                        relay_mode,
                     )
                     .await;
                     if let Some(playback) = playback {
@@ -901,6 +918,34 @@ mod tests {
     }
 
     #[test]
+    fn rebind_requires_failover_and_excludes_interruption() {
+        let parse = |options: &[&str]| parse_probe_options(options.iter().map(OsString::from));
+        assert_eq!(
+            parse(&["--failover", "--rebind-webtransport"]).unwrap(),
+            (5, MediaMirrorRequest::Native, None, true, Some(RelayMode::Rebind))
+        );
+        assert!(parse(&["--rebind-webtransport"]).is_err());
+        assert!(
+            parse(&[
+                "--failover",
+                "--rebind-webtransport",
+                "--interrupt-webtransport-ms",
+                "500"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--failover",
+                "--interrupt-webtransport-ms",
+                "500",
+                "--rebind-webtransport"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn interruption_requires_failover_and_a_positive_duration() {
         let parse = |options: &[&str]| parse_probe_options(options.iter().map(OsString::from));
         assert_eq!(
@@ -910,7 +955,7 @@ mod tests {
                 MediaMirrorRequest::Native,
                 None,
                 true,
-                Some(Duration::from_millis(350))
+                Some(RelayMode::Interrupt(Duration::from_millis(350)))
             )
         );
         assert!(parse(&["--interrupt-webtransport-ms", "350"]).is_err());

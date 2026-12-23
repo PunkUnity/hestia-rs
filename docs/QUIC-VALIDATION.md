@@ -384,6 +384,19 @@ while 59 GameStream packets crossed during the cut. All nine runs
 recorded zero decode errors. The synthetic encoder and short replay
 leave recovery timing with a live hardware encoder open.
 
+#### Native media through a rebinding
+
+Three paired loopback launches used the same H.264 and Opus replay as the
+fallback fixture. After both tracks started, the relay changed its
+host-facing UDP port while the client kept the same WebTransport session.
+The host sent 334 to 381 packets to the new port. The receiver assembled
+84 to 93 further pictures and 296 to 316 further Opus units per run. Video
+playback stayed on WebTransport in all three runs. Opus playback switched
+to GameStream in one run after the switch to the new port. The decoder
+recorded zero errors on both tracks. This exercises a port change while
+media is flowing on localhost. Changes between physical networks remain
+to be tested.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and
