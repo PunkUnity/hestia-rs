@@ -506,6 +506,9 @@ jobs:
       - name: Native probe and integration tests
         run: cargo test --locked --manifest-path tools/webtransport-control-spike/Cargo.toml
 
+      - name: Compile Hestia with the optional status probe
+        run: cargo check -p hestia-cli --no-default-features --features webtransport-status
+
       - name: Compile the browser receiver
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg=web_sys_unstable_apis

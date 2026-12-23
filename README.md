@@ -479,6 +479,18 @@ Overrides given to `launch`/`stream` (`--width`, `--height`, `--fps`, and
 `--bitrate` for `stream`) apply to that session only; the saved settings are
 not changed.
 
+A CLI build with the optional `webtransport-status` feature can check which
+transport answers for an already paired host.
+
+```sh
+cargo run -p hestia-cli --no-default-features --features webtransport-status -- \
+  status mypc --probe-transport
+```
+
+The probe discovers the WebTransport endpoint over paired HTTPS and reports
+whether WebTransport or GameStream answered. See
+[Transport research](docs/RESEARCH.md) for the measured fallback behavior.
+
 ## Tests and CI
 
 `cargo test --workspace` runs, among others:

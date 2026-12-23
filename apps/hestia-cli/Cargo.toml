@@ -20,9 +20,12 @@ openh264 = ["hestia-media/openh264"]
 vaapi = ["hestia-media/vaapi"]
 # `hestia stream --audio`: play the stream's audio.
 audio = ["hestia-media/audio"]
+# Probe a paired host's optional WebTransport status endpoint.
+webtransport-status = ["dep:hestia-webtransport"]
 
 [dependencies]
 hestia-core.workspace = true
+hestia-webtransport = { path = "../../crates/hestia-webtransport", optional = true }
 hestia-media.workspace = true
 clap.workspace = true
 env_logger.workspace = true

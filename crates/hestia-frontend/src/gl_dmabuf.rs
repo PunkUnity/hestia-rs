@@ -336,3 +336,74 @@ mod tests {
         assert_eq!(DRM_FORMAT_GR88, 0x3838_5247);
     }
 }
+
+/// Whether the current EGL display (the window's) has configs with 10 bits
+/// per colour channel for windows: what a 10-bit HDR video surface needs.
+/// Call with the window's GL context current. `Ok` describes the first one.
+pub fn ten_bit_window_configs() -> Result<String, String> {
+    type ChooseConfig = unsafe extern "C" fn(EglDisplay, *const EglInt, *mut *mut c_void, EglInt, *mut EglInt) -> u32;
+    type GetConfigAttrib = unsafe extern "C" fn(EglDisplay, *mut c_void, EglInt, *mut EglInt) -> u32;
+    const EGL_ALPHA_SIZE: EglInt = 0x3021;
+    const EGL_BLUE_SIZE: EglInt = 0x3022;
+    const EGL_GREEN_SIZE: EglInt = 0x3023;
+    const EGL_RED_SIZE: EglInt = 0x3024;
+    const EGL_SURFACE_TYPE: EglInt = 0x3033;
+    const EGL_WINDOW_BIT: EglInt = 0x0004;
+    // SAFETY: dlopen/dlsym with NUL-terminated names; each function is
+    // called with its EGL signature, on the display current on this thread.
+    unsafe {
+        let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return Err("libEGL.so.1 is not available".into());
+        }
+        let (Some(current), Some(choose), Some(attrib)) = (
+            symbol::<GetCurrentDisplay>(lib, c"eglGetCurrentDisplay"),
+            symbol::<ChooseConfig>(lib, c"eglChooseConfig"),
+            symbol::<GetConfigAttrib>(lib, c"eglGetConfigAttrib"),
+        ) else {
+            return Err("EGL config functions are unavailable".into());
+        };
+        let display = current();
+        if display.is_null() {
+            return Err("the window does not render through EGL".into());
+        }
+        let wanted = [
+            EGL_SURFACE_TYPE,
+            EGL_WINDOW_BIT,
+            EGL_RED_SIZE,
+            10,
+            EGL_GREEN_SIZE,
+            10,
+            EGL_BLUE_SIZE,
+            10,
+            EGL_NONE,
+        ];
+        let mut configs = [ptr::null_mut(); 64];
+        let mut count = 0;
+        if choose(
+            display,
+            wanted.as_ptr(),
+            configs.as_mut_ptr(),
+            configs.len() as EglInt,
+            &mut count,
+        ) == 0
+        {
+            return Err("eglChooseConfig failed".into());
+        }
+        let Some(&first) = configs.get(..count.max(0) as usize).and_then(|c| c.first()) else {
+            return Err("no 10-bit window configs on this EGL display".into());
+        };
+        let size = |name| {
+            let mut v = 0;
+            attrib(display, first, name, &mut v);
+            v
+        };
+        Ok(format!(
+            "{count} config(s) with 10-bit colour for windows (first: R{} G{} B{} A{})",
+            size(EGL_RED_SIZE),
+            size(EGL_GREEN_SIZE),
+            size(EGL_BLUE_SIZE),
+            size(EGL_ALPHA_SIZE)
+        ))
+    }
+}

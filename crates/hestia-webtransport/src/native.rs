@@ -42,6 +42,31 @@ pub fn paired_client(local: SocketAddr, identity: &ClientIdentity, host_pin: &[u
     Ok(transport::Client::new(Endpoint::client(local)?, config).into())
 }
 
+/// Connect to the UDP endpoint authorized by the host's paired HTTPS response.
+pub async fn connect_paired(client: &hestia_nvhttp::NvHttpClient, endpoint: SocketAddr) -> Result<Session> {
+    let (transport, url) = paired_connection(client, endpoint)?;
+    Ok(transport.connect(url).await?)
+}
+
+pub(crate) fn paired_connection(
+    client: &hestia_nvhttp::NvHttpClient,
+    endpoint: SocketAddr,
+) -> Result<(Client, url::Url)> {
+    let pin = client.server_cert().ok_or("host has no paired certificate")?;
+    if let SocketAddr::V6(address) = endpoint
+        && address.scope_id() != 0
+    {
+        return Err("the URL library does not support scoped IPv6 addresses".into());
+    }
+    let local = match endpoint {
+        SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let transport = paired_client(local, client.identity(), pin)?;
+    let url = format!("https://{endpoint}{CONTROL_PATH}").parse()?;
+    Ok((transport, url))
+}
+
 struct LiveClientVerifier {
     provider: Arc<CryptoProvider>,
     authorize: Arc<PairingCheck>,

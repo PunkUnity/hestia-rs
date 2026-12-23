@@ -11,6 +11,8 @@ pub mod gamepad;
 pub mod media;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod status;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "hermes-abi"))]
 pub mod abi;

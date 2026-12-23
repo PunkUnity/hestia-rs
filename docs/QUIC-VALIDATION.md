@@ -23,8 +23,10 @@ and policy for direct access versus relays.
 The optional Hermes listener is disabled by default. An enabled host
 advertises its bound UDP port over paired HTTPS to an approved device on
 an allowed route. Hestia takes the address from the authenticated HTTPS
-connection and uses the advertised port. The standalone status probe uses
-the existing paired certificate and host pin.
+connection and uses the advertised port. The standalone probe and
+`hestia status HOST --probe-transport` share the status race and use the
+existing paired certificate and host pin. The CLI probe is available with
+the `webtransport-status` feature.
 
 The probe gives WebTransport a 50 ms head start and uses the first
 successful status response. With a silent UDP socket, the paired

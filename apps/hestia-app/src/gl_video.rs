@@ -79,6 +79,14 @@ impl Renderer {
                 self.setup_dmabuf(&pass);
                 #[cfg(target_os = "linux")]
                 {
+                    // Reported only: what an HDR video surface would have.
+                    let found = hestia_frontend::gl_dmabuf::ten_bit_window_configs().unwrap_or_else(|e| e);
+                    info!("HDR video: EGL: {found}");
+                    self.gpu.status.set_ten_bit_window(found);
+                    hestia_media::wayland_colour::check_in_background();
+                }
+                #[cfg(target_os = "linux")]
+                {
                     self.glass = self.weak.upgrade().and_then(|ui| WindowSurface::new(ui.window()));
                 }
                 self.pass = Some(pass);

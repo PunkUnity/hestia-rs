@@ -299,9 +299,25 @@ pub struct GpuRendererStatus {
     /// The DRM render node of the renderer's GPU, when it knows it.
     #[cfg(target_os = "linux")]
     render_node: Mutex<Option<PathBuf>>,
+    /// What the window's EGL display offers a 10-bit (HDR) surface, as the
+    /// renderer found it (Linux; reported only).
+    #[cfg(target_os = "linux")]
+    ten_bit_window: Mutex<Option<String>>,
 }
 
 impl GpuRendererStatus {
+    /// Records what the renderer found for 10-bit window surfaces.
+    #[cfg(target_os = "linux")]
+    pub fn set_ten_bit_window(&self, found: String) {
+        *self.ten_bit_window.lock().unwrap_or_else(|p| p.into_inner()) = Some(found);
+    }
+
+    /// What the renderer found for 10-bit window surfaces, once it looked.
+    #[cfg(target_os = "linux")]
+    pub fn ten_bit_window(&self) -> Option<String> {
+        self.ten_bit_window.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     /// The renderer can draw [`DmabufPicture`]s from buffers on its GPU
     /// (`render_node`, when known: a hardware decoder there shares them).
     #[cfg(target_os = "linux")]

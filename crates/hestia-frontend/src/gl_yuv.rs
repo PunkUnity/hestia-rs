@@ -1428,6 +1428,12 @@ mod gl_tests {
                     .into_owned()
             };
             if shader_header(&version).is_ok() {
+                // Runs on the current display; surfaceless Mesa has no
+                // window configs, so either answer is fine here.
+                eprintln!(
+                    "{label}: 10-bit windows: {:?}",
+                    crate::gl_dmabuf::ten_bit_window_configs()
+                );
                 check_context(&egl, label);
                 check_nv12(&egl, context, label);
                 tested += 1;

@@ -810,6 +810,7 @@ dependencies = [
  "hestia-crypto",
  "hestia-nvhttp",
  "quinn",
+ "rind-rustls",
  "ring",
  "rustls",
  "socket2",
