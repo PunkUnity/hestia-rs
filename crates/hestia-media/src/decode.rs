@@ -147,6 +147,10 @@ pub enum LiveOutput {
     Cpu,
 }
 
+/// Tells the decoder thread, from any thread, that a decoder has output (or a
+/// failure) to collect.
+pub type OutputWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Consumes compressed access units. Decoders with asynchronous output can
 /// return the timing of a previous input when that picture becomes available.
 pub trait FrameDecoder: Send {
@@ -201,6 +205,17 @@ pub trait FrameDecoder: Send {
     fn in_flight(&self) -> usize {
         0
     }
+
+    /// Whether the decoder keeps only a few pictures inside itself and makes
+    /// the rest wait in the queue. The queue's age then shows a backlog, and
+    /// the codec latency only shows how those few overlap.
+    fn limits_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Given before `configure`. A decoder that calls it when a picture is
+    /// ready gets `drain_output` at once, without polling for it.
+    fn attach_output_waker(&mut self, _waker: OutputWaker) {}
 
     fn attach_stats(&mut self, _stats: Arc<DecodeStats>) {}
 
@@ -508,6 +523,8 @@ struct Queue {
     max_age: Duration,
     /// Decoding failed and no picture has come out since.
     failing: bool,
+    /// The decoder has output to collect (see [`OutputWaker`]).
+    output_ready: bool,
     closed: bool,
 }
 
@@ -583,6 +600,7 @@ impl DecodingSink {
                     generation: 0,
                     max_age: Duration::ZERO,
                     failing: false,
+                    output_ready: false,
                     closed: false,
                 }),
                 ready: Condvar::new(),
@@ -613,6 +631,11 @@ impl DecodingSink {
             return Err(format!("{} cannot decode {format:?}", decoder.name()));
         }
         decoder.attach_stats(self.shared.stats.clone());
+        let shared = self.shared.clone();
+        decoder.attach_output_waker(Arc::new(move || {
+            shared.queue().output_ready = true;
+            shared.ready.notify_one();
+        }));
         decoder.configure(format, width, height, fps)?;
         self.prepared = Some(config);
         Ok(())
@@ -809,7 +832,7 @@ fn decode_loop(
     let mut keyframe_fed_at: Option<Instant> = None;
     loop {
         let queue = shared.queue();
-        let wait_for_input = |q: &mut Queue| q.frames.is_empty() && !q.closed;
+        let wait_for_input = |q: &mut Queue| q.frames.is_empty() && !q.closed && !q.output_ready;
         let poll = (queue.frames.is_empty() && queue.generation == decoder_generation)
             .then(|| {
                 if follow_up {
@@ -831,6 +854,8 @@ fn decode_loop(
                 .wait_while(queue, wait_for_input)
                 .unwrap_or_else(|e| e.into_inner())
         };
+        // Cleared before collecting, so output that comes later wakes again.
+        queue.output_ready = false;
         let (result, generation, input_number) = if let Some(QueuedFrame {
             frame,
             queued_at,
@@ -1023,11 +1048,8 @@ fn decode_loop(
                     over_streak = over_streak.saturating_add(1);
                     episode_peak_us = episode_peak_us.max(codec_us);
                 }
-                let can_judge = if ever_flushed {
-                    proved_fast
-                } else {
-                    proved_fast || frames_since_flush >= HELD_FIRST_JUDGMENT
-                };
+                let can_judge = !decoder.limits_in_flight()
+                    && (proved_fast || (!ever_flushed && frames_since_flush >= HELD_FIRST_JUDGMENT));
                 // Rolling mean over the last HELD_SUSTAINED_WINDOW of
                 // pictures, this one included.
                 if sustained_valid == sustained_window {
@@ -1303,6 +1325,66 @@ mod tests {
         assert_eq!(stats.idle_output.load(Ordering::Relaxed), 1);
     }
 
+    /// The poll interval alone would leave the picture for 10 s.
+    #[test]
+    fn collects_output_as_soon_as_the_decoder_wakes_it() {
+        struct Waking {
+            waker: Option<OutputWaker>,
+            output: Arc<Mutex<Option<FrameTiming>>>,
+        }
+
+        impl FrameDecoder for Waking {
+            fn name(&self) -> &'static str {
+                "waking"
+            }
+            fn supports(&self, _: VideoFormat) -> bool {
+                true
+            }
+            fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
+                unreachable!("the worker uses the timed API")
+            }
+            fn attach_output_waker(&mut self, waker: OutputWaker) {
+                self.waker = Some(waker);
+            }
+            fn decode_timed(
+                &mut self,
+                _: &EncodedFrame,
+                _: &mut DecodedFrame,
+                timing: FrameTiming,
+            ) -> Result<Option<FrameTiming>, String> {
+                let (waker, output) = (self.waker.clone().unwrap(), self.output.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    *output.lock().unwrap() = Some(timing);
+                    waker();
+                });
+                Ok(None)
+            }
+            fn output_poll_interval(&self) -> Option<Duration> {
+                Some(Duration::from_secs(10))
+            }
+            fn drain_output(&mut self, out: &mut DecodedFrame) -> Result<Option<FrameTiming>, String> {
+                out.reshape(1, 1);
+                Ok(self.output.lock().unwrap().take())
+            }
+        }
+
+        let (presented, pictures) = mpsc::channel();
+        let mut sink = DecodingSink::new(
+            Box::new(Waking {
+                waker: None,
+                output: Arc::default(),
+            }),
+            Box::new(move |f: &DecodedFrame| presented.send(f.frame_number).unwrap()),
+        );
+        sink.setup(H264, 1, 1, 1).unwrap();
+        for n in 1..=2 {
+            sink.submit(frame(n, true));
+            assert_eq!(pictures.recv_timeout(Duration::from_secs(2)), Ok(n));
+        }
+        sink.cleanup();
+    }
+
     #[test]
     fn tells_the_decoder_when_a_newer_frame_is_waiting() {
         /// Holds the first frame until told to go, then records the flag
@@ -1432,6 +1514,7 @@ mod tests {
     /// on, like a decoder holding frames inside itself.
     struct Held {
         slow_from: u32,
+        limits_in_flight: bool,
     }
 
     impl FrameDecoder for Held {
@@ -1455,6 +1538,9 @@ mod tests {
                 timing.codec_output_at = timing.codec_input_at + Duration::from_millis(150);
             }
             Ok(Some(timing))
+        }
+        fn limits_in_flight(&self) -> bool {
+            self.limits_in_flight
         }
     }
 
@@ -1737,7 +1823,10 @@ mod tests {
         let (requested, request) = mpsc::channel();
         let s = shown.clone();
         let mut sink = DecodingSink::new(
-            Box::new(Held { slow_from: 31 }),
+            Box::new(Held {
+                slow_from: 31,
+                limits_in_flight: false,
+            }),
             Box::new(move |f: &DecodedFrame| s.lock().unwrap().push(f.rgba().unwrap()[0] as u32)),
         );
         sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| {
@@ -1835,6 +1924,41 @@ mod tests {
         assert_eq!(sink.stats().resets.load(Ordering::Relaxed), 1);
     }
 
+    /// A decoder that limits what it holds is only slow, not holding: its
+    /// backlog is in the queue, and the queue's age is what asks for a
+    /// keyframe. Neither the streak nor the 4 s mean (240 pictures) may.
+    #[test]
+    fn a_slow_decoder_that_limits_its_pictures_is_not_flushed() {
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let (requested, request) = mpsc::channel();
+        let s = shown.clone();
+        let mut sink = DecodingSink::new(
+            Box::new(Held {
+                slow_from: 31,
+                limits_in_flight: true,
+            }),
+            Box::new(move |f: &DecodedFrame| s.lock().unwrap().push(f.rgba().unwrap()[0])),
+        );
+        sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| {
+            requested.send(cause).unwrap();
+        }));
+        sink.setup(H264, 2, 1, 60).unwrap();
+        for n in 1..=300 {
+            sink.submit(frame(n, n == 1));
+            // Batches below the queue's depth.
+            if n % 30 == 0 {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while shown.lock().unwrap().len() < n as usize && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        sink.cleanup();
+        assert_eq!(shown.lock().unwrap().len(), 300);
+        assert!(request.try_recv().is_err(), "nothing to flush");
+        assert_eq!(sink.stats().dropped.load(Ordering::Relaxed), 0);
+    }
+
     /// A decoder whose pipeline is simply deep — every picture held the
     /// same amount, none ever fast — is flushed once for a keyframe and
     /// then left alone: it proves no faster pace, and another keyframe
@@ -1845,7 +1969,10 @@ mod tests {
         let (requested, request) = mpsc::channel();
         let s = shown.clone();
         let mut sink = DecodingSink::new(
-            Box::new(Held { slow_from: 0 }),
+            Box::new(Held {
+                slow_from: 0,
+                limits_in_flight: false,
+            }),
             Box::new(move |f: &DecodedFrame| s.lock().unwrap().push(f.rgba().unwrap()[0] as u32)),
         );
         sink.attach_keyframe_requester(KeyframeRequester::new(move |_| {

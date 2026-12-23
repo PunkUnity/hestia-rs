@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use hestia_stream::sink::HdrMetadataSource;
 
-use crate::decode::FrameTiming;
+use crate::decode::{FrameTiming, OutputWaker};
 use crate::native_picture::GpuOutput;
 use crate::software_h264::OpenH264Decoder;
 use crate::{
@@ -101,12 +101,34 @@ impl FrameDecoder for LinuxDecoder {
         self.decoder.attach_hdr_metadata(source);
     }
 
+    fn in_flight(&self) -> usize {
+        self.decoder.in_flight()
+    }
+
+    fn limits_in_flight(&self) -> bool {
+        self.decoder.limits_in_flight()
+    }
+
+    fn attach_output_waker(&mut self, waker: OutputWaker) {
+        self.decoder.attach_output_waker(waker);
+    }
+
     fn output_poll_interval(&self) -> Option<Duration> {
         self.decoder.output_poll_interval()
     }
 
     fn drain_output(&mut self, out: &mut DecodedFrame) -> Result<Option<FrameTiming>, String> {
-        self.decoder.drain_output(out)
+        let result = self.decoder.drain_output(out);
+        // A decoder with asynchronous output may only fail here, after its
+        // keyframe was accepted: too late to decode that one again.
+        if self.can_retry
+            && let Some(why) = self.decoder.terminal_error().map(str::to_owned)
+        {
+            self.switch(&why)?;
+            out.discard_native();
+            return Err(format!("{why}. Waiting for a software decoder keyframe"));
+        }
+        result
     }
 
     fn set_newer_frame_waiting(&mut self, waiting: bool) {
@@ -211,5 +233,55 @@ mod tests {
         assert!(decoder.decode(&frame, &mut out).unwrap());
         assert_eq!((out.width, out.height), (1280, 720));
         assert!(decoder.name().starts_with("OpenH264"));
+    }
+
+    /// Accepts access units and fails later.
+    struct FailsLater(bool);
+    impl FrameDecoder for FailsLater {
+        fn name(&self) -> &'static str {
+            "fails later"
+        }
+        fn supports(&self, _: VideoFormat) -> bool {
+            true
+        }
+        fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn drain_output(&mut self, _: &mut DecodedFrame) -> Result<Option<FrameTiming>, String> {
+            self.0 = true;
+            Err("no picture".into())
+        }
+        fn terminal_error(&self) -> Option<&str> {
+            self.0.then_some("no picture")
+        }
+        fn in_flight(&self) -> usize {
+            3
+        }
+        fn limits_in_flight(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn asynchronous_failure_hands_h264_over_and_ends_hevc() {
+        let choice: DecoderChoice = (Box::new(FailsLater(false)), vec![]);
+        let (mut decoder, formats) = with_fallback(choice, Colorimetry::default(), None);
+        let mut out = DecodedFrame::default();
+        let hevc = VideoFormat {
+            codec: VideoCodec::Hevc,
+            ..formats[0]
+        };
+        decoder.configure(hevc, 1280, 720, 60).unwrap();
+        assert!(decoder.drain_output(&mut out).is_err());
+        assert_eq!(decoder.name(), "fails later");
+        assert_eq!((decoder.in_flight(), decoder.limits_in_flight()), (3, true));
+        assert!(decoder.terminal_error().is_some());
+
+        decoder.configure(formats[0], 1280, 720, 60).unwrap();
+        // An error, so that the stream asks for a keyframe.
+        assert!(decoder.drain_output(&mut out).is_err());
+        assert!(decoder.name().starts_with("OpenH264"));
+        assert_eq!(decoder.terminal_error(), None);
+        assert_eq!((decoder.in_flight(), decoder.limits_in_flight()), (0, false));
     }
 }

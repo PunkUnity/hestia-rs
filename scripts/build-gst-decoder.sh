@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the optional GStreamer H.264 decoder library into OUTPUT_DIR (the
+# Builds the optional GStreamer decoder library into OUTPUT_DIR (the
 # directory named lib beside the executable). Needs GStreamer's development
 # files: libgstreamer1.0-dev and libgstreamer-plugins-base1.0-dev on Debian.
 set -euo pipefail

@@ -23,8 +23,8 @@
 //!   DMA-BUFs, or read back.
 //! * `vulkan_video` (Linux, feature `vulkan-video`, beta): the same codecs
 //!   through Vulkan Video, when the setting asks for it.
-//! * `gst_decoder` (Linux on ARM): hardware H.264 through GStreamer's V4L2
-//!   and Rockchip MPP decoders.
+//! * `gst_decoder` (Linux on ARM): hardware H.264 and HEVC through GStreamer's
+//!   V4L2 and Rockchip MPP decoders.
 //!
 //! See `docs/VIDEO.md` in the repository for the whole video pipeline.
 
@@ -129,7 +129,7 @@ fn backends(gstreamer: bool) -> Vec<BackendInfo> {
             available: cfg!(any(target_os = "android", all(feature = "vaapi", target_os = "linux"))),
         },
         BackendInfo {
-            name: "V4L2 or Rockchip MPP (H.264, GStreamer)",
+            name: "V4L2 or Rockchip MPP (H.264 and HEVC, GStreamer)",
             hardware: true,
             available: gstreamer,
         },

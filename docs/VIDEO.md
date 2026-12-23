@@ -64,7 +64,7 @@ apart, instead of flooding the host.
 | Android | MediaCodec (H.264, HEVC, AV1), hardware | `AHardwareBuffer`s drawn by the GPU (zero-copy), or read back through an image reader or the codec's output buffers; the image reader hands over YUV planes whenever the window's renderer is drawing, and converts to RGBA only when it is not |
 | Android | OpenH264, software (fallback, H.264) | RGBA on the CPU |
 | Linux desktop | VA-API (H.264, HEVC, AV1), hardware | NV12 DMA-BUFs drawn by the GPU (zero-copy), or read back as YUV planes for the GPU or RGBA |
-| Linux on ARM boards | GStreamer: V4L2 or Rockchip MPP (H.264), hardware | NV12 or I420 planes converted by the GPU, or RGBA on the CPU |
+| Linux on ARM boards | GStreamer: V4L2 or Rockchip MPP (H.264, HEVC), hardware | NV12 or I420 planes converted by the GPU, or RGBA on the CPU |
 | Linux desktop | OpenH264, software (fallback, H.264) | YUV planes converted by the GPU, or RGBA on the CPU |
 
 `video_decoder::select_decoder_for_renderer` picks the decoder before the
@@ -217,29 +217,47 @@ and OpenH264 decodes.
 ### GStreamer (Linux ARM boards)
 
 ARM boards rarely have VA-API; their video blocks are V4L2 drivers
-(stateless: Rockchip, Allwinner, i.MX; stateful: Raspberry Pi) or Rockchip's
+(stateless: Rockchip, Allwinner, i.MX; stateful: Raspberry Pi, Snapdragon) or Rockchip's
 MPP. GStreamer wraps them all, so `gst_decoder.rs` drives a fixed pipeline
-`appsrc ! h264parse ! <decoder> ! videoconvert ! appsink` through a small C
+`appsrc ! h264parse (or h265parse) ! <decoder> ! videoconvert ! appsink` through a small C
 library (`crates/hestia-media/gst/hestia-gst.c`, built by
 `scripts/build-gst-decoder.sh`, shipped in `lib/`). The library is opened at
 run time, so GStreamer stays optional.
 
-* **Probe**, on ARM only and after VA-API: `v4l2slh264dec`, `v4l2h264dec`
-  and `mppvideodec` in turn decode the first pictures of the reference
-  clip, each of which must come out of the call that fed it (a decoder that
-  holds pictures back would add latency). The first that passes is kept
-  for the rest of the run. H.264 only.
+* **Probe**, on ARM only and after VA-API: for H.264 and HEVC (8-bit)
+  separately, the stateless V4L2 decoder, the stateful one (`v4l2slh264dec`,
+  `v4l2h264dec` and their `h265` versions) and `mppvideodec` in turn decode
+  the reference clip. The first four pictures must each come out before the
+  next access unit goes in (a decoder that holds pictures back would add
+  latency); the others are fed together. The first decoder that passes is
+  kept for the rest of the run, and only codecs with one are offered. HEVC
+  is tried again near the stream's size before the stream starts, while the
+  host can still choose another codec.
+* **Pipelined**: access units go in without waiting for their pictures, so a
+  decoder that takes 20 ms over each picture still keeps up with 60 fps. A
+  finished picture wakes the decoder thread at once, and its timestamp finds
+  the timing of its own access unit. When several are ready only the newest
+  is copied out. At most three frames are in the decoder at a time: more
+  would only add delay when it is too slow.
+* **Reset**: after a backlog the pipeline stays open and the pictures of
+  everything fed before are dropped as they come out. It is opened again
+  only after an error, or when the decoder owes a picture and returns none
+  for half a second (one second for the first).
 * **Output**: NV12 (what most of these decoders write, so `videoconvert`
   passes it through) or I420, copied into pooled planes for the GPU
   renderer or converted to RGBA on the CPU, as for OpenH264.
-* **Falling behind**: when only the queue was dropped, the pipeline stays
-  open for the next keyframe. It is opened again after an error or a missing
-  picture.
-* **Failures**: as for VA-API's H.264, a failing keyframe hands the stream
-  to OpenH264.
-* **Checked** in CI through FFmpeg's software decoder (`avdec_h264`) in the
-  same pipeline: its pictures, as NV12 and I420, must equal OpenH264's. The
-  hardware decoders themselves have not been tried on a board yet.
+* **Dropped access units**: a decoder may drop a damaged one without an
+  error. A later picture shows the gap: the stream asks for a keyframe and
+  nothing more is shown until it comes. The pipeline stays open.
+* **Failures**: the next keyframe opens a new pipeline. One that fails
+  before it gives a picture hands an H.264 stream to OpenH264; three of
+  those in a row stop an HEVC stream with the reason.
+* **Checked** in CI through FFmpeg's software decoder (`avdec_h264`,
+  `avdec_h265`) in the same pipeline: its H.264 pictures, as NV12 and I420,
+  must equal OpenH264's, and versions that are slow, hold pictures back,
+  return none or fail check the rest. On hardware, only H.264 on a
+  Snapdragon 865 tablet (stateful V4L2) has streamed, before decoding was
+  pipelined: it managed 42 of 60 fps at 2800x1752.
 
 ### MediaCodec Direct video (Android)
 
@@ -432,8 +450,8 @@ and the screen's own delay after the refresh.
 
 * VA-API on Intel hardware and compressed (Intel CCS) surfaces; then
   keeping each buffer's EGL images instead of importing per picture.
-* GStreamer decoders on real ARM boards (Raspberry Pi, RK3588): latency
-  next to OpenH264, and DMA-BUF output instead of copied planes.
+* GStreamer decoders on real ARM boards (Raspberry Pi, RK3588, Snapdragon):
+  pipelined throughput and latency next to OpenH264, HEVC, and DMA-BUF output instead of copied planes.
 * Verify BT.2020/PQ presentation on Linux and test HDR10 across Android TV decoders.
   `hestia check-hdr` and the stream report's "HDR on this client" section show
   what this machine offers: the compositor's colour management

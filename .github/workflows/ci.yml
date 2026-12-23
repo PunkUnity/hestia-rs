@@ -54,7 +54,7 @@ jobs:
       # the GPU colour-conversion test run headless. VA-API decoding builds
       # libva bindings with bindgen (libva-dev, libclang) and links libgbm.
       # GStreamer builds the optional ARM decoder library; FFmpeg's plugin
-      # and h264parse test it against OpenH264.
+      # and h264parse test it (H.264 against OpenH264).
       - name: System packages for Slint
         run: |
           apt-get update
@@ -103,7 +103,7 @@ jobs:
           scripts/build-gst-decoder.sh target/release/lib
 
       - name: GStreamer decoder library against OpenH264
-        run: HESTIA_GST_LIBRARY="$PWD/target/release/lib/libhestia-gst.so.0" cargo test -p hestia-media gstreamer -- --ignored
+        run: HESTIA_GST_LIBRARY="$PWD/target/release/lib/libhestia-gst.so.0" cargo test -p hestia-media gstreamer -- --ignored --test-threads=1
 
       - name: Release build
         run: |
