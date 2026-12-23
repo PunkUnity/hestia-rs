@@ -54,6 +54,8 @@ function installVideoRepairCheck() {
     const prototype = WebTransportDatagramDuplexStream.prototype;
     const readable = Object.getOwnPropertyDescriptor(prototype, "readable");
     const videoHeaderBytes = 21;
+    // Only a picture that follows a delivered one is sure to be delivered itself.
+    let next = null;
     let erased;
     Object.defineProperty(prototype, "readable", {
         ...readable,
@@ -62,10 +64,11 @@ function installVideoRepairCheck() {
                 transform(packet, stream) {
                     if (!erased && packet[0] === 1 && packet.length > videoHeaderBytes) {
                         const header = new DataView(packet.buffer, packet.byteOffset, videoHeaderBytes);
+                        const sequence = header.getUint32(1, true);
                         const first = header.getUint32(5, true) === 0;
                         const fragmented = header.getUint32(9, true) > packet.length - videoHeaderBytes;
-                        if (first && fragmented) {
-                            report.erased_sequence = header.getUint32(1, true);
+                        if (sequence === next && first && fragmented) {
+                            report.erased_sequence = sequence;
                             erased = packet.slice(videoHeaderBytes);
                             return;
                         }
@@ -81,6 +84,7 @@ function installVideoRepairCheck() {
             if (sequence === report.erased_sequence && erased) {
                 report.recovered = erased.every((byte, index) => byte === payload[index]);
             }
+            next = sequence + 1;
         },
         close() {
             Object.defineProperty(prototype, "readable", readable);
