@@ -506,6 +506,15 @@ render misses. It also records trimmed sample frames and signal onset
 measured in the worklet. Without the flag the probe uses Web Audio
 buffer sources.
 
+Use `--expect-transport quic` or `--expect-transport websocket` to require
+an authenticated browser media session on that transport and both encoded
+tracks. With `--playout` the check requires decoded video and audio as well.
+Use `--expect-transport gamestream` to require a host with no browser offer
+and a GameStream session that receives both tracks. On failure the JSON keeps
+the observed metrics and includes a `validation_error`. Add `--websocket-only`
+to exercise the advertised WSS endpoint directly. The normal sample still
+races the approved endpoints.
+
 ## Sample a browser controller
 
 Add `--gamepad --headed` to the paired Chromium sample command to request
@@ -535,3 +544,17 @@ The queue average and maximum cover admission to the start of submission. The
 submission average and maximum cover packetization through the final datagram's
 admission to Quinn. Both sets of timings use microseconds and cover complete
 units. Compare these with the receiver and playout timings from the same run.
+
+### Browser fallback during a paired probe
+
+When the paired launch returns a `websocket_url`, the browser starts QUIC
+first and starts the separate, browser-trusted WSS endpoint 150 ms later
+if needed. Only the session that becomes ready first receives the key
+proof and launch ticket. A denied proof or claim ends that attempt. The
+report records the selected transport in `browser_transport`.
+
+The WSS path delivers ordered H.264 and Opus streams to the same playout
+callbacks. Controller input uses the QUIC path. Neither endpoint requires
+a change to the browser's certificate trust settings beyond trusting the
+configured WSS TLS identity. The probe only uses the WSS URL supplied in
+its paired launch offer.

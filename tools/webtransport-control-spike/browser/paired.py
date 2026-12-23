@@ -21,6 +21,11 @@ PAGE = b"""<!doctype html>
 <pre>Connecting to the local probe</pre>
 <script type="module" src="/paired.mjs"></script>
 """
+TRANSPORT_MODULES = {
+    "/transport-race.mjs", "/reliable-media.mjs",
+    "/webtransport-ws/index.js", "/webtransport-ws/frame.js",
+    "/webtransport-ws/session.js", "/webtransport-ws/stream.js", "/webtransport-ws/varint.js",
+}
 PLAYOUT_MODULES = {
     "/paired-playout.mjs", "/playout.mjs", "/realtime.mjs", "/realtime-video.mjs",
     "/video-worker.mjs", "/worker-playout.mjs", "/realtime-audio-worklet.mjs",
@@ -101,6 +106,32 @@ def wait_report(state, browser, seconds):
     raise queue.Empty
 
 
+def check_sample(result, expected_transport, playout):
+    """Return the reason a requested transport acceptance check failed."""
+    if expected_transport is None:
+        return None
+    if expected_transport == "gamestream":
+        if result.get("browser_media_status") != "no offer":
+            return "Expected the host to omit a browser media offer"
+        game = result.get("gamestream", {})
+        for track in ("video", "opus"):
+            units = game.get(f"gamestream_{track}_sample_units", "0")
+            if not units.isdecimal() or int(units) == 0:
+                return f"GameStream delivered no {track} units"
+        return None
+
+    if result.get("browser_transport") != expected_transport or result.get("attach_ms") is None:
+        return f"Expected an authenticated {expected_transport} media session"
+    for track in ("video", "opus"):
+        if not result.get(track, {}).get("units", 0):
+            return f"{expected_transport} delivered no {track} units"
+    if playout:
+        decoded = result.get("playout", {})
+        if not (decoded.get("videoDecode") or {}).get("frames") or not decoded.get("audioDecoded"):
+            return f"{expected_transport} did not decode both video and Opus"
+    return None
+
+
 def run(args):
     state = PairedRun(args)
     browser_dir = Path(__file__).resolve().parent
@@ -123,7 +154,8 @@ def run(args):
                 return
             if self.path == "/":
                 self.reply(200, PAGE, "text/html; charset=utf-8")
-            elif self.path == "/paired.mjs" or (args.playout and self.path in PLAYOUT_MODULES):
+            elif (self.path == "/paired.mjs" or self.path in TRANSPORT_MODULES
+                  or (args.playout and self.path in PLAYOUT_MODULES)):
                 self.reply(200, (browser_dir / self.path[1:]).read_bytes(), "text/javascript")
             elif args.gamepad and self.path == "/gamepad.mjs":
                 self.reply(200, (browser_dir / "gamepad.mjs").read_bytes(), "text/javascript")
@@ -154,6 +186,7 @@ def run(args):
                         "keyOnly": args.command == "key", "seconds": args.seconds,
                         "playout": args.playout, "videoWorker": args.video_worker,
                         "audioWorklet": args.audio_worklet, "gamepad": args.gamepad,
+                        "websocketOnly": args.websocket_only,
                     }
                 elif self.path == "/offer" and args.command == "sample" and KEY.fullmatch(data):
                     record = state.offer(data.decode("ascii"))
@@ -187,8 +220,11 @@ def run(args):
                 try:
                     report = wait_report(state, browser, 90 + args.seconds)
                     result, status = state.finish(report)
+                    failure = check_sample(result, args.expect_transport, args.playout)
+                    if failure:
+                        result["validation_error"] = failure
                     print(json.dumps({"origin": server.origin, **result}), flush=True)
-                    return status or int("error" in report or "playout_error" in report)
+                    return status or int("error" in report or "playout_error" in report or failure is not None)
                 finally:
                     browser.terminate()
         finally:
@@ -208,6 +244,9 @@ def main():
     parser.add_argument("--data-dir", type=Path, help="existing paired Hestia data directory")
     parser.add_argument("--host-id")
     parser.add_argument("--app-id", type=int)
+    parser.add_argument("--expect-transport", choices=("quic", "websocket", "gamestream"),
+                        help="fail the sample unless this transport delivers both video and Opus")
+    parser.add_argument("--websocket-only", action="store_true", help="use the advertised WSS endpoint directly")
     parser.add_argument("--playout", action="store_true", help="decode and schedule browser video and audio")
     parser.add_argument("--video-worker", action="store_true", help="decode and draw video in a dedicated worker")
     parser.add_argument("--gamepad", action="store_true", help="request one browser controller on this launch")
@@ -222,6 +261,10 @@ def main():
         parser.error("--video-worker requires --playout")
     if args.audio_worklet and not args.playout:
         parser.error("--audio-worklet requires --playout")
+    if args.expect_transport is not None and args.command != "sample":
+        parser.error("--expect-transport requires sample")
+    if args.websocket_only and args.command != "sample":
+        parser.error("--websocket-only requires sample")
     if args.playout and args.command != "sample":
         parser.error("--playout requires sample")
     if args.gamepad and args.command != "sample":
