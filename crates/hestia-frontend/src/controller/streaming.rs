@@ -760,8 +760,11 @@ impl Controller {
         #[cfg(target_os = "android")]
         let config = platform::configure_stream_network(config);
         hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut report::lock(&session_report));
-        let decoder_notice =
-            vulkan_decode_notice(launched.settings.vulkan_decode, launched.request.hdr, decoder.name());
+        let decoder_notice = vulkan_decode_notice(
+            launched.settings.tries_vulkan_decode(),
+            launched.request.hdr,
+            decoder.name(),
+        );
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,

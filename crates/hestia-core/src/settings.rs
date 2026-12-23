@@ -433,6 +433,12 @@ impl StreamSettings {
     pub fn prefers_vulkan_encoder(&self) -> bool {
         self.prefer_vulkan_video && self.codec != CodecPreference::PyroWave && self.video_range == VideoRange::Sdr
     }
+
+    /// Whether a launch tries Vulkan Video decoding: PyroWave has its own
+    /// decoder, and with hardware decoding off no hardware decoder is tried.
+    pub fn tries_vulkan_decode(&self) -> bool {
+        self.vulkan_decode && self.hardware_decoding && self.codec != CodecPreference::PyroWave
+    }
 }
 
 impl Default for StreamSettings {
@@ -629,6 +635,20 @@ mod tests {
         settings.video_range = VideoRange::Sdr;
         settings.codec = CodecPreference::PyroWave;
         assert!(!settings.prefers_vulkan_encoder());
+    }
+
+    #[test]
+    fn vulkan_decoding_is_not_tried_for_pyrowave_or_software_decoding() {
+        let mut settings = StreamSettings::default();
+        assert!(!settings.tries_vulkan_decode());
+        settings.vulkan_decode = true;
+        assert!(settings.tries_vulkan_decode());
+        settings.codec = CodecPreference::PyroWave;
+        assert!(!settings.tries_vulkan_decode());
+        settings.codec = CodecPreference::Hevc;
+        assert!(settings.tries_vulkan_decode());
+        settings.hardware_decoding = false;
+        assert!(!settings.tries_vulkan_decode());
     }
 
     #[test]
