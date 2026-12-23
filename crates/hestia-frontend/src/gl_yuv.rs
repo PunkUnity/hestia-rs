@@ -90,6 +90,7 @@ const GL_R16: GLint = 0x822A;
 const GL_RG16: GLint = 0x822C;
 const GL_RG: GLenum = 0x8227;
 const GL_RGB10_A2: GLint = 0x8059;
+const GL_COLOR_BUFFER_BIT: GLbitfield = 0x4000;
 const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
 const GL_DRAW_FRAMEBUFFER_BINDING: GLenum = 0x8CA6;
 const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
@@ -217,6 +218,9 @@ gl_functions! {
     glEnableVertexAttribArray: fn(GLuint);
     glDrawArrays: fn(GLenum, GLint, GLsizei);
     glFinish: fn();
+    glBlitFramebuffer: fn(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+    glClear: fn(GLbitfield);
+    glClearColor: fn(GLfloat, GLfloat, GLfloat, GLfloat);
 }
 
 /// One NV12 picture as EGL images, and the conversion to apply.
@@ -392,6 +396,54 @@ pub fn pq_from_nits(nits: f32) -> f32 {
     const C3: f64 = 18.6875;
     let y = (f64::from(nits) / 10000.0).clamp(0.0, 1.0).powf(M1);
     ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2) as f32
+}
+
+/// How a picture fills a window, as the stream view's video scale setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoScale {
+    /// Whole, centred, with bars.
+    #[default]
+    Fit,
+    /// Covers the window, centred, its edges cut off.
+    Fill,
+    /// Covers the window exactly, its aspect ratio changed.
+    Stretch,
+}
+
+impl VideoScale {
+    /// The stream view's `video-scale` value (0 fit, 1 fill, 2 stretch).
+    pub fn from_setting(value: i32) -> Self {
+        match value {
+            1 => Self::Fill,
+            2 => Self::Stretch,
+            _ => Self::Fit,
+        }
+    }
+}
+
+/// Where a `picture`-sized image goes in a `window`, centred:
+/// `(x, y, width, height)` from the window's top-left corner. With
+/// [`VideoScale::Fill`] it can start before the window and end past it.
+pub fn place_picture(picture: (u32, u32), window: (u32, u32), scale: VideoScale) -> (GLint, GLint, GLint, GLint) {
+    let (ww, wh) = (i64::from(window.0), i64::from(window.1));
+    if picture.0 == 0 || picture.1 == 0 {
+        // No picture size to keep: the whole window.
+        return (0, 0, ww as GLint, wh as GLint);
+    }
+    let (pw, ph) = (i64::from(picture.0), i64::from(picture.1));
+    // Is the picture at least as wide as the window, by aspect ratio
+    // (cross-multiplied, so exact)?
+    let wider = pw * wh >= ph * ww;
+    let (w, h) = match scale {
+        VideoScale::Stretch => (ww, wh),
+        VideoScale::Fit if wider => (ww, (ww * ph / pw).min(wh)),
+        VideoScale::Fit => ((wh * pw / ph).min(ww), wh),
+        VideoScale::Fill if wider => ((wh * pw / ph).max(ww), wh),
+        VideoScale::Fill => (ww, (ww * ph / pw).max(wh)),
+    };
+    // Rounded down, as the stream view does with whole pixels.
+    let start = |outer: i64, inner: i64| (outer - inner).div_euclid(2);
+    (start(ww, w) as GLint, start(wh, h) as GLint, w as GLint, h as GLint)
 }
 
 /// Whether the context lists `name` (indexed strings on OpenGL 3 and
@@ -644,6 +696,54 @@ impl YuvPass {
             match (gl.glGetError)() {
                 GL_NO_ERROR => Ok((o.target, resized)),
                 e => Err(format!("GL error {e:#x} tone-mapping the 10-bit video")),
+            }
+        }
+    }
+
+    /// Copies the last [`Self::draw_p010`] picture into framebuffer 0 of a
+    /// `window`-sized surface, placed as `scale` says with black around it,
+    /// the picture's top towards the window's top. The context must be
+    /// current and framebuffer 0 the window's.
+    pub fn present_ten_bit(&self, window: (u32, u32), scale: VideoScale) -> Result<(), String> {
+        let Some(p) = self.objects.as_ref().and_then(|o| o.p010.as_ref()) else {
+            return Err("no 10-bit picture drawn".into());
+        };
+        let (x, y, w, h) = place_picture(p.size, window, scale);
+        let gl = &self.gl;
+        // SAFETY: the context is current; `p.fbo` is the pass's complete
+        // 10-bit framebuffer.
+        unsafe {
+            let saved = SavedState::save(gl);
+            (gl.glBindFramebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            (gl.glViewport)(0, 0, window.0 as GLsizei, window.1 as GLsizei);
+            for cap in DISABLED_CAPS {
+                (gl.glDisable)(cap);
+            }
+            (gl.glColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            // PQ code 0 is black.
+            (gl.glClearColor)(0.0, 0.0, 0.0, 1.0);
+            (gl.glClear)(GL_COLOR_BUFFER_BIT);
+            (gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, p.fbo);
+            // The picture's row 0 is its top; framebuffer 0's row 0 is the
+            // bottom: the destination rows are flipped.
+            let top = window.1 as GLint - y;
+            (gl.glBlitFramebuffer)(
+                0,
+                0,
+                p.size.0 as GLint,
+                p.size.1 as GLint,
+                x,
+                top,
+                x + w,
+                top - h,
+                GL_COLOR_BUFFER_BIT,
+                GL_LINEAR as GLenum,
+            );
+            let error = (gl.glGetError)();
+            saved.restore(gl);
+            match error {
+                GL_NO_ERROR => Ok(()),
+                e => Err(format!("GL error {e:#x} showing the 10-bit video")),
             }
         }
     }
@@ -1871,6 +1971,31 @@ mod gl_tests {
             1.055 * l.powf(1.0 / 2.4) - 0.055
         };
         srgb * 255.0
+    }
+
+    #[test]
+    fn pictures_are_placed_as_the_video_scale_says() {
+        let fit = |p, w| place_picture(p, w, VideoScale::Fit);
+        assert_eq!(fit((3840, 2160), (1920, 1080)), (0, 0, 1920, 1080));
+        // 16:9 in 16:10: bars above and below.
+        assert_eq!(fit((1920, 1080), (2560, 1600)), (0, 80, 2560, 1440));
+        // 4:3 in 16:9: bars at the sides.
+        assert_eq!(fit((1440, 1080), (1920, 1080)), (240, 0, 1440, 1080));
+        assert_eq!(fit((0, 0), (800, 600)), (0, 0, 800, 600));
+        let fill = |p, w| place_picture(p, w, VideoScale::Fill);
+        // 16:9 in 16:10: the sides are cut off.
+        assert_eq!(fill((1920, 1080), (2560, 1600)), (-142, 0, 2844, 1600));
+        // 4:3 in 16:9: the top and bottom are cut off.
+        assert_eq!(fill((1440, 1080), (1920, 1080)), (0, -180, 1920, 1440));
+        assert_eq!(fill((3840, 2160), (1920, 1080)), (0, 0, 1920, 1080));
+        assert_eq!(
+            place_picture((1440, 1080), (1920, 1080), VideoScale::Stretch),
+            (0, 0, 1920, 1080)
+        );
+        assert_eq!(VideoScale::from_setting(0), VideoScale::Fit);
+        assert_eq!(VideoScale::from_setting(1), VideoScale::Fill);
+        assert_eq!(VideoScale::from_setting(2), VideoScale::Stretch);
+        assert_eq!(VideoScale::from_setting(7), VideoScale::Fit);
     }
 
     #[test]

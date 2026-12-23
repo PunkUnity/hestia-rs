@@ -1,6 +1,6 @@
 //! One native decode path with a one-way fallback to the existing GameStream session.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use hestia_core::stream::{AudioFormat, EncodedFrame, KeyframeRequester, SubmitResult, VideoSink};
@@ -89,6 +89,7 @@ impl Selection {
 pub(super) struct Playback {
     media: Arc<Mutex<Media>>,
     requester: Arc<Mutex<Option<KeyframeRequester>>>,
+    mirror_ready: Arc<OnceLock<Instant>>,
 }
 
 struct Media {
@@ -141,6 +142,7 @@ impl Playback {
                 switched_opus: None,
             })),
             requester,
+            mirror_ready: Arc::default(),
         })
     }
 
@@ -150,6 +152,10 @@ impl Playback {
 
     pub(super) fn set_keyframe_requester(&self, requester: KeyframeRequester) {
         *self.requester.lock().unwrap_or_else(|error| error.into_inner()) = Some(requester);
+    }
+
+    pub(super) fn mirror_ready(&self) -> Arc<OnceLock<Instant>> {
+        self.mirror_ready.clone()
     }
 
     pub(super) fn mirror_ended(&self) {
@@ -188,6 +194,10 @@ impl Playback {
         let now = Instant::now();
         match route {
             Route::WebTransport => {
+                // Opus is selected only after the first complete mirror picture.
+                if media.mirror_opus_units == 0 {
+                    let _ = self.mirror_ready.set(now);
+                }
                 media.mirror_opus_units += 1;
                 media.last_mirror_opus = Some(now);
             }
