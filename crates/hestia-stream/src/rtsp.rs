@@ -321,6 +321,7 @@ pub struct HandshakeConfig {
     pub hdr_game_peak_nits: Option<u16>,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
+    pub microphone: bool,
     pub streaming_remotely: bool,
 }
 
@@ -333,6 +334,9 @@ pub struct Negotiated {
     pub audio_port: u16,
     pub video_port: u16,
     pub control_port: u16,
+    /// Where the host takes this device's microphone; `None` if it was not
+    /// asked to, or does not.
+    pub microphone_port: Option<u16>,
     pub audio_ping_payload: Option<[u8; 16]>,
     pub video_ping_payload: Option<[u8; 16]>,
     pub control_connect_data: u32,
@@ -346,6 +350,7 @@ pub struct Negotiated {
     pub audio_encrypted: bool,
     pub packet_size: u32,
     pub host_feature_flags: u32,
+    pub controller_protocol: crate::input::ControllerProtocol,
     pub supports_fec_status: bool,
 }
 
@@ -759,6 +764,17 @@ pub(crate) fn handshake_with_decoder(
     client.session = Some(session);
     let video = setup(&mut client, "streamid=video/0/0")?;
     let control = setup(&mut client, "streamid=control/13/0")?;
+    // The stream is worth having without the microphone.
+    let microphone_port = (cfg.microphone && host_sdp.encryption_supported() & sdp::SS_ENC_MICROPHONE != 0)
+        .then(|| match setup(&mut client, "streamid=mic/0/0") {
+            Ok(reply) => server_port(&reply),
+            Err(e) => {
+                warn!("the host offered to take the microphone but refused it: {e}");
+                None
+            }
+        })
+        .flatten();
+    let encryption = encryption | microphone_port.map_or(0, |_| sdp::SS_ENC_MICROPHONE);
 
     let packet_size = cfg.packet_size - cfg.packet_size % 16;
     let mut negotiated = Negotiated {
@@ -766,6 +782,7 @@ pub(crate) fn handshake_with_decoder(
         local: None,
         audio_port: server_port(&audio).unwrap_or(48000),
         video_port: server_port(&video).unwrap_or(47998),
+        microphone_port,
         control_port: server_port(&control).unwrap_or_else(|| {
             warn!("RTSP SETUP returned no usable control server_port; using UDP 47999");
             47999
@@ -785,6 +802,7 @@ pub(crate) fn handshake_with_decoder(
         audio_encrypted: encryption & sdp::SS_ENC_AUDIO != 0,
         packet_size,
         host_feature_flags: host_sdp.feature_flags(),
+        controller_protocol: host_sdp.controller_protocol(),
         // Sunshine-family protocol extension, independent of host input feature bits.
         supports_fec_status: host_sdp.raw.lines().any(|line| line.trim().starts_with("a=x-ss-"))
             || video.get("X-SS-Ping-Payload").is_some(),
@@ -971,6 +989,7 @@ mod tests {
             hdr_game_peak_nits: None,
             audio_channels: 2,
             audio_channel_mask: 3,
+            microphone: false,
             streaming_remotely: false,
         }
     }

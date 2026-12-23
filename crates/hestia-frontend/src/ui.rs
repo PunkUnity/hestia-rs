@@ -175,6 +175,7 @@ pub struct SettingsForm {
     pub virtual_display: bool,
     pub prefer_vulkan_video: bool,
     pub host_audio: bool,
+    pub microphone: bool,
     pub media_encryption: i32,
     pub gamescope: bool,
     pub optimize: bool,
@@ -190,6 +191,8 @@ pub struct SettingsForm {
     pub direct_video: bool,
     pub allow_tearing: bool,
     pub frame_pacing: i32,
+    pub controller_model: i32,
+    pub device_motion: bool,
     pub show_video_through_loss: bool,
     pub strict_gpu_only: bool,
     pub vulkan_decode: bool,
@@ -342,6 +345,8 @@ pub trait View {
     fn stream_video_scale(&self) -> Option<i32> {
         None
     }
+    /// The stream menu's Microphone entry: on or muted; None hides it.
+    fn set_stream_microphone(&self, on: Option<bool>);
     /// The stream menu's Mouse entry: captured (relative motion) or free.
     fn set_stream_mouse_capture(&self, on: bool);
     /// Whether the menu offers mouse capture (desktop).

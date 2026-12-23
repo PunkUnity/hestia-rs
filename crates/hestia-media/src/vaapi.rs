@@ -3,10 +3,11 @@
 //! Bitstream parsing and reference handling come from cros-codecs (ChromeOS'
 //! stateless decoders, vendored in `third_party/cros-codecs` with a
 //! low-delay mode); the GPU decodes through libva. H.264, HEVC and AV1,
-//! 8-bit 4:2:0.
+//! 8-bit 4:2:0; HEVC Main10 and AV1 10-bit 4:2:0 when asked for (not offered
+//! to hosts yet: see [`VaapiDecoder::formats`]).
 //!
-//! **Memory.** The driver allocates NV12 surfaces for the stream's coded
-//! size, and each one is exported once as a DMA-BUF. cros-codecs decodes
+//! **Memory.** The driver allocates NV12 surfaces (P010 for 10-bit streams)
+//! for the stream's coded size, and each one is exported once as a DMA-BUF. cros-codecs decodes
 //! into frames it gets from us, which import those DMA-BUFs back as VA
 //! surfaces, so every picture lives in memory that both libva and the
 //! window's renderer can reach. Where a driver cannot decode into imported
@@ -55,13 +56,15 @@ use cros_codecs::libva::{
     VADRMPRIMESurfaceDescriptor, VADRMPRIMESurfaceDescriptorLayer, VADRMPRIMESurfaceDescriptorObject, VaError,
 };
 use cros_codecs::video_frame::{ReadMapping, VideoFrame, WriteMapping};
-use cros_codecs::{BlockingMode, Fourcc, Resolution};
+use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
 use hestia_stream::{EncodedFrame, VideoCodec, VideoFormat};
 use log::{info, warn};
 
 use crate::color::{Colorimetry, Yuv420, yuv420_to_rgba};
 use crate::decode::{DecodeStats, DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming};
-use crate::native_picture::{DmabufPicture, DmabufPlane, GpuOutput, NativePicture, PlanarPicture, PlanePool};
+use crate::native_picture::{
+    DmabufPicture, DmabufPlane, GpuOutput, NativePicture, P010Picture, PlanarPicture, PlanePool,
+};
 use crate::video_decoder::DecoderChoice;
 
 /// `DRM_FORMAT_NV12` (the same code as `VA_FOURCC_NV12`).
@@ -70,6 +73,39 @@ const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const DRM_FORMAT_R8: u32 = u32::from_le_bytes(*b"R8  ");
 const DRM_FORMAT_GR88: u32 = u32::from_le_bytes(*b"GR88");
 const DRM_FORMAT_RG88: u32 = u32::from_le_bytes(*b"RG88");
+/// `DRM_FORMAT_P010` (the same code as `VA_FOURCC_P010`): NV12 with 16-bit
+/// samples, the value in their top 10 bits.
+const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+/// The single-plane layers of a one-layer-per-plane P010 export.
+const DRM_FORMAT_R16: u32 = u32::from_le_bytes(*b"R16 ");
+const DRM_FORMAT_GR1616: u32 = u32::from_le_bytes(*b"GR32");
+const DRM_FORMAT_RG1616: u32 = u32::from_le_bytes(*b"RG32");
+
+/// Bits per sample of a stream's pictures, and so of its surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Depth {
+    /// NV12 surfaces.
+    Eight,
+    /// P010 surfaces.
+    Ten,
+}
+
+impl Depth {
+    fn rt_format(self) -> u32 {
+        match self {
+            Self::Eight => libva::VA_RT_FORMAT_YUV420,
+            Self::Ten => libva::VA_RT_FORMAT_YUV420_10,
+        }
+    }
+
+    /// The VA fourcc, also the DRM format of the surface as one layer.
+    fn fourcc(self) -> u32 {
+        match self {
+            Self::Eight => libva::VA_FOURCC_NV12,
+            Self::Ten => libva::VA_FOURCC_P010,
+        }
+    }
+}
 
 /// Frames beyond the codec's minimum: one being decoded into, one waiting
 /// for the renderer, one being drawn, one the renderer keeps until the next
@@ -238,11 +274,12 @@ struct PlaneLayout {
     pitch: u32,
 }
 
-/// A driver-allocated NV12 surface, exported as DMA-BUFs.
+/// A driver-allocated NV12 (or P010) surface, exported as DMA-BUFs.
 #[derive(Debug)]
 struct FrameMemory {
     /// The session allocation it belongs to.
     generation: u64,
+    depth: Depth,
     buffer_id: u64,
     /// DMA-BUF, size and format modifier of each memory object.
     objects: Vec<(OwnedFd, u32, u64)>,
@@ -254,8 +291,8 @@ struct FrameMemory {
 }
 
 impl FrameMemory {
-    fn export(surface: &Surface<()>, generation: u64, mode: SurfaceMode) -> Result<Self, String> {
-        // One NV12 layer first; the NVIDIA VA-API driver refuses that and
+    fn export(surface: &Surface<()>, generation: u64, mode: SurfaceMode, depth: Depth) -> Result<Self, String> {
+        // One NV12 (P010) layer first; the NVIDIA VA-API driver refuses that and
         // only exports one layer per plane.
         let desc = match surface.export_prime() {
             Ok(desc) => desc,
@@ -265,12 +302,13 @@ impl FrameMemory {
                 )
             })?,
         };
-        let planes = nv12_planes(&desc.layers)?;
+        let planes = plane_layout(depth, &desc.layers)?;
         if planes.iter().any(|p| p.object >= desc.objects.len()) || desc.objects.len() > 4 {
             return Err("exported surface names a missing memory object".into());
         }
         Ok(Self {
             generation,
+            depth,
             buffer_id: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
             objects: desc
                 .objects
@@ -340,8 +378,8 @@ impl FrameMemory {
         };
         let mut surfaces = display
             .create_surfaces(
-                libva::VA_RT_FORMAT_YUV420,
-                Some(libva::VA_FOURCC_NV12),
+                self.depth.rt_format(),
+                Some(self.depth.fourcc()),
                 self.coded.width,
                 self.coded.height,
                 Some(UsageHint::USAGE_HINT_DECODER),
@@ -354,23 +392,27 @@ impl FrameMemory {
     }
 }
 
-/// Where Y and UV lie in an exported NV12 surface, then their compression
-/// planes if the driver compresses. Takes one NV12 layer, or the
-/// one-layer-per-plane form: an R8 layer for Y and a GR88 (or RG88) layer
-/// for UV, each with the same number of planes.
-fn nv12_planes(layers: &[DrmPrimeSurfaceDescriptorLayer]) -> Result<Vec<PlaneLayout>, String> {
+/// Where Y and UV lie in an exported NV12 (P010) surface, then their
+/// compression planes if the driver compresses. Takes one NV12 (P010) layer,
+/// or the one-layer-per-plane form: an R8 (R16) layer for Y and a GR88 or
+/// RG88 (GR1616 or RG1616) layer for UV, each with the same number of planes.
+fn plane_layout(depth: Depth, layers: &[DrmPrimeSurfaceDescriptorLayer]) -> Result<Vec<PlaneLayout>, String> {
+    let (whole, y_format, uv_formats) = match depth {
+        Depth::Eight => (DRM_FORMAT_NV12, DRM_FORMAT_R8, [DRM_FORMAT_GR88, DRM_FORMAT_RG88]),
+        Depth::Ten => (DRM_FORMAT_P010, DRM_FORMAT_R16, [DRM_FORMAT_GR1616, DRM_FORMAT_RG1616]),
+    };
     let plane = |layer: &DrmPrimeSurfaceDescriptorLayer, i: usize| PlaneLayout {
         object: usize::from(layer.object_index[i]),
         offset: layer.offset[i],
         pitch: layer.pitch[i],
     };
     match layers {
-        [layer] if layer.drm_format == DRM_FORMAT_NV12 && matches!(layer.num_planes, 2 | 4) => {
+        [layer] if layer.drm_format == whole && matches!(layer.num_planes, 2 | 4) => {
             Ok((0..layer.num_planes as usize).map(|i| plane(layer, i)).collect())
         }
         [y, uv]
-            if y.drm_format == DRM_FORMAT_R8
-                && matches!(uv.drm_format, DRM_FORMAT_GR88 | DRM_FORMAT_RG88)
+            if y.drm_format == y_format
+                && uv_formats.contains(&uv.drm_format)
                 && matches!(y.num_planes, 1 | 2)
                 && uv.num_planes == y.num_planes =>
         {
@@ -381,12 +423,13 @@ fn nv12_planes(layers: &[DrmPrimeSurfaceDescriptorLayer]) -> Result<Vec<PlaneLay
             Ok(planes)
         }
         _ => Err(format!(
-            "exported surface is {}, expected NV12",
+            "exported surface is {}, expected {:?}",
             layers
                 .iter()
                 .map(|l| format!("{:?} with {} planes", Fourcc::from(l.drm_format), l.num_planes))
                 .collect::<Vec<_>>()
-                .join(" + ")
+                .join(" + "),
+            Fourcc::from(whole)
         )),
     }
 }
@@ -421,7 +464,7 @@ impl ExternalBufferDescriptor for VaImport {
             };
         }
         let mut layer = VADRMPRIMESurfaceDescriptorLayer {
-            drm_format: DRM_FORMAT_NV12,
+            drm_format: memory.depth.fourcc(),
             num_planes: memory.planes.len() as u32,
             object_index: [0; 4],
             offset: [0; 4],
@@ -433,7 +476,7 @@ impl ExternalBufferDescriptor for VaImport {
             layer.pitch[i] = plane.pitch;
         }
         VADRMPRIMESurfaceDescriptor {
-            fourcc: libva::VA_FOURCC_NV12,
+            fourcc: memory.depth.fourcc(),
             width: memory.coded.width,
             height: memory.coded.height,
             num_objects: self.fds.len() as u32,
@@ -514,7 +557,7 @@ impl VideoFrame for VaFrame {
     type NativeHandle = Surface<VaImport>;
 
     fn fourcc(&self) -> Fourcc {
-        Fourcc::from(DRM_FORMAT_NV12)
+        Fourcc::from(self.memory.depth.fourcc())
     }
 
     fn resolution(&self) -> Resolution {
@@ -552,7 +595,7 @@ struct Capabilities {
     vendor: String,
     codecs: Vec<VideoCodec>,
     /// Codecs it also decodes in 10 bits into P010 surfaces (HEVC Main10,
-    /// AV1 profile 0). Reported only: 10-bit streams are not decoded yet.
+    /// AV1 profile 0).
     ten_bit: Vec<VideoCodec>,
 }
 
@@ -677,7 +720,8 @@ impl Capabilities {
                 vec![()],
             )
             .map_err(|e| format!("{vendor}: creating a surface: {e}"))?;
-        let memory = Arc::new(FrameMemory::export(&surfaces[0], 0, mode).map_err(|e| format!("{vendor}: {e}"))?);
+        let memory =
+            Arc::new(FrameMemory::export(&surfaces[0], 0, mode, Depth::Eight).map_err(|e| format!("{vendor}: {e}"))?);
         if mode == SurfaceMode::Imported {
             memory.import(display).map_err(|e| format!("{vendor}: {e}"))?;
         }
@@ -689,7 +733,7 @@ impl Capabilities {
 static TEN_BIT: std::sync::OnceLock<Vec<VideoCodec>> = std::sync::OnceLock::new();
 
 /// The codecs the chosen VA-API device decodes in 10 bits, once [`probe`]
-/// picked one (for reports; 10-bit streams are not decoded yet).
+/// picked one (for reports; hosts are not offered 10-bit streams yet).
 pub fn ten_bit_codecs() -> Option<&'static [VideoCodec]> {
     TEN_BIT.get().map(Vec::as_slice)
 }
@@ -832,10 +876,11 @@ struct Session {
     /// memory is in use.
     surfaces: Vec<Rc<Surface<()>>>,
     generation: u64,
-    /// Coded size and frame count of the current allocation.
-    allocation: Option<(Resolution, usize)>,
+    /// Coded size, frame count and sample depth of the current allocation.
+    allocation: Option<(Resolution, usize, Depth)>,
     visible: Resolution,
-    nv12: Option<libva::VAImageFormat>,
+    /// The driver's image formats, listed on the first read-back.
+    image_formats: Vec<libva::VAImageFormat>,
     /// The image pictures are read back into, kept between pictures: the
     /// NVIDIA driver allocates a fresh buffer for every new image, so
     /// creating one per picture costs an allocation and page faults each time.
@@ -893,7 +938,7 @@ impl Session {
             generation: 0,
             allocation: None,
             visible: Resolution::default(),
-            nv12: None,
+            image_formats: Vec::new(),
             read_image: None,
             ready: Vec::new(),
             last_read_back: None,
@@ -925,7 +970,9 @@ impl Session {
     fn feed_unit(&mut self, timestamp: u64, data: &[u8]) -> Result<Option<Output>, FeedError> {
         let mut rest = data;
         let mut waits = 0;
-        while !rest.is_empty() {
+        // Zero bytes after the last NAL unit are padding (Annex B
+        // `trailing_zero_8bits`), not a unit to decode.
+        while rest.iter().any(|&b| b != 0) {
             let pool = self.pool.clone();
             let visible = self.visible;
             let mut alloc = move || pool.take(visible);
@@ -991,7 +1038,13 @@ impl Session {
             .ok_or("no stream information after a format change")?;
         self.visible = info.display_resolution;
         let count = info.min_num_frames + EXTRA_FRAMES;
-        let wanted = (info.coded_resolution, count);
+        let depth = match info.format {
+            DecodedFormat::NV12 => Depth::Eight,
+            // P010 surfaces (cros-codecs names 10-bit 4:2:0 `I010`).
+            DecodedFormat::I010 => Depth::Ten,
+            other => return Err(format!("the stream decodes to {other:?}, not 8- or 10-bit 4:2:0")),
+        };
+        let wanted = (info.coded_resolution, count, depth);
         if self.allocation == Some(wanted) {
             return Ok(());
         }
@@ -999,8 +1052,8 @@ impl Session {
         let surfaces = self
             .display
             .create_surfaces::<()>(
-                libva::VA_RT_FORMAT_YUV420,
-                Some(libva::VA_FOURCC_NV12),
+                depth.rt_format(),
+                Some(depth.fourcc()),
                 coded.width,
                 coded.height,
                 Some(UsageHint::USAGE_HINT_DECODER),
@@ -1012,7 +1065,7 @@ impl Session {
         forget_decode_surfaces();
         let pool = Arc::new(FramePool::default());
         for surface in &surfaces {
-            let memory = Arc::new(FrameMemory::export(surface, self.generation, self.mode)?);
+            let memory = Arc::new(FrameMemory::export(surface, self.generation, self.mode, depth)?);
             if self.mode == SurfaceMode::Driver {
                 DECODE_SURFACES.with(|surfaces| {
                     surfaces
@@ -1023,7 +1076,11 @@ impl Session {
             pool.put(memory);
         }
         info!(
-            "VA-API: {count} frames of {}x{} ({}x{} shown{})",
+            "VA-API: {count} {} frames of {}x{} ({}x{} shown{})",
+            match depth {
+                Depth::Eight => "8-bit",
+                Depth::Ten => "10-bit",
+            },
             coded.width,
             coded.height,
             self.visible.width,
@@ -1050,26 +1107,26 @@ impl Session {
         Ok(())
     }
 
-    /// Reads a picture back as NV12 and hands its planes to `f`:
+    /// Reads a picture back as NV12 (P010 for a 10-bit picture: 16-bit
+    /// little-endian samples) and hands its planes' bytes to `f`:
     /// `(y, y_stride, uv, uv_stride)`.
     fn read_back<R>(&mut self, output: &Output, f: impl FnOnce(&[u8], usize, &[u8], usize) -> R) -> Result<R, String> {
         let frame = &output.frame;
         if frame.memory.generation != self.generation {
             return Err("picture from an earlier allocation".into());
         }
-        let format = match self.nv12 {
-            Some(format) => format,
-            None => {
-                let format = self
-                    .display
-                    .query_image_formats()
-                    .map_err(|e| format!("listing image formats: {e}"))?
-                    .into_iter()
-                    .find(|f| f.fourcc == libva::VA_FOURCC_NV12)
-                    .ok_or("the driver has no NV12 images")?;
-                *self.nv12.insert(format)
-            }
-        };
+        if self.image_formats.is_empty() {
+            self.image_formats = self
+                .display
+                .query_image_formats()
+                .map_err(|e| format!("listing image formats: {e}"))?;
+        }
+        let fourcc = frame.memory.depth.fourcc();
+        let format = *self
+            .image_formats
+            .iter()
+            .find(|f| f.fourcc == fourcc)
+            .ok_or_else(|| format!("the driver has no {:?} images", Fourcc::from(fourcc)))?;
         // The surface the picture was decoded into. With imported memory that
         // is not the one the memory was exported from, which never had a
         // decoding context: NVIDIA's driver refuses to read that one
@@ -1084,7 +1141,11 @@ impl Session {
             ));
         }
         let started = Instant::now();
-        if self.read_image.as_ref().is_none_or(|image| image.size() != coded) {
+        if self
+            .read_image
+            .as_ref()
+            .is_none_or(|image| image.size() != coded || image.image().format.fourcc != fourcc)
+        {
             self.read_image = None;
             let image = libva::ReusableImage::new(&self.display, format, coded)
                 .map_err(|e| format!("creating the read-back image: {e}"))?;
@@ -1111,6 +1172,22 @@ impl Session {
     }
 }
 
+/// The top byte of each 16-bit little-endian sample in `rows` rows of
+/// `samples` samples, `stride` bytes apart: P010 as 8-bit, tightly packed.
+fn top_bytes(plane: &[u8], stride: usize, samples: usize, rows: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples * rows);
+    for row in 0..rows {
+        let start = (row * stride).min(plane.len());
+        let line = plane
+            .get(start..(start + 2 * samples).min(plane.len()))
+            .unwrap_or_default();
+        out.extend(line.chunks_exact(2).map(|sample| sample[1]));
+        // A short read-back image: pad rather than shift later rows.
+        out.resize((row + 1) * samples, 0);
+    }
+    out
+}
+
 /// How the last picture went out (for the decoder's name).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -1125,6 +1202,8 @@ pub struct VaapiDecoder {
     node: PathBuf,
     vendor: String,
     codecs: Vec<VideoCodec>,
+    /// The codecs it decodes in 10 bits too.
+    ten_bit: Vec<VideoCodec>,
     colorimetry: Colorimetry,
     output: Option<Arc<GpuOutput>>,
     planes: Arc<PlanePool>,
@@ -1195,6 +1274,7 @@ impl VaapiDecoder {
             node,
             vendor: caps.vendor,
             codecs: caps.codecs,
+            ten_bit: caps.ten_bit,
             colorimetry,
             output,
             planes: Arc::new(PlanePool::default()),
@@ -1206,7 +1286,8 @@ impl VaapiDecoder {
     }
 
     /// The formats to offer the host: 8-bit 4:2:0 in every codec the device
-    /// decodes.
+    /// decodes. 10-bit is decoded when configured (`hestia check-decode
+    /// --ten-bit`) but not offered: the window cannot show HDR pictures yet.
     pub fn formats(&self) -> Vec<VideoFormat> {
         self.codecs
             .iter()
@@ -1269,9 +1350,12 @@ impl VaapiDecoder {
         self.session.as_mut()
     }
 
-    /// Whether pictures leave by a copy rather than as DMA-BUFs.
+    /// Whether pictures leave by a copy rather than as DMA-BUFs. 10-bit
+    /// pictures always do: the renderer imports NV12 only.
     fn copies(&self) -> bool {
-        self.copy_only || !self.output.as_ref().is_some_and(|gpu| gpu.dmabuf())
+        self.copy_only
+            || self.format.is_some_and(|f| f.ten_bit)
+            || !self.output.as_ref().is_some_and(|gpu| gpu.dmabuf())
     }
 
     /// Hands `output` on the way the renderer can take it.
@@ -1280,6 +1364,57 @@ impl VaapiDecoder {
         let (width, height) = (frame.visible.width, frame.visible.height);
         let colorimetry = self.colorimetry;
         let gpu = self.output.as_ref();
+        let session = self.session.as_mut().ok_or("no VA-API session")?;
+        if frame.memory.depth == Depth::Ten {
+            // 10-bit video is HDR10: BT.2020, whatever range the stream says.
+            let colorimetry = match colorimetry {
+                Colorimetry::Bt601Full | Colorimetry::Bt709Full | Colorimetry::Bt2020Full => Colorimetry::Bt2020Full,
+                _ => Colorimetry::Bt2020Limited,
+            };
+            if gpu.is_some_and(|gpu| gpu.ten_bit()) {
+                let pool = &self.planes;
+                let picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
+                    P010Picture::copy_from_p010(
+                        pool,
+                        (y, uv),
+                        (y_stride, uv_stride),
+                        width as usize,
+                        height as usize,
+                        colorimetry,
+                    )
+                })??;
+                out.width = width;
+                out.height = height;
+                out.buffer = FrameBuffer::Native(NativePicture::P010(picture));
+                self.mode = OutputMode::GpuColour;
+                return Ok(());
+            }
+            // Without a renderer that draws 10-bit pictures: the top 8 bits
+            // of each sample, converted on the CPU. The values stay as the
+            // stream encodes them (PQ for HDR10), so HDR looks washed out;
+            // this is for checking the decoder, not for watching.
+            let pixels = out.reshape(width, height);
+            session.read_back(&output, |y, y_stride, uv, uv_stride| {
+                let (w, h) = (width as usize, height as usize);
+                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                let y8 = top_bytes(y, y_stride, w, h);
+                let uv8 = top_bytes(uv, uv_stride, 2 * cw, ch);
+                let source = Yuv420 {
+                    y: &y8,
+                    u: &uv8,
+                    v: uv8.get(1..).unwrap_or_default(),
+                    y_stride: w,
+                    u_stride: 2 * cw,
+                    v_stride: 2 * cw,
+                    uv_pixel_stride: 2,
+                    width: w,
+                    height: h,
+                };
+                yuv420_to_rgba(&source, colorimetry, pixels);
+            })?;
+            self.mode = OutputMode::CpuColour;
+            return Ok(());
+        }
         if !self.copy_only && gpu.is_some_and(|gpu| gpu.dmabuf()) {
             out.width = width;
             out.height = height;
@@ -1287,7 +1422,6 @@ impl VaapiDecoder {
             self.mode = OutputMode::ZeroCopy;
             return Ok(());
         }
-        let session = self.session.as_mut().ok_or("no VA-API session")?;
         if gpu.is_some_and(|gpu| gpu.available()) {
             let pool = &self.planes;
             let picture = session.read_back(&output, |y, y_stride, uv, uv_stride| {
@@ -1348,7 +1482,9 @@ impl FrameDecoder for VaapiDecoder {
     }
 
     fn supports(&self, format: VideoFormat) -> bool {
-        self.codecs.contains(&format.codec) && !format.ten_bit && !format.yuv444
+        self.codecs.contains(&format.codec)
+            && !format.yuv444
+            && (!format.ten_bit || self.ten_bit.contains(&format.codec))
     }
 
     fn configure(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
@@ -1363,7 +1499,11 @@ impl FrameDecoder for VaapiDecoder {
             // this size works in.
             trial.mode = Capabilities::check_node_surface(&trial.display, &self.vendor, &self.node, width, height)?;
             if format.codec != VideoCodec::H264 {
-                let sample = crate::benchmark::reference_access_units(format.codec, width, height)?[0];
+                let sample = if format.ten_bit {
+                    crate::benchmark::ten_bit_reference_access_units(format.codec)?[0]
+                } else {
+                    crate::benchmark::reference_access_units(format.codec, width, height)?[0]
+                };
                 trial.feed(1, sample)?.ok_or("no output from VA-API reference frame")?;
             }
             Ok(())
@@ -1551,24 +1691,34 @@ mod tests {
 
     #[test]
     fn one_nv12_layer_gives_its_planes_in_order() {
-        let planes = nv12_planes(&[layer(DRM_FORMAT_NV12, &[(0, 0, 2048), (0, 2_211_840, 2048)])]).unwrap();
+        let planes = plane_layout(
+            Depth::Eight,
+            &[layer(DRM_FORMAT_NV12, &[(0, 0, 2048), (0, 2_211_840, 2048)])],
+        )
+        .unwrap();
         assert_eq!(layout(&planes), [(0, 0, 2048), (0, 2_211_840, 2048)]);
     }
 
     #[test]
     fn one_layer_per_plane_is_merged_into_y_then_uv() {
         // What the NVIDIA VA-API driver exports: Y and UV as separate objects.
-        let planes = nv12_planes(&[
-            layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
-            layer(DRM_FORMAT_GR88, &[(1, 0, 4096)]),
-        ])
+        let planes = plane_layout(
+            Depth::Eight,
+            &[
+                layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
+                layer(DRM_FORMAT_GR88, &[(1, 0, 4096)]),
+            ],
+        )
         .unwrap();
         assert_eq!(layout(&planes), [(0, 0, 4096), (1, 0, 4096)]);
 
-        let compressed = nv12_planes(&[
-            layer(DRM_FORMAT_R8, &[(0, 0, 4096), (0, 8_847_360, 512)]),
-            layer(DRM_FORMAT_RG88, &[(0, 9_000_000, 4096), (0, 13_000_000, 512)]),
-        ])
+        let compressed = plane_layout(
+            Depth::Eight,
+            &[
+                layer(DRM_FORMAT_R8, &[(0, 0, 4096), (0, 8_847_360, 512)]),
+                layer(DRM_FORMAT_RG88, &[(0, 9_000_000, 4096), (0, 13_000_000, 512)]),
+            ],
+        )
         .unwrap();
         assert_eq!(
             layout(&compressed),
@@ -1582,25 +1732,78 @@ mod tests {
     }
 
     #[test]
+    fn p010_layouts_give_y_then_uv() {
+        let one = plane_layout(
+            Depth::Ten,
+            &[layer(DRM_FORMAT_P010, &[(0, 0, 2560), (0, 1_843_200, 2560)])],
+        )
+        .unwrap();
+        assert_eq!(layout(&one), [(0, 0, 2560), (0, 1_843_200, 2560)]);
+        // NVIDIA's form: Y as R16, UV as GR1616, in separate objects.
+        let separate = plane_layout(
+            Depth::Ten,
+            &[
+                layer(DRM_FORMAT_R16, &[(0, 0, 2560)]),
+                layer(DRM_FORMAT_GR1616, &[(1, 0, 2560)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(layout(&separate), [(0, 0, 2560), (1, 0, 2560)]);
+    }
+
+    #[test]
+    fn p010_samples_keep_their_top_byte() {
+        // Two rows of three samples, stride 8 bytes (two bytes of padding).
+        let code = |c: u16| (c << 6).to_le_bytes();
+        let mut plane = Vec::new();
+        for row in [[64u16, 512, 940], [1023, 0, 4]] {
+            for c in row {
+                plane.extend(code(c));
+            }
+            plane.extend([0xAA, 0xAA]);
+        }
+        // 10-bit code c becomes 8-bit c / 4.
+        assert_eq!(top_bytes(&plane, 8, 3, 2), [16, 128, 235, 255, 0, 1]);
+        // Short planes are padded, not read out of bounds.
+        assert_eq!(top_bytes(&plane[..10], 8, 3, 2), [16, 128, 235, 255, 0, 0]);
+    }
+
+    #[test]
     fn other_layouts_are_refused() {
-        let p010 = u32::from_le_bytes(*b"P010");
-        assert!(nv12_planes(&[layer(p010, &[(0, 0, 4096), (0, 1, 4096)])]).is_err());
-        assert!(nv12_planes(&[layer(DRM_FORMAT_NV12, &[(0, 0, 4096)])]).is_err());
+        assert!(plane_layout(Depth::Eight, &[layer(DRM_FORMAT_P010, &[(0, 0, 4096), (0, 1, 4096)])]).is_err());
+        assert!(plane_layout(Depth::Ten, &[layer(DRM_FORMAT_NV12, &[(0, 0, 4096), (0, 1, 4096)])]).is_err());
         assert!(
-            nv12_planes(&[
-                layer(DRM_FORMAT_GR88, &[(0, 0, 4096)]),
-                layer(DRM_FORMAT_R8, &[(1, 0, 4096)])
-            ])
+            plane_layout(
+                Depth::Ten,
+                &[
+                    layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
+                    layer(DRM_FORMAT_GR88, &[(1, 0, 4096)])
+                ]
+            )
+            .is_err()
+        );
+        assert!(plane_layout(Depth::Eight, &[layer(DRM_FORMAT_NV12, &[(0, 0, 4096)])]).is_err());
+        assert!(
+            plane_layout(
+                Depth::Eight,
+                &[
+                    layer(DRM_FORMAT_GR88, &[(0, 0, 4096)]),
+                    layer(DRM_FORMAT_R8, &[(1, 0, 4096)])
+                ]
+            )
             .is_err()
         );
         assert!(
-            nv12_planes(&[
-                layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
-                layer(DRM_FORMAT_GR88, &[(1, 0, 4096), (1, 9, 512)])
-            ])
+            plane_layout(
+                Depth::Eight,
+                &[
+                    layer(DRM_FORMAT_R8, &[(0, 0, 4096)]),
+                    layer(DRM_FORMAT_GR88, &[(1, 0, 4096), (1, 9, 512)])
+                ]
+            )
             .is_err()
         );
-        assert!(nv12_planes(&[]).is_err());
+        assert!(plane_layout(Depth::Eight, &[]).is_err());
     }
 
     // Run explicitly on a Linux machine with a VA-API-capable render node.
@@ -1711,7 +1914,7 @@ mod tests {
                             panic!("{codec:?}: picture without its driver surface");
                         };
                         assert_eq!(output.handle.borrow().surface().id(), surface.id());
-                        let again = FrameMemory::export(&surface, 0, mode).unwrap();
+                        let again = FrameMemory::export(&surface, 0, mode, Depth::Eight).unwrap();
                         assert_eq!(inodes(&again), inodes(&output.frame.memory), "{codec:?}: memory moved");
                     }
                 }

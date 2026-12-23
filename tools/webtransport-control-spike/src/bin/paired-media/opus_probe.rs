@@ -69,6 +69,15 @@ impl OpusProbe {
         Ok(())
     }
 
+    pub(super) fn reset(&mut self) {
+        #[cfg(feature = "software-decode")]
+        if let (Some(metrics), Some(decoder)) = (&self.metrics, &mut self.decoder)
+            && decoder.codec.reset_state().is_err()
+        {
+            metrics.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn record(&mut self, _packet: &[u8]) {
         #[cfg(feature = "software-decode")]
         if let (Some(metrics), Some(decoder)) = (&self.metrics, &mut self.decoder)

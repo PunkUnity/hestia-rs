@@ -26,6 +26,7 @@ pub mod enet;
 pub mod fec;
 pub mod input;
 pub mod media_probe;
+pub mod microphone;
 #[cfg(test)]
 mod mock_host;
 pub mod qos;
@@ -39,6 +40,7 @@ pub mod video;
 use std::fmt;
 
 pub use input::InputEvent;
+pub use microphone::MicrophoneSender;
 pub use rtsp::SessionUrl;
 pub use session::StreamSession;
 pub use sink::{
@@ -91,6 +93,8 @@ pub struct StreamConfig {
     pub hdr_game_peak_nits: Option<u16>,
     pub audio_channels: u8,
     pub audio_channel_mask: u32,
+    /// Ask the host to take this device's microphone.
+    pub microphone: bool,
     /// `rikey` / `rikeyid` from `/launch`.
     pub remote_input_key: [u8; 16],
     pub remote_input_key_id: u32,
@@ -143,6 +147,12 @@ pub enum StreamEvent {
         gamepad: u8,
         low: u16,
         high: u16,
+    },
+    /// See [`control::ControlEvent::MotionRate`].
+    MotionRate {
+        gamepad: u8,
+        sensor: input::MotionSensor,
+        hz: u16,
     },
     HdrMode(bool),
     /// A received HEVC picture contains registered HDR10+ dynamic metadata.

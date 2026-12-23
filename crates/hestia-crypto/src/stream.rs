@@ -7,7 +7,7 @@
 
 use aes::Aes128;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::AeadInPlace;
 
@@ -41,6 +41,23 @@ pub fn gcm_decrypt(key: &[u8; 16], iv: &[u8; 12], ciphertext: &[u8], tag: &[u8])
         )
         .ok()?;
     Some(buf)
+}
+
+/// AES-128-CBC encryption with PKCS#7 padding.
+pub fn cbc_encrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let pad = 16 - plaintext.len() % 16;
+    let mut out = plaintext.to_vec();
+    out.resize(plaintext.len() + pad, pad as u8);
+    let mut prev = *iv;
+    for block in out.chunks_exact_mut(16) {
+        for (b, p) in block.iter_mut().zip(prev.iter()) {
+            *b ^= p;
+        }
+        cipher.encrypt_block(GenericArray::from_mut_slice(block));
+        prev.copy_from_slice(block);
+    }
+    out
 }
 
 /// AES-128-CBC decryption with PKCS#7 padding removal.
@@ -98,6 +115,11 @@ mod tests {
             .unwrap();
         let ct = hex::decode("5ab83a45f251caa6c70ba71254369f5c2f8d4ea8e1905dff8fa05c4e583d7e7a").unwrap();
         assert_eq!(cbc_decrypt_pkcs7(&key, &iv, &ct).unwrap(), b"hestia audio packet!");
+        assert_eq!(cbc_encrypt_pkcs7(&key, &iv, b"hestia audio packet!"), ct);
+        // A whole number of blocks gets a block of padding.
+        let whole = cbc_encrypt_pkcs7(&key, &iv, &[7; 32]);
+        assert_eq!(whole.len(), 48);
+        assert_eq!(cbc_decrypt_pkcs7(&key, &iv, &whole).unwrap(), [7; 32]);
         // NIST SP 800-38A F.2.2 first block decrypts to a non-PKCS#7 plaintext.
         let nist = hex::decode("7649abac8119b246cee98e9b12e9197d").unwrap();
         assert!(cbc_decrypt_pkcs7(&key, &iv, &nist).is_none());

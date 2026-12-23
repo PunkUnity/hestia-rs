@@ -1528,6 +1528,7 @@ export component SettingsPage inherits Page {
     in-out property <bool> virtual-display;
     in-out property <bool> prefer-vulkan-video;
     in-out property <bool> host-audio;
+    in-out property <bool> microphone;
     in-out property <int> media-encryption;
     in-out property <bool> gamescope;
     in-out property <bool> optimize;
@@ -1557,6 +1558,8 @@ export component SettingsPage inherits Page {
     in-out property <bool> navigation-sounds;
     in property <bool> theme-save-failed;
     in-out property <bool> allow-tearing;
+    in-out property <int> controller-model;
+    in-out property <bool> device-motion;
     in-out property <int> frame-pacing;
     in-out property <bool> show-video-through-loss;
     in-out property <bool> strict-gpu-only;
@@ -1621,13 +1624,17 @@ export component SettingsPage inherits Page {
     callback open-deadzones;
     private property <int> controller-tester-row: root.gamepad-row + root.gamepad-actions.length;
     private property <int> deadzones-row: root.controller-tester-row + 1;
-    private property <int> source-row: root.deadzones-row + 1;
+    private property <int> controller-model-row: root.deadzones-row + 1;
+    private property <int> source-row: root.controller-model-row + 1;
+    // Never on the same platform as the one above.
+    private property <int> device-motion-row: root.controller-model-row + 1;
     private property <int> tester-return;
     in-out property <bool> testing-controller;
 
     property <[string]> preset-names: ["Custom", "Fast", "Balanced", "Quality", "Battery saver"];
     in property <[string]> codec-names;
     property <[string]> scale-names: ["Fit", "Fill", "Stretch"];
+    property <[string]> controller-models: ["Automatic", "Generic", "Xbox 360", "Xbox One", "Xbox Series", "DualShock 4", "DualSense", "Switch Pro"];
     property <[string]> pacing-names: ["Prefer lowest latency", "Balanced", "Smoothest"];
     property <[string]> orientation-names: ["Landscape", "Portrait", "Follow the device"];
     property <[string]> speaker-names: ["Stereo", "5.1 surround", "7.1 surround"];
@@ -1648,6 +1655,7 @@ export component SettingsPage inherits Page {
     property <int> dolby-vision-row: 42;
     property <int> hdr-game-mapping-row: 43;
     property <int> media-encryption-row: 44;
+    property <int> microphone-row: 29;
     property <[string]> media-encryption-names: ["Automatic", "Host requirements only", "Prefer encryption", "Require encryption"];
     property <string> custom-text;
     property <string> profile-text;
@@ -1661,7 +1669,7 @@ export component SettingsPage inherits Page {
     // HDR10 game tone mapping (43), Speakers (15),
     // 7, Direct video (19), 8, Allow tearing (34), Video through losses (28),
     // Strict GPU-only (48), Vulkan Video decoding (49, desktop), 9…14,
-    // Vulkan Video (47), Host audio (16), Media encryption (44), Optimize (17), 18,
+    // Vulkan Video (47), Host audio (16), Microphone (29), Media encryption (44), Optimize (17), 18,
     // saved profiles (100…), keyboard shortcuts (25…27), controller shortcuts, tester, deadzones and source (50…56), Report (20),
     // Statistics overlay (40, 45, 46), 21…23, then Debug (31…33) once unlocked.
     property <int> nav: -1;
@@ -1691,7 +1699,7 @@ export component SettingsPage inherits Page {
     }
     property <int> keyboard-count: root.physical-keyboard ? 3 : 0;
     property <int> shortcut-count: root.keyboard-count + root.gamepad-actions.length
-        + (root.tester-available ? 2 : 0) + (root.desktop-gamepads ? 1 : 0);
+        + (root.tester-available ? (root.android ? 4 : 3) : 0) + (root.desktop-gamepads ? 1 : 0);
     property <int> debug-count: root.debug-options ? 3 : 0;
     changed debug-options => {
         if (!root.debug-options && root.nav >= 31 && root.nav <= 33) {
@@ -1747,8 +1755,10 @@ export component SettingsPage inherits Page {
     pure function step(from: int, dir: int) -> int {
         if (from == root.vulkan-video-row) { return dir > 0 ? 16 : 14; }
         if ((from == 14 && dir > 0) || (from == 16 && dir < 0)) { return root.vulkan-video-row; }
-        if (from == root.media-encryption-row) { return dir > 0 ? 17 : 16; }
-        if ((from == 16 && dir > 0) || (from == 17 && dir < 0)) { return root.media-encryption-row; }
+        if (from == root.microphone-row) { return dir > 0 ? root.media-encryption-row : 16; }
+        if (from == root.media-encryption-row) { return dir > 0 ? 17 : root.microphone-row; }
+        if (from == 16 && dir > 0) { return root.microphone-row; }
+        if (from == 17 && dir < 0) { return root.media-encryption-row; }
         if (from == 18) { return dir < 0 ? 18 : root.profile-count > 0 ? 100 : root.theme-row; }
         if (from >= 100) {
             if (dir < 0) { return from == 100 ? 18 : from - 1; }
@@ -1812,7 +1822,7 @@ export component SettingsPage inherits Page {
         if (from >= root.controller-tester-row) { return forward ? 20 : root.gamepad-row; }
         if (from >= root.gamepad-row) { return forward ? (root.tester-available ? root.controller-tester-row : 20) : root.physical-keyboard ? 25 : 16; }
         if (from >= 25 && from <= 27) { return forward ? root.gamepad-row : 16; }
-        if (from == 16 || from == 17 || from == root.media-encryption-row) { return forward ? shortcuts : 12; }
+        if (from == 16 || from == 17 || from == root.microphone-row || from == root.media-encryption-row) { return forward ? shortcuts : 12; }
         if ((from >= 12 && from <= 14) || from == root.vulkan-video-row) { return forward ? 16 : 9; }
         if (from >= 9 && from <= 11) { return forward ? 12 : 7; }
         if (from == 7 || from == 8 || from == 19 || from == 28 || from == 34 || from == root.strict-gpu-row || from == root.vulkan-decode-row) {
@@ -2457,6 +2467,18 @@ export component SettingsPage inherits Page {
                                 root.nav = 16;
                             }
                         }
+                        SwitchRow {
+                            label: "Send this device's microphone";
+                            hint: "Programs on the host hear it while you stream. The host must allow it, and the stream's menu can mute it.";
+                            checked <=> root.microphone;
+                            want-focus: root.at(root.microphone-row);
+                            nav(k) => {
+                                return root.move(root.microphone-row, k);
+                            }
+                            entered => {
+                                root.nav = root.microphone-row;
+                            }
+                        }
                         ChoiceRow {
                             label: "Media encryption (all hosts)";
                             hint: root.media-encryption == 0 ? "Protect audio when offered and video when accelerated. Host requirements always apply."
@@ -2589,6 +2611,24 @@ export component SettingsPage inherits Page {
                                 root.nav = -1;
                                 root.open-deadzones();
                             }
+                        }
+                        ChoiceRow {
+                            label: "Virtual controller";
+                            hint: "Applies on connection. Keep Hermes controller selection on Auto to use this choice";
+                            options: root.controller-models;
+                            index <=> root.controller-model;
+                            want-focus: root.at(root.controller-model-row);
+                            nav(k) => { return root.move(root.controller-model-row, k); }
+                            entered => { root.nav = root.controller-model-row; }
+                            open => { root.sheet = root.controller-model-row; }
+                        }
+                        if root.android: SwitchRow {
+                            label: "Use this device's motion sensors";
+                            hint: "For the on-screen controller, and for controllers without motion sensors that are held with the device";
+                            checked <=> root.device-motion;
+                            want-focus: root.at(root.device-motion-row);
+                            nav(k) => { return root.move(root.device-motion-row, k); }
+                            entered => { root.nav = root.device-motion-row; }
                         }
                         if root.desktop-gamepads: ChoiceRow {
                             label: "Controller source";
@@ -2808,6 +2848,18 @@ export component SettingsPage inherits Page {
         current: -1;
         picked(i) => { root.gamepad-recording = -1; }
         dismissed => { root.gamepad-recording = -1; }
+    }
+    if root.sheet == root.controller-model-row: OptionSheet {
+        width: 100%;
+        height: 100%;
+        title: "Virtual controller";
+        options: root.controller-models;
+        current: root.controller-model;
+        picked(i) => {
+            root.controller-model = i;
+            root.sheet = -1;
+        }
+        dismissed => { root.sheet = -1; }
     }
     if root.desktop-gamepads && root.sheet == root.source-row: OptionSheet {
         width: 100%;

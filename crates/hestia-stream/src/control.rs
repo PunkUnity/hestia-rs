@@ -15,6 +15,7 @@ use hestia_crypto::stream::{gcm_decrypt, gcm_encrypt};
 use log::{debug, info, warn};
 
 use crate::enet::{self, Delivery, EnetClient, Event};
+use crate::input::{EncodedInput, MotionSensor};
 use crate::sink::HdrStaticMetadata;
 
 /// Channels (one per input class keeps them from blocking each other).
@@ -25,6 +26,7 @@ pub const CHANNEL_MOUSE: u8 = 0x03;
 pub const CHANNEL_PEN: u8 = 0x04;
 pub const CHANNEL_TOUCH: u8 = 0x05;
 pub const CHANNEL_GAMEPAD_BASE: u8 = 0x10;
+pub const CHANNEL_SENSOR_BASE: u8 = 0x20;
 pub const CHANNEL_COUNT: usize = 0x30;
 
 // Message types (Gen 7, encrypted control stream).
@@ -37,6 +39,7 @@ pub const PT_RUMBLE: u16 = 0x010b;
 pub const PT_TERMINATION: u16 = 0x0109;
 pub const PT_HDR_MODE: u16 = 0x010e;
 pub const PT_RUMBLE_TRIGGERS: u16 = 0x5500;
+pub const PT_SET_MOTION: u16 = 0x5501;
 const PT_FRAME_FEC_STATUS: u16 = 0x5502;
 const PT_ENCRYPTED: u16 = 0x0001;
 
@@ -62,6 +65,13 @@ pub enum ControlEvent {
         controller: u16,
         left: u16,
         right: u16,
+    },
+    /// The host wants a controller's motion sensor `hz` times a second
+    /// (0: no more).
+    MotionRate {
+        controller: u16,
+        sensor: MotionSensor,
+        hz: u16,
     },
     HdrMode {
         enabled: bool,
@@ -209,8 +219,8 @@ impl ControlStream {
     }
 
     /// Sends an already-encoded input packet (see [`crate::input`]).
-    pub fn send_input(&self, packet: &[u8], channel: u8) -> io::Result<()> {
-        self.send(PT_INPUT, packet, channel, Delivery::Reliable)
+    pub fn send_input(&self, input: &EncodedInput) -> io::Result<()> {
+        self.send(PT_INPUT, &input.bytes, input.channel, input.delivery)
     }
 
     pub(crate) fn report_fec(&self, status: crate::video::FrameFecStatus) -> io::Result<()> {
@@ -385,6 +395,11 @@ pub fn parse_host_message(ptype: u16, payload: &[u8]) -> Option<ControlEvent> {
             left: le16(payload, 2),
             right: le16(payload, 4),
         }),
+        PT_SET_MOTION => Some(ControlEvent::MotionRate {
+            controller: le16(payload, 0),
+            hz: le16(payload, 2),
+            sensor: MotionSensor::from_wire(*payload.get(4)?)?,
+        }),
         PT_HDR_MODE => {
             let (&mode, fields) = payload.split_first()?;
             let enabled = mode != 0;
@@ -405,6 +420,23 @@ pub fn parse_host_message(ptype: u16, payload: &[u8]) -> Option<ControlEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_asks_for_motion() {
+        let request = |kind| parse_host_message(PT_SET_MOTION, &[3, 0, 100, 0, kind]);
+        for sensor in MotionSensor::ALL {
+            assert_eq!(
+                request(sensor as u8),
+                Some(ControlEvent::MotionRate {
+                    controller: 3,
+                    sensor,
+                    hz: 100
+                })
+            );
+        }
+        assert_eq!(request(7), None);
+        assert_eq!(parse_host_message(PT_SET_MOTION, &[3, 0, 100, 0]), None);
+    }
 
     #[test]
     fn seal_layout() {

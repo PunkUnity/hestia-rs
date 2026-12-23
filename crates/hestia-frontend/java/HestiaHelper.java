@@ -1,6 +1,16 @@
 package com.mroz59.hestia;
 
+import android.Manifest;
 import android.app.Activity;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.hardware.input.InputManager;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import org.json.JSONArray;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.content.ClipData;
@@ -8,6 +18,7 @@ import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.PixelFormat;
 import android.graphics.Region;
 import android.media.AudioAttributes;
@@ -47,7 +58,9 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -71,6 +84,115 @@ public final class HestiaHelper {
 
     /** The direct video surface appeared, or went away (null). */
     static native void nativeVideoSurface(Surface surface);
+
+    static native void nativeControllerChanged(int id, boolean removed);
+    private static InputManager.InputDeviceListener controllerListener;
+    private static InputManager controllerManager;
+
+    public static void watchControllers(Activity activity, boolean on) {
+        activity.runOnUiThread(() -> {
+            if (controllerListener != null) {
+                controllerManager.unregisterInputDeviceListener(controllerListener);
+                controllerListener = null;
+            }
+            if (!on) return;
+            controllerManager = (InputManager) activity.getSystemService(Context.INPUT_SERVICE);
+            controllerListener = new InputManager.InputDeviceListener() {
+                private void changed(int id, boolean removed) {
+                    if (controllerListener == this) nativeControllerChanged(id, removed);
+                }
+                public void onInputDeviceAdded(int id) { changed(id, false); }
+                public void onInputDeviceChanged(int id) { changed(id, false); }
+                public void onInputDeviceRemoved(int id) { changed(id, true); }
+            };
+            controllerManager.registerInputDeviceListener(controllerListener, new Handler(Looper.getMainLooper()));
+            for (int id : controllerManager.getInputDeviceIds()) nativeControllerChanged(id, false);
+        });
+    }
+
+    /** Bits for {@link #motionSensors}, the same as the stream protocol's. */
+    private static final int ACCELEROMETER = 0x10;
+    private static final int GYROSCOPE = 0x20;
+
+    /** One sensor reading; rotation is the display's, or -1 for a controller's own sensors. */
+    static native void nativeControllerMotion(int id, boolean gyroscope, float x, float y, float z, int rotation);
+
+    private static final Map<Integer, MotionListener> motionListeners = new HashMap<>();
+    private static HandlerThread motionThread;
+
+    private static final class MotionListener implements SensorEventListener {
+        private final int id;
+        private final SensorManager manager;
+        private final Display display;
+
+        MotionListener(int id, SensorManager manager, Display display) {
+            this.id = id;
+            this.manager = manager;
+            this.display = display;
+        }
+
+        void listen(int type, int hz, Handler handler) {
+            Sensor sensor = hz > 0 ? manager.getDefaultSensor(type) : null;
+            // More than 200 a second needs a permission since Android 12.
+            if (sensor != null) manager.registerListener(this, sensor, 1000000 / Math.min(hz, 200), handler);
+        }
+
+        @Override public void onSensorChanged(SensorEvent event) {
+            nativeControllerMotion(id, event.sensor.getType() == Sensor.TYPE_GYROSCOPE,
+                    event.values[0], event.values[1], event.values[2], display == null ? -1 : display.getRotation());
+        }
+
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+    }
+
+    private static int motionSensors(SensorManager manager) {
+        return (manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null ? ACCELEROMETER : 0)
+                | (manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null ? GYROSCOPE : 0);
+    }
+
+    /** The motion sensors of the phone or handheld itself. */
+    public static int deviceMotionSensors(Activity activity) {
+        return motionSensors((SensorManager) activity.getSystemService(Context.SENSOR_SERVICE));
+    }
+
+    /** Controllers show their sensors to apps since Android 12. */
+    private static int controllerMotionSensors(InputDevice controller) {
+        return controller != null && Build.VERSION.SDK_INT >= 31 ? motionSensors(controller.getSensorManager()) : 0;
+    }
+
+    /**
+     * Reads a controller's motion sensors this often, or stops at zero. One
+     * without sensors can borrow the device's, which turns with it.
+     */
+    public static synchronized void followMotion(Activity activity, int id, boolean borrow, int accelerometerHz, int gyroscopeHz) {
+        MotionListener old = motionListeners.remove(id);
+        if (old != null) old.manager.unregisterListener(old);
+        if (accelerometerHz > 0 || gyroscopeHz > 0) {
+            InputDevice controller = InputDevice.getDevice(id);
+            MotionListener listener = null;
+            if (controllerMotionSensors(controller) != 0) {
+                listener = new MotionListener(id, controller.getSensorManager(), null);
+            } else if (borrow) {
+                Display display = Build.VERSION.SDK_INT >= 30
+                        ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
+                listener = new MotionListener(id, (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE), display);
+            }
+            if (listener != null) {
+                if (motionThread == null) {
+                    motionThread = new HandlerThread("hestia-motion", android.os.Process.THREAD_PRIORITY_DISPLAY);
+                    motionThread.start();
+                }
+                Handler handler = new Handler(motionThread.getLooper());
+                listener.listen(Sensor.TYPE_ACCELEROMETER, accelerometerHz, handler);
+                listener.listen(Sensor.TYPE_GYROSCOPE, gyroscopeHz, handler);
+                motionListeners.put(id, listener);
+            }
+        }
+        if (motionListeners.isEmpty() && motionThread != null) {
+            motionThread.quitSafely();
+            motionThread = null;
+        }
+    }
 
     // Inventory and hotplug lookups supply the same capabilities to both capture paths.
     public static String controllerTesterDevices() throws JSONException {
@@ -122,9 +244,11 @@ public final class HestiaHelper {
                       196, 197, 198, 199, 200, 201, 202, 203};
         boolean[] present = device.hasKeys(keys);
         int padButtons = 0;
+        JSONArray mappedKeys = new JSONArray();
         details.append("  supported keys:");
         for (int i = 0; i < keys.length; i++) {
             if (!present[i]) continue;
+            mappedKeys.put(keys[i]);
             if (KeyEvent.isGamepadButton(keys[i])) padButtons++;
             details.append(' ').append(KeyEvent.keyCodeToString(keys[i]));
         }
@@ -140,9 +264,21 @@ public final class HestiaHelper {
         }
         return new JSONObject().put("label", label).put("details", details.toString())
                 .put("name", device.getName()).put("playstation", playstation).put("dualshock4", dualShock4)
+                .put("vendor", vendor).put("product", product).put("keys", mappedKeys)
+                .put("hat_x", hasJoystickAxis(device, MotionEvent.AXIS_HAT_X))
+                .put("hat_y", hasJoystickAxis(device, MotionEvent.AXIS_HAT_Y))
+                .put("analog_triggers", hasJoystickAxis(device, MotionEvent.AXIS_LTRIGGER)
+                        || hasJoystickAxis(device, MotionEvent.AXIS_RTRIGGER)
+                        || hasJoystickAxis(device, MotionEvent.AXIS_GAS) || hasJoystickAxis(device, MotionEvent.AXIS_BRAKE))
+                .put("rumble", device.getVibrator().hasVibrator())
+                .put("motion", controllerMotionSensors(device))
                 .put("sources", device.getSources()).put("pad_buttons", padButtons)
                 .put("joystick_axes", joystickAxes)
                 .put("alphabetic", device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC);
+    }
+
+    private static boolean hasJoystickAxis(InputDevice device, int axis) {
+        return device.getMotionRange(axis, InputDevice.SOURCE_JOYSTICK) != null;
     }
 
     /**
@@ -791,6 +927,16 @@ public final class HestiaHelper {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.CENTER));
         });
+    }
+
+    public static boolean microphoneAllowed(Activity activity) {
+        return activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static void requestMicrophone(final Activity activity) {
+        activity.runOnUiThread(() -> activity.requestPermissions(
+                new String[] {Manifest.permission.RECORD_AUDIO}, 0));
     }
 
     public static void setDirectVideoScale(final Activity activity, final int scale) {

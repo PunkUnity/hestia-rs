@@ -553,7 +553,7 @@ jobs:
             mkdir -p "$stage"
             install -m 755 "$linux/hestia-app" "$linux/hestia" "$stage/"
             cp -R "$linux/lib" "$stage/"
-            cp README.md LICENSE "$stage/"
+            cp README.md LICENSE packaging/linux/70-hestia-motion.rules "$stage/"
             tar -C "staging/$arch" -czf "dist/hestia-rs-linux-$arch.tar.gz" hestia-rs
             install -m 755 artifacts/hestia-rs-appimage*/"Hestia-RS-$arch.AppImage" dist/
           done

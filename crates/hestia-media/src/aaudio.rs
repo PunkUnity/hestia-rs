@@ -79,22 +79,26 @@ impl Drop for Output {
 
 type SetChannelMask = unsafe extern "C" fn(*mut aaudio::AAudioStreamBuilder, aaudio::aaudio_channel_mask_t);
 
-/// Position masks are available from Android API 32. Load the symbol at
-/// runtime to keep the same APK usable from API 26.
-fn channel_mask_setter() -> Option<SetChannelMask> {
+/// An AAudio function newer than API 26, loaded at runtime to keep the same
+/// APK usable from there.
+///
+/// # Safety
+///
+/// `T` must be the function's type in the NDK.
+pub(crate) unsafe fn library_symbol<T: Copy>(name: &[u8]) -> Option<T> {
     static LIBRARY: OnceLock<Option<libloading::Library>> = OnceLock::new();
     let library = LIBRARY.get_or_init(|| {
         // SAFETY: this opens the system audio library already used by ndk-sys.
         unsafe { libloading::Library::new("libaaudio.so").ok() }
     });
-    // SAFETY: the type matches the NDK declaration and the library stays loaded.
-    unsafe {
-        library
-            .as_ref()?
-            .get::<SetChannelMask>(b"AAudioStreamBuilder_setChannelMask\0")
-            .ok()
-            .map(|f| *f)
-    }
+    // SAFETY: the caller gives the right type, and the library stays loaded.
+    unsafe { library.as_ref()?.get::<T>(name).ok().map(|f| *f) }
+}
+
+/// Position masks are available from Android API 32.
+fn channel_mask_setter() -> Option<SetChannelMask> {
+    // SAFETY: the type matches the NDK declaration.
+    unsafe { library_symbol(b"AAudioStreamBuilder_setChannelMask\0") }
 }
 
 fn open_output(reader: &PcmReader, lost: &Arc<AtomicBool>) -> Result<Output, String> {
@@ -185,7 +189,7 @@ fn open_stream(
     }
 }
 
-fn check(operation: &str, status: aaudio::aaudio_result_t) -> Result<(), String> {
+pub(crate) fn check(operation: &str, status: aaudio::aaudio_result_t) -> Result<(), String> {
     if status == aaudio::AAUDIO_OK as i32 {
         Ok(())
     } else {

@@ -11,6 +11,11 @@ fn main() {
     println!("rust: connected");
     c.send(2, b"hello", Delivery::Reliable).unwrap();
     c.send(3, b"uns", Delivery::Unsequenced).unwrap();
+    // Before and after the channel's first reliable message.
+    c.send(4, b"un1", Delivery::Unreliable).unwrap();
+    c.send(4, b"rel", Delivery::Reliable).unwrap();
+    c.send(4, b"un2", Delivery::Unreliable).unwrap();
+    c.send(4, b"un3", Delivery::Unreliable).unwrap();
     c.send(1, b"big", Delivery::Reliable).unwrap();
     let mut got = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -31,7 +36,7 @@ fn main() {
                 other => println!("rust: event {other:?}"),
             }
         }
-        if got.len() >= 5 && !sent_bye {
+        if got.len() >= 13 && !sent_bye {
             c.send(0, b"bye", Delivery::Reliable).unwrap();
             sent_bye = true;
         }
@@ -41,6 +46,8 @@ fn main() {
     assert_eq!(disconnected, Some(42));
     assert!(got.iter().any(|(ch, d)| *ch == 2 && d == b"echo:hello"));
     assert!(got.iter().any(|(ch, d)| *ch == 3 && d == b"echo:uns"));
+    let echoes: Vec<_> = got.iter().filter(|(ch, d)| *ch == 4 && d.starts_with(b"echo:")).map(|(_, d)| &d[5..]).collect();
+    assert_eq!(echoes, [b"un1", b"rel", b"un2", b"un3"]);
     assert!(got.iter().any(|(_, d)| d.len() == 5000));
     println!("rust: ALL OK");
 }

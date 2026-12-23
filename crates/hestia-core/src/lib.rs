@@ -429,6 +429,11 @@ impl StreamDetails {
 }
 
 impl ManagedStream {
+    /// Where to send the microphone, if the host takes it.
+    pub fn microphone(&self) -> Option<std::sync::Arc<stream::MicrophoneSender>> {
+        self.stream.microphone()
+    }
+
     pub fn details(&self) -> StreamDetails {
         let details = self.stream.negotiated();
         StreamDetails {
@@ -598,6 +603,8 @@ impl LaunchedSession {
             hdr_game_peak_nits: None,
             audio_channels: self.request.audio.channel_count() as u8,
             audio_channel_mask: self.request.audio.channel_mask(),
+            // For callers that open one: the host makes it its input.
+            microphone: false,
             remote_input_key: self.request.remote_input_key,
             remote_input_key_id: self.request.remote_input_key_id,
             streaming_remotely,
@@ -1795,6 +1802,7 @@ pub fn add_stream_config_to_report(c: &hestia_stream::StreamConfig, decoder: &st
     r.field("Stream", "packet size", c.packet_size);
     r.field("Stream", "remote (WAN)", c.streaming_remotely);
     r.field("Stream", "media encryption policy", c.media_encryption.label());
+    r.field("Stream", "microphone", if c.microphone { "requested" } else { "off" });
 }
 
 /// Adds what the RTSP handshake settled on to a report.

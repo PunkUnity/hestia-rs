@@ -5,6 +5,7 @@
 //! plugging is picked up every couple of seconds. Rumble goes through the
 //! kernel's force feedback (`FF_RUMBLE`).
 
+mod motion;
 mod navigation;
 pub use navigation::Navigation;
 pub(crate) mod tester;
@@ -19,8 +20,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hestia_core::settings::GamepadSource as Source;
+use hestia_core::stream::input::{GamepadInfo, buttons, capabilities};
 use log::{debug, info};
 
+use self::motion::Motion;
 use crate::padmap::{self, Layout, PadState, Range};
 use crate::platform;
 
@@ -33,6 +36,9 @@ const SYN_DROPPED: u16 = 3;
 const FF_RUMBLE: u16 = 0x50;
 
 const RESCAN: Duration = Duration::from_secs(2);
+/// The motion sensors' device can appear, or become readable, a little after
+/// the gamepad's.
+const MOTION_WAIT: Duration = Duration::from_secs(5);
 const POLL_MS: i32 = 50;
 
 // <linux/ioctl.h> request numbers for the 'E' (evdev) family.
@@ -65,6 +71,7 @@ struct Pad {
     identity: Option<libc::input_id>,
     /// Slot key in the shared controller table.
     id: i32,
+    info: GamepadInfo,
     layout: Layout,
     ranges: [Option<Range>; 0x20],
     state: PadState,
@@ -75,6 +82,9 @@ struct Pad {
     menu: navigation::MenuInput,
     grabbed: bool,
     grab_error: Option<io::ErrorKind>,
+    motion: Option<Motion>,
+    /// Until when to look for the motion sensors.
+    motion_deadline: Option<Instant>,
 }
 
 /// Rumble requests from the stream, applied by the controller thread.
@@ -309,6 +319,40 @@ impl Pad {
         platform::gamepad_gone(self.id);
     }
 
+    /// Looks for the motion sensors while they may still be on their way.
+    fn find_motion(&mut self) {
+        let Some(deadline) = self.motion_deadline else { return };
+        let last = Instant::now() >= deadline;
+        match Motion::find(&self.path, self.identity.map(|id| id.vendor)) {
+            Ok(Some(motion)) => {
+                info!("controller {} has motion sensors", self.name);
+                self.info.capabilities |= motion.capabilities();
+                self.motion = Some(motion);
+                self.motion_deadline = None;
+                // The host chose a virtual controller without them. Connect
+                // again, so that it can choose another.
+                if self.sent.take().is_some() {
+                    platform::gamepad_gone(self.id);
+                }
+            }
+            Ok(None) if last => self.motion_deadline = None,
+            Err(e) if last => {
+                log::warn!("cannot read the motion sensors of {}: {e}", self.name);
+                self.motion_deadline = None;
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+
+    fn read_motion(&mut self) {
+        let id = self.id;
+        if let Some(motion) = &mut self.motion {
+            motion.read(platform::motion_rates(id), |sensor, value| {
+                platform::gamepad_motion(id, sensor, value);
+            });
+        }
+    }
+
     /// Opens `path` if it is a game controller.
     fn open(path: PathBuf) -> Result<Self, Skip> {
         let open = |write| {
@@ -392,7 +436,26 @@ impl Pad {
             )
         };
         let can_rumble = can_write && has_bit(&ff, usize::from(FF_RUMBLE));
+        let mut info = identity.map_or_else(GamepadInfo::default, |id| GamepadInfo::from_usb(id.vendor, id.product));
+        if layout.triggers.is_some() {
+            info.capabilities |= capabilities::ANALOG_TRIGGERS;
+        }
+        if can_rumble {
+            info.capabilities |= capabilities::RUMBLE;
+        }
+        for key in 0..(keys.len() * 8) {
+            if has_bit(&keys, key) {
+                info.supported_buttons |= layout.button(key as u16).unwrap_or(0);
+            }
+        }
+        if has_bit(&abs, usize::from(padmap::ABS_HAT0X)) {
+            info.supported_buttons |= buttons::LEFT | buttons::RIGHT;
+        }
+        if has_bit(&abs, usize::from(padmap::ABS_HAT0Y)) {
+            info.supported_buttons |= buttons::UP | buttons::DOWN;
+        }
         let mut pad = Self {
+            info,
             file,
             path,
             name,
@@ -408,6 +471,8 @@ impl Pad {
             menu: Default::default(),
             grabbed: false,
             grab_error: None,
+            motion: None,
+            motion_deadline: Some(Instant::now() + MOTION_WAIT),
         };
         pad.sync_state()?;
         Ok(pad)
@@ -527,7 +592,7 @@ impl Pad {
         }
         let previous = self.sent.replace(now);
         let (buttons, left, right, triggers) = now;
-        platform::gamepad_state(self.id, buttons, left, right, triggers);
+        platform::gamepad_state_with_info(self.id, self.info, buttons, left, right, triggers);
         previous.map_or(0, |(held, ..)| buttons & !held)
     }
 
@@ -692,6 +757,7 @@ fn run(navigate: impl Fn(Navigation)) {
                 if started {
                     pad.sent = None;
                 }
+                pad.find_motion();
                 if pad.sent.is_none() {
                     pad.report();
                 }
@@ -748,10 +814,23 @@ fn run(navigate: impl Fn(Navigation)) {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
+        for pad in &mut pads {
+            if let Some(motion) = &mut pad.motion {
+                motion.follow(platform::motion_rates(pad.id));
+            }
+        }
+        // Every gamepad, then the motion sensors in use.
+        let sensors: Vec<(usize, RawFd)> = pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pad)| Some((i, pad.motion.as_ref()?.fd()?)))
+            .collect();
         let mut fds: Vec<libc::pollfd> = pads
             .iter()
-            .map(|p| libc::pollfd {
-                fd: p.file.as_raw_fd(),
+            .map(|p| p.file.as_raw_fd())
+            .chain(sensors.iter().map(|&(_, fd)| fd))
+            .map(|fd| libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
             })
@@ -761,8 +840,14 @@ fn run(navigate: impl Fn(Navigation)) {
         if ready < 0 {
             continue;
         }
+        let (gamepad_fds, sensor_fds) = fds.split_at(pads.len());
+        for (fd, &(i, _)) in sensor_fds.iter().zip(&sensors) {
+            if fd.revents != 0 {
+                pads[i].read_motion();
+            }
+        }
         let mut gone = Vec::new();
-        for (i, fd) in fds.iter().enumerate() {
+        for (i, fd) in gamepad_fds.iter().enumerate() {
             let broken = fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
             if broken || (fd.revents & libc::POLLIN != 0 && !pads[i].read(&navigate)) {
                 gone.push(i);
@@ -803,6 +888,9 @@ mod tests {
             ranges[axis as usize] = Some((0, 1023));
         }
         Pad {
+            motion: None,
+            motion_deadline: None,
+            info: GamepadInfo::default(),
             file: std::fs::File::open("/dev/null").unwrap(),
             path: format!("/dev/input/event{id}").into(),
             name: name.into(),

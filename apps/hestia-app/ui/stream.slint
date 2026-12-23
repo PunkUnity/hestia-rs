@@ -216,6 +216,10 @@ export component StreamView inherits Rectangle {
     in property <bool> mouse-capture-available: false;
     in property <bool> mouse-capture: false;
     callback toggle-mouse-capture();
+    // This device's microphone, where the host takes it: on or muted.
+    in property <bool> microphone-available: false;
+    in property <bool> microphone: false;
+    callback toggle-microphone();
     // The view has the keyboard and mouse: its window is focused and the
     // menu is closed. Losing them lets go of whatever the host holds.
     callback input-focus(bool);
@@ -281,7 +285,8 @@ export component StreamView inherits Rectangle {
     property <int> menu-focus: -1;
     property <int> touch-row: root.clipboard-actions ? 6 : 4;
     property <int> mouse-row: root.touch-row + (root.touch-controls ? 1 : 0);
-    property <int> pad-row: root.mouse-row + (root.mouse-capture-available ? 1 : 0);
+    property <int> microphone-row: root.mouse-row + (root.mouse-capture-available ? 1 : 0);
+    property <int> pad-row: root.microphone-row + (root.microphone-available ? 1 : 0);
     property <int> zoom-row: root.pad-row + 1;
     property <int> picture-row: root.pad-row + (root.touch-controls ? 2 : 0);
     property <int> stats-row: root.picture-row + 1;
@@ -892,6 +897,22 @@ export component StreamView inherits Rectangle {
                     clicked => {
                         root.toggle-mouse-capture();
                         root.menu-open = false;
+                    }
+                }
+                if root.microphone-available: QuickRow {
+                    icon: "microphone";
+                    text: "Microphone";
+                    value: root.microphone ? "On" : "Muted";
+                    state: root.microphone ? 1 : 0;
+                    want-focus: root.menu-focus == root.microphone-row;
+                    nav(key) => {
+                        return root.menu-move(root.microphone-row, key);
+                    }
+                    entered => {
+                        root.menu-focus = root.microphone-row;
+                    }
+                    clicked => {
+                        root.toggle-microphone();
                     }
                 }
                 if root.touch-controls: QuickRow {

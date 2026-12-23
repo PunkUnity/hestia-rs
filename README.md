@@ -139,6 +139,16 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   positional surround on Android 12L (API 32) and newer. Playback falls
   back to 5.1 or stereo when the requested layout cannot be opened; Android
   can also mix the stream to fit the current route.
+- **Microphone**: "Send this device's microphone" under Host options (off by
+  default) lets programs on the host, such as a game's voice chat, hear it
+  while you stream. It is mono Opus over Apollo's microphone protocol,
+  always encrypted, and works with hosts that offer it: in Hermes, turn on
+  "Stream the client's microphone" (up to 0.8.1 it reaches independent
+  sessions only). Hestia says so when the host does not take it. The
+  stream's menu mutes it, which closes the device. Android asks for the microphone permission when you save the
+  setting, needs Android 10 or later to encode it, and removes the device's own
+  sound from it. On Linux the system's default input is used; wear
+  headphones, or the host hears its own game through your speakers.
 
 ### Input
 
@@ -176,6 +186,26 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **Navigation sounds** play when you move, confirm or go back with a
   keyboard, controller or TV remote. To mute them on this device, turn off
   **Settings → Appearance → Navigation sounds** and select **Save**.
+- **Motion sensors** (gyroscope and accelerometer) reach the game when the
+  host's virtual controller has them. Hermes creates a DualSense for a
+  DualShock 4 or DualSense, and a Switch Pro for a Switch Pro. Games
+  then show that controller's buttons. To keep an Xbox controller without
+  motion, choose one in **Settings → Controllers → Virtual controller**.
+  - *Linux*: works with **Direct**, as Steam Input's virtual controllers have
+    no motion sensors. Most systems only let the `input` group read the
+    sensors. To allow whoever is at the screen, install the rule that comes
+    with Hestia, then reconnect the controller:
+
+    ```sh
+    sudo cp 70-hestia-motion.rules /etc/udev/rules.d/   # packaging/linux in the source
+    sudo udevadm control --reload
+    ```
+
+    Without access, the app log says so and the buttons keep working.
+  - *Android*: controllers with their own sensors need Android 12 or newer.
+    **Settings → Controllers → Use this device's motion sensors** lends the
+    phone's or handheld's to the on-screen controller and to controllers
+    without any. It's off by default.
 - **Controller source on Linux** defaults to **Direct**. Choose a source
   in **Settings → Controllers → Controller source** and select **Save**.
   The change takes effect immediately for menus, the tester and streaming
@@ -242,7 +272,8 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   by hand switches to Custom; **custom resolution** takes any size (e.g.
   2560x1080).
 - Codec, bitrate, HDR, audio layout, virtual display, Gamescope session,
-  audio on the host, game optimisation, clipboard sync, decoding options.
+  audio on the host, microphone, game optimisation, clipboard sync, decoding
+  options.
 - **Stream profiles**: the video, audio and host options saved under a name
   ("Couch TV", "Phone 720p"). Open **Manage profiles** on a host's page to
   create or edit its profiles. Use **Active profile** on the host page to

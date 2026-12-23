@@ -30,6 +30,8 @@ pub mod aaudio;
 mod alsa_surround;
 #[cfg(target_os = "android")]
 pub mod android_audio;
+#[cfg(target_os = "android")]
+mod android_microphone;
 pub mod audio_fifo;
 #[cfg(feature = "audio")]
 pub mod audio_out;
@@ -51,6 +53,7 @@ mod gst_decoder;
 mod linux_decoder;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
+pub mod microphone;
 pub mod native_picture;
 pub mod null;
 #[cfg(feature = "audio")]

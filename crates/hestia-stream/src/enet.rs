@@ -71,6 +71,10 @@ enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     Reliable,
+    /// May be lost, never late: the peer drops it once anything newer has
+    /// arrived on the channel.
+    Unreliable,
+    /// May be lost or arrive in any order.
     Unsequenced,
 }
 
@@ -357,6 +361,13 @@ impl EnetClient {
                 cmd.extend_from_slice(&[CMD_SEND_RELIABLE | FLAG_ACKNOWLEDGE, channel, 0, 0]);
                 cmd.extend_from_slice(&(data.len() as u16).to_be_bytes());
             }
+            Delivery::Unreliable => {
+                let ch = &mut self.channels[channel as usize];
+                ch.out_unreliable = ch.out_unreliable.wrapping_add(1);
+                cmd.extend_from_slice(&[CMD_SEND_UNRELIABLE, channel, 0, 0]);
+                cmd.extend_from_slice(&ch.out_unreliable.to_be_bytes());
+                cmd.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            }
             Delivery::Unsequenced => {
                 self.unsequenced_group = self.unsequenced_group.wrapping_add(1);
                 cmd.extend_from_slice(&[CMD_SEND_UNSEQUENCED | FLAG_UNSEQUENCED, channel, 0, 0]);
@@ -379,6 +390,9 @@ impl EnetClient {
             ch.out_reliable = ch.out_reliable.wrapping_add(1);
             ch.out_unreliable = 0;
             ch.out_reliable
+        } else if cmd[0] & CMD_MASK == CMD_SEND_UNRELIABLE {
+            // Ordered after the last reliable command of its channel.
+            self.channels[channel as usize].out_reliable
         } else {
             0
         };
