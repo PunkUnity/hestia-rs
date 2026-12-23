@@ -116,6 +116,10 @@ enum Command {
         /// Play the audio on this machine.
         #[arg(long)]
         audio: bool,
+        /// Opt in to H.264 SDR video over paired WebTransport with GameStream fallback.
+        #[cfg(feature = "webtransport-video")]
+        #[arg(long)]
+        webtransport_video: bool,
     },
     /// Decode a bundled reference clip without pairing or opening a stream.
     CheckDecode {
@@ -488,6 +492,8 @@ fn run(cli: Cli) -> Result<()> {
             snapshot,
             quit,
             audio,
+            #[cfg(feature = "webtransport-video")]
+            webtransport_video,
         } => {
             let id = resolve(&client, &host)?.id;
             let mut settings = client.settings();
@@ -514,6 +520,8 @@ fn run(cli: Cli) -> Result<()> {
                     snapshot,
                     quit_after: quit,
                     play_audio: audio,
+                    #[cfg(feature = "webtransport-video")]
+                    webtransport_video,
                 },
             )?;
         }

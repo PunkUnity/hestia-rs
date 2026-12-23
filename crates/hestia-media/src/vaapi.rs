@@ -735,9 +735,18 @@ impl Capabilities {
 static TEN_BIT: std::sync::OnceLock<Vec<VideoCodec>> = std::sync::OnceLock::new();
 
 /// The codecs the chosen VA-API device decodes in 10 bits, once [`probe`]
-/// picked one (for reports; hosts are not offered 10-bit streams yet).
+/// picked one (for reports).
 pub fn ten_bit_codecs() -> Option<&'static [VideoCodec]> {
     TEN_BIT.get().map(Vec::as_slice)
+}
+
+/// Whether the last decoder [`probe`] made offers 10-bit (HDR10) formats,
+/// and if not, why.
+static TEN_BIT_OFFER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// [`TEN_BIT_OFFER`], for reports: "offered (...)" or "not offered: why".
+pub fn ten_bit_offer() -> Option<String> {
+    TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 /// Every render node's VA-API driver and its 8- and 10-bit decoding, one
@@ -787,7 +796,8 @@ pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option
                     caps.ten_bit
                 );
                 let _ = TEN_BIT.set(caps.ten_bit.clone());
-                let decoder = VaapiDecoder::new(node, caps, colorimetry, output);
+                let mut decoder = VaapiDecoder::new(node, caps, colorimetry, output);
+                decoder.offer_ten_bit = decoder.can_show_ten_bit();
                 let formats = decoder.formats();
                 return Some((Box::new(decoder), formats));
             }
@@ -1206,6 +1216,8 @@ pub struct VaapiDecoder {
     codecs: Vec<VideoCodec>,
     /// The codecs it decodes in 10 bits too.
     ten_bit: Vec<VideoCodec>,
+    /// 10-bit (HDR10) formats are offered: the window shows them as HDR.
+    offer_ten_bit: bool,
     colorimetry: Colorimetry,
     output: Option<Arc<GpuOutput>>,
     planes: Arc<PlanePool>,
@@ -1277,6 +1289,7 @@ impl VaapiDecoder {
             vendor: caps.vendor,
             codecs: caps.codecs,
             ten_bit: caps.ten_bit,
+            offer_ten_bit: false,
             colorimetry,
             output,
             planes: Arc::new(PlanePool::default()),
@@ -1288,17 +1301,56 @@ impl VaapiDecoder {
     }
 
     /// The formats to offer the host: 8-bit 4:2:0 in every codec the device
-    /// decodes. 10-bit is decoded when configured (`hestia check-decode
-    /// --ten-bit`) but not offered: the window cannot show HDR pictures yet.
+    /// decodes, and 10-bit in those it decodes in 10 bits when the window
+    /// shows them as HDR (see [`Self::can_show_ten_bit`]). The host only gets
+    /// 10-bit ones when HDR is on in the stream settings.
     pub fn formats(&self) -> Vec<VideoFormat> {
-        self.codecs
+        let eight = self.codecs.iter().map(|&codec| VideoFormat {
+            codec,
+            ten_bit: false,
+            yuv444: false,
+        });
+        let ten = self
+            .ten_bit
             .iter()
+            .filter(|_| self.offer_ten_bit)
+            .filter(|codec| self.codecs.contains(codec))
             .map(|&codec| VideoFormat {
                 codec,
-                ten_bit: false,
+                ten_bit: true,
                 yuv444: false,
-            })
-            .collect()
+            });
+        eight.chain(ten).collect()
+    }
+
+    /// Whether 10-bit pictures would be shown as HDR: the device decodes
+    /// 10 bits, the window's renderer draws them, and the compositor has a
+    /// screen in HDR mode. (A screen that isn't stays on SDR video, which the
+    /// host renders better than a tone map here.) Logs what is missing.
+    fn can_show_ten_bit(&self) -> bool {
+        let missing = if self.ten_bit.is_empty() {
+            format!("the {} VA-API driver decodes no codec in 10 bits", self.vendor)
+        } else if !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit()) {
+            "the window's GPU renderer doesn't draw 10-bit pictures".into()
+        } else {
+            match crate::wayland_colour::hdr_screen() {
+                Ok(()) => {
+                    let copies = !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit_dmabuf()) || self.copy_only;
+                    let offer = format!(
+                        "offered in {:?} ({})",
+                        self.ten_bit,
+                        if copies { "pictures copied" } else { "zero-copy" }
+                    );
+                    info!("HDR video: {offer}");
+                    *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(offer);
+                    return true;
+                }
+                Err(e) => e,
+            }
+        };
+        info!("HDR video: not offered: {missing}");
+        *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("not offered: {missing}"));
+        false
     }
 
     fn fail(&mut self, why: String) {
@@ -1496,7 +1548,10 @@ impl FrameDecoder for VaapiDecoder {
     fn supports(&self, format: VideoFormat) -> bool {
         self.codecs.contains(&format.codec)
             && !format.yuv444
-            && (!format.ten_bit || self.ten_bit.contains(&format.codec))
+            && (!format.ten_bit
+                || (self.ten_bit.contains(&format.codec)
+                    // Strict GPU-only: only when they aren't copied.
+                    && (!self.strict || self.output.as_ref().is_some_and(|gpu| gpu.ten_bit_dmabuf()))))
     }
 
     fn configure(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
@@ -1778,6 +1833,49 @@ mod tests {
         assert_eq!(top_bytes(&plane, 8, 3, 2), [16, 128, 235, 255, 0, 1]);
         // Short planes are padded, not read out of bounds.
         assert_eq!(top_bytes(&plane[..10], 8, 3, 2), [16, 128, 235, 255, 0, 0]);
+    }
+
+    fn decoder(ten_bit: Vec<VideoCodec>) -> VaapiDecoder {
+        VaapiDecoder::new(
+            PathBuf::from("/dev/dri/renderD128"),
+            Capabilities {
+                vendor: "test".into(),
+                codecs: vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+                ten_bit,
+            },
+            Colorimetry::Bt709Limited,
+            None,
+        )
+    }
+
+    #[test]
+    fn ten_bit_formats_are_offered_only_when_shown_as_hdr() {
+        let mut decoder = decoder(vec![VideoCodec::Hevc, VideoCodec::Av1]);
+        assert!(decoder.formats().iter().all(|f| !f.ten_bit));
+        // No window renderer here: not shown as HDR, so not offered.
+        assert!(!decoder.can_show_ten_bit());
+        assert!(ten_bit_offer().is_some_and(|o| o.starts_with("not offered")));
+        decoder.offer_ten_bit = true;
+        let ten: Vec<_> = decoder.formats().into_iter().filter(|f| f.ten_bit).collect();
+        assert_eq!(ten.len(), 2);
+        assert!(ten.iter().all(|&f| decoder.supports(f)));
+        // Strict GPU-only takes 10-bit only when it isn't copied (it would
+        // be here: there is no renderer).
+        decoder.strict = true;
+        assert!(ten.iter().all(|&f| !decoder.supports(f)));
+        assert!(decoder.supports(VideoFormat {
+            codec: VideoCodec::Hevc,
+            ten_bit: false,
+            yuv444: false,
+        }));
+    }
+
+    #[test]
+    fn no_ten_bit_decoding_offers_no_ten_bit() {
+        let mut decoder = decoder(Vec::new());
+        decoder.offer_ten_bit = true;
+        assert!(decoder.formats().iter().all(|f| !f.ten_bit));
+        assert!(!decoder.can_show_ten_bit());
     }
 
     #[test]

@@ -168,6 +168,32 @@ impl ColourManagement {
     }
 }
 
+/// Whether HDR video can be shown now: the compositor takes PQ BT.2020
+/// video and a screen is in HDR mode. `Err` says what is missing, for the
+/// log and report.
+pub fn hdr_screen() -> Result<(), String> {
+    ColourManagement::query()?.hdr_screen()
+}
+
+impl ColourManagement {
+    /// See [`hdr_screen`].
+    pub fn hdr_screen(&self) -> Result<(), String> {
+        if self.version.is_none() {
+            return Err("HDR needs colour management, which this compositor doesn't offer".into());
+        }
+        if !self.takes_hdr_video() {
+            return Err(format!(
+                "the compositor doesn't take PQ BT.2020 video ({})",
+                self.summary()
+            ));
+        }
+        if !self.outputs.iter().any(OutputColour::hdr) {
+            return Err("no screen is in HDR mode (turn HDR on in the display settings)".into());
+        }
+        Ok(())
+    }
+}
+
 static CHECKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static STARTED: std::sync::Once = std::sync::Once::new();
 
@@ -557,6 +583,27 @@ mod tests {
         let mut no_description = hdr_compositor();
         no_description.features = vec![Feature::SetLuminances];
         assert!(!no_description.takes_hdr_video());
+    }
+
+    #[test]
+    fn hdr_screen_needs_a_screen_in_hdr_mode() {
+        let missing = ColourManagement::default().hdr_screen().unwrap_err();
+        assert!(missing.contains("colour management"), "{missing}");
+        let mut no_pq = hdr_compositor();
+        no_pq.transfer_functions.retain(|tf| *tf != TransferFunction::St2084Pq);
+        assert!(no_pq.hdr_screen().unwrap_err().contains("PQ BT.2020"));
+        let mut sdr_screens = hdr_compositor();
+        sdr_screens.outputs = vec![OutputColour {
+            transfer_function: Some(TransferFunction::Gamma22),
+            ..OutputColour::default()
+        }];
+        assert!(sdr_screens.hdr_screen().unwrap_err().contains("HDR mode"));
+        let mut one_hdr = sdr_screens.clone();
+        one_hdr.outputs.push(OutputColour {
+            transfer_function: Some(TransferFunction::St2084Pq),
+            ..OutputColour::default()
+        });
+        assert_eq!(one_hdr.hdr_screen(), Ok(()));
     }
 
     #[test]
