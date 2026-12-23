@@ -115,6 +115,8 @@ impl HdrStatus {
     }
 }
 
+const VIEW_ONLY_NOTICE: &str = "This PC is streaming to itself: picture only, without input or sound.";
+
 /// How often Bluetooth and the Wi-Fi link are read during a stream (the
 /// audio route is checked every second, and a change reads them at once).
 const RADIO_POLL_SECS: u32 = 5;
@@ -717,7 +719,8 @@ impl Controller {
     ) -> Result<(), String> {
         let (decoder, formats) = video.decoder;
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
-        let (ask_microphone, mut microphone_notice) = microphone::wanted(launched.settings.microphone);
+        let view_only = hestia_core::host_is_this_pc(&config.session_url);
+        let (ask_microphone, mut microphone_notice) = microphone::wanted(launched.settings.microphone && !view_only);
         config.microphone = ask_microphone;
         let requested = launched.settings.video_range;
         if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
@@ -779,7 +782,11 @@ impl Controller {
         );
         sink.set_strict_gpu_only(launched.settings.strict_gpu_only);
         let decode = sink.stats();
-        let (audio_sink, audio) = hestia_media::default_audio_sink_with_stats();
+        let (audio_sink, audio) = if view_only {
+            (Box::<hestia_media::null::NullAudioSink>::default() as _, Arc::default())
+        } else {
+            hestia_media::default_audio_sink_with_stats()
+        };
         let radio = Arc::new(Mutex::new(RadioWatch::default()));
         let stream_width = config.width;
         let size = format!("{}×{}", config.width, config.height);
@@ -948,7 +955,7 @@ impl Controller {
             controller_mouse: ControllerMouse::default(),
             pad_shortcuts: Default::default(),
             pad_menu: PadMenu::default(),
-            system_keys: launched.settings.system_keys,
+            system_keys: launched.settings.system_keys && !view_only,
             report: session_report,
             decode,
             present,
@@ -962,6 +969,7 @@ impl Controller {
                 .map(|p| p.user_notices())
                 .unwrap_or_default()
                 .into_iter()
+                .chain(view_only.then(|| VIEW_ONLY_NOTICE.to_owned()))
                 .chain(decoder_notice)
                 .chain(microphone_notice.map(str::to_owned))
                 .collect(),
@@ -981,7 +989,7 @@ impl Controller {
         self.open_microphone(generation);
         let pad = launched.settings.onscreen_controller;
         platform::set_device_motion(launched.settings.device_motion);
-        if clipboard && launched.settings.clipboard_sync {
+        if clipboard && launched.settings.clipboard_sync && !view_only {
             self.start_clipboard_sync(generation, clipboard_host);
         }
         let c = self.clone();
@@ -998,6 +1006,7 @@ impl Controller {
             ui.set_stream_pan_x(0.0);
             ui.set_stream_pan_y(0.0);
             ui.set_stream_mouse_capture(false);
+            ui.set_stream_view_only(view_only);
             ui.set_pointer_capture(false);
             ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
             c.await_launch_picture(ui, generation, connected);
@@ -1580,6 +1589,11 @@ impl Controller {
         {
             let mut guard = self.active_stream();
             let Some(active) = guard.as_mut() else { return };
+            if active.out.session.view_only() {
+                drop(guard);
+                self.toast(VIEW_ONLY_NOTICE);
+                return;
+            }
             active.input.capture = !active.input.capture;
         }
         self.apply_mouse_capture(true);

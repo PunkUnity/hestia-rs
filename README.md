@@ -165,6 +165,10 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   other shortcuts go to the host. Open the stream menu to get them back. GNOME
   asks for permission first, and Super+Esc takes them back there. **Settings →
   Keyboard shortcuts → Send system keys to the host** turns this off.
+- **Streaming a PC to itself** shows the picture only. The host would hand
+  input back to Hestia's own window, and record the sound Hestia plays, over
+  and over. `HESTIA_SAME_PC_INPUT=1` turns both on, for a host session with
+  its own desktop, input and sound.
 - On **Linux touchscreens**, tap a host or app to open it. Drag to browse
   the grid or hold a host to open its options.
 - In **Steam's game mode** (gamescope), Hestia fills the screen and sizes

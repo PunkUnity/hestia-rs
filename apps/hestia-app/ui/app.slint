@@ -306,6 +306,7 @@ export component AppWindow inherits Window {
     callback stream-quit();
     in property <bool> stream-pointer-capture-available: false;
     in property <bool> stream-mouse-capture: false;
+    in property <bool> stream-view-only: false;
     callback stream-toggle-mouse-capture();
     in property <bool> stream-microphone-available: false;
     in property <bool> stream-microphone: false;
@@ -826,6 +827,7 @@ export component AppWindow inherits Window {
             }
             mouse-capture-available: root.stream-pointer-capture-available;
             mouse-capture: root.stream-mouse-capture;
+            view-only: root.stream-view-only;
             toggle-mouse-capture => {
                 root.stream-toggle-mouse-capture();
             }

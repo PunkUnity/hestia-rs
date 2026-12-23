@@ -166,6 +166,8 @@ component QuickTile inherits Focusable {
 export component StreamView inherits Rectangle {
     in property <image> frame;
     in property <bool> picture-in-picture: false;
+    // The host is this PC and gets no input.
+    in property <bool> view-only: false;
     // The picture is on the direct video surface behind the window.
     in property <bool> direct-video: false;
     in property <string> stats;
@@ -416,7 +418,7 @@ export component StreamView inherits Rectangle {
         // part of the pad, and absolute positions are clamped to the video.
         TouchArea {
             enabled: !root.picture-in-picture;
-            mouse-cursor: none;
+            mouse-cursor: root.view-only ? default : none;
             pointer-event(event) => {
                 root.pointer(
                     event.kind == PointerEventKind.down ? 0

@@ -19,6 +19,12 @@ pub fn local_addresses() -> Vec<LocalAddr> {
     sys::local_addresses()
 }
 
+/// Whether `ip` is this device itself.
+pub fn is_own(ip: IpAddr, locals: &[LocalAddr]) -> bool {
+    let ip = canonical(ip);
+    ip.is_loopback() || locals.iter().any(|l| canonical(l.ip) == ip)
+}
+
 /// Whether `ip` is on a network this device is attached to: the same subnet
 /// as one of its addresses. VPNs such as Tailscale give the device a host
 /// route (/32, /128), which covers no other address.
@@ -217,6 +223,30 @@ mod tests {
         // Our own address isn't a host on the link.
         assert!(!on_link(ip("192.168.1.42"), &locals));
         assert!(!on_link(ip("192.168.1.10"), &[local("192.168.1.42", 0, 2)]));
+    }
+
+    #[test]
+    fn own_addresses() {
+        let locals = [
+            local("192.168.1.42", 24, 2),
+            local("2001:db8:1:2::42", 64, 2),
+            local("100.101.102.103", 32, 5),
+        ];
+        for own in [
+            "192.168.1.42",
+            "::ffff:192.168.1.42",
+            "2001:db8:1:2::42",
+            "100.101.102.103",
+            "127.0.0.1",
+            "127.0.1.1",
+            "::1",
+        ] {
+            assert!(is_own(ip(own), &locals), "{own}");
+        }
+        for other in ["192.168.1.43", "2001:db8:1:2::43", "100.101.102.104", "8.8.8.8"] {
+            assert!(!is_own(ip(other), &locals), "{other}");
+        }
+        assert!(is_own(ip("127.0.0.1"), &[]));
     }
 
     #[test]

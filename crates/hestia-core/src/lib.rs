@@ -370,6 +370,24 @@ pub struct LaunchedSession {
     pub settings: StreamSettings,
 }
 
+/// The address a session connects to.
+fn session_ip(url: &stream::SessionUrl) -> Option<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    url.host.parse().ok().or_else(|| {
+        let mut addresses = (url.host.as_str(), url.port).to_socket_addrs().ok()?;
+        addresses.next().map(|a| a.ip())
+    })
+}
+
+/// Whether the host is this very computer. Its desktop would hand the input
+/// it gets back to our own window, which would send it again, without end,
+/// and it would record the sound we play. `HESTIA_SAME_PC_INPUT=1` treats it
+/// like any other host, for a session with its own desktop, input and sound.
+pub fn host_is_this_pc(url: &stream::SessionUrl) -> bool {
+    session_ip(url).is_some_and(|ip| netif::is_own(ip, &netif::local_addresses()))
+        && std::env::var_os("HESTIA_SAME_PC_INPUT").is_none_or(|v| v != "1")
+}
+
 /// Owns the host-side preparation while the data plane is being opened.
 pub struct StreamHost {
     // Keep the already paired client so cleanup needs only one API call.
@@ -384,8 +402,16 @@ impl StreamHost {
         audio: Box<dyn stream::AudioSink>,
         listener: Arc<dyn stream::SessionListener>,
     ) -> std::result::Result<ManagedStream, stream::StreamError> {
+        let view_only = host_is_this_pc(&config.session_url);
+        if view_only {
+            info!("the host is this PC: showing the picture without input or sound");
+        }
         let stream = stream::StreamSession::start(config, video, audio, listener)?;
-        Ok(ManagedStream { _host: self, stream })
+        Ok(ManagedStream {
+            _host: self,
+            stream,
+            view_only,
+        })
     }
 }
 
@@ -408,6 +434,7 @@ pub struct SessionTotals {
 pub struct ManagedStream {
     _host: StreamHost,
     stream: stream::StreamSession,
+    view_only: bool,
 }
 
 /// The agreed media formats and encryption state, independent of the handshake.
@@ -450,8 +477,16 @@ impl ManagedStream {
         add_negotiated_to_report(self.stream.negotiated(), report);
     }
 
+    /// The host is this PC, so it gets no keyboard, mouse, touch or
+    /// controller input ([`Self::send_input`] drops it).
+    pub fn view_only(&self) -> bool {
+        self.view_only
+    }
+
     pub fn send_input(&self, event: &stream::InputEvent) {
-        self.stream.send_input(event);
+        if !self.view_only {
+            self.stream.send_input(event);
+        }
     }
 
     pub fn request_keyframe(&self) {
@@ -553,14 +588,7 @@ impl LaunchedSession {
         if let Some(peer) = self.response.authenticated_peer {
             session_url.use_authenticated_peer(peer);
         }
-        let remote_ip = session_url.host.parse::<std::net::IpAddr>().ok().or_else(|| {
-            use std::net::ToSocketAddrs;
-            (session_url.host.as_str(), session_url.port)
-                .to_socket_addrs()
-                .ok()?
-                .next()
-                .map(|a| a.ip())
-        });
+        let remote_ip = session_ip(&session_url);
         // On a network we're attached to (an IPv6 global address of the home
         // network included), the stream stays local.
         let streaming_remotely =

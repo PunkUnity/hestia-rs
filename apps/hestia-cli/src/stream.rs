@@ -233,7 +233,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
 
     let fps = config.fps;
     let (tx, rx) = mpsc::channel();
-    let (audio_sink, audio_stats) = if opts.play_audio {
+    let (audio_sink, audio_stats) = if opts.play_audio && !hestia_core::host_is_this_pc(&config.session_url) {
         let (sink, stats) = hestia_media::default_audio_sink_with_stats();
         (sink, Some(stats))
     } else {

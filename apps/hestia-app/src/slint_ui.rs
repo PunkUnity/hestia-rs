@@ -597,6 +597,9 @@ impl View for SlintView<'_> {
     fn set_physical_keyboard(&self, on: bool) {
         self.0.set_cfg_physical_keyboard(on);
     }
+    fn set_stream_view_only(&self, on: bool) {
+        self.0.set_stream_view_only(on);
+    }
     #[cfg(target_os = "linux")]
     fn set_stream_guard(&self, awake: bool, system_keys: bool) {
         crate::wl_inhibit::set(self.0.window(), awake, system_keys);

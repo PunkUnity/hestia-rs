@@ -359,6 +359,10 @@ pub trait View {
     /// (off). While locked, the shell feeds relative motion to
     /// `Controller::stream_mouse_motion`.
     fn set_pointer_capture(&self, on: bool) -> bool;
+    /// The stream takes no input: leave the desktop's own cursor visible.
+    fn set_stream_view_only(&self, on: bool) {
+        let _ = on;
+    }
     /// Keeps the screen on (`awake`), and sends the desktop's own key
     /// combinations to the window while it is in full screen
     /// (`system_keys`). Android's `set_stream_mode` does the first.
