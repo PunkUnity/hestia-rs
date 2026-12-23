@@ -616,9 +616,17 @@ uniform vec3 u_offset;
 uniform vec2 u_scale;
 in vec2 v_uv;
 out vec4 frag_color;
+// Chroma stops at the centre of the picture's last sample: past it, the
+// filter would blend in what lies under the picture (1080p comes in 1088
+// rows), which some encoders leave green.
+vec2 chroma_uv(vec2 uv) {
+    vec2 shown = ceil(floor(u_scale * vec2(textureSize(u_y, 0)) + 0.5) / 2.0);
+    return min(uv, (shown - 0.5) / vec2(textureSize(u_uv, 0)));
+}
 void main() {
     vec2 uv = v_uv * u_scale;
-    vec2 chroma = u_split ? vec2(texture(u_uv, uv).r, texture(u_v, uv).r) : texture(u_uv, uv).rg;
+    vec2 cuv = chroma_uv(uv);
+    vec2 chroma = u_split ? vec2(texture(u_uv, cuv).r, texture(u_v, cuv).r) : texture(u_uv, cuv).rg;
     vec3 yuv = vec3(texture(u_y, uv).r, chroma) - u_offset;
     frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
 }";
@@ -641,9 +649,17 @@ uniform vec2 u_scale;
 uniform float u_sample_scale;
 in vec2 v_uv;
 out vec4 frag_color;
+// Chroma stops at the centre of the picture's last sample: past it, the
+// filter would blend in what lies under the picture (1080p comes in 1088
+// rows), which some encoders leave green.
+vec2 chroma_uv(vec2 uv) {
+    vec2 shown = ceil(floor(u_scale * vec2(textureSize(u_y, 0)) + 0.5) / 2.0);
+    return min(uv, (shown - 0.5) / vec2(textureSize(u_uv, 0)));
+}
 void main() {
     vec2 uv = v_uv * u_scale;
-    vec2 chroma = u_split ? vec2(texture(u_uv, uv).r, texture(u_v, uv).r) : texture(u_uv, uv).rg;
+    vec2 cuv = chroma_uv(uv);
+    vec2 chroma = u_split ? vec2(texture(u_uv, cuv).r, texture(u_v, cuv).r) : texture(u_uv, cuv).rg;
     vec3 yuv = vec3(texture(u_y, uv).r, chroma) * u_sample_scale - u_offset;
     frag_color = vec4(clamp(u_matrix * yuv, 0.0, 1.0), 1.0);
 }";
@@ -2613,10 +2629,19 @@ mod gl_tests {
         let gl = Gl::load(&get).unwrap();
 
         let (cw, ch) = (70usize, 38usize);
-        let (w, h) = (63usize, 35usize);
+        // An even height: like 1080 rows, its last row would sample chroma
+        // past the last sample's centre.
+        let (w, h) = (63usize, 34usize);
         let y: Vec<u8> = (0..cw * ch).map(|i| (16 + (i * 29) % 220) as u8).collect();
         let (cu, cv) = (54u8, 200u8);
-        let uv: Vec<u8> = [cu, cv].repeat(cw.div_ceil(2) * ch.div_ceil(2));
+        // The padding holds zeros, as some encoders leave it: green.
+        let uv: Vec<u8> = (0..cw.div_ceil(2) * ch.div_ceil(2))
+            .flat_map(|i| {
+                let (x, y) = (i % cw.div_ceil(2), i / cw.div_ceil(2));
+                let shown = x < w.div_ceil(2) && y < h.div_ceil(2);
+                if shown { [cu, cv] } else { [0, 0] }
+            })
+            .collect();
         // The same size with chroma that varies, interleaved and on its own.
         let chroma = cw.div_ceil(2) * ch.div_ceil(2);
         let varied_u: Vec<u8> = (0..chroma).map(|i| (30 + (i * 13) % 190) as u8).collect();
@@ -2763,13 +2788,20 @@ mod gl_tests {
         let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
         let gl = Gl::load(&get).unwrap();
 
-        // Coded 40x24 (even, as decoder buffers are), shown 37x21.
+        // Coded 40x24 (even, as decoder buffers are), shown 37x20: an even height,
+        // as in the 8-bit check.
         let (cw, ch) = (40usize, 24usize);
-        let (w, h) = (37usize, 21usize);
+        let (w, h) = (37usize, 20usize);
         let codes: Vec<u16> = (0..cw * ch).map(|i| 64 + ((i * 53) % 877) as u16).collect();
         let y: Vec<u16> = codes.iter().map(|c| c << 6).collect();
         let (cu, cv) = (300u16, 700u16);
-        let uv: Vec<u16> = [cu << 6, cv << 6].repeat((cw / 2) * (ch / 2));
+        // The padding holds zeros, as some encoders leave it: green.
+        let uv: Vec<u16> = (0..(cw / 2) * (ch / 2))
+            .flat_map(|i| {
+                let shown = i % (cw / 2) < w.div_ceil(2) && i / (cw / 2) < h / 2;
+                if shown { [cu << 6, cv << 6] } else { [0, 0] }
+            })
+            .collect();
         // Chroma that changes from sample to sample, interleaved and apart.
         let chroma = |seed: usize| (0..(cw / 2) * (ch / 2)).map(move |i| (64 + (i * seed) % 897) as u16);
         let varied: Vec<u16> = chroma(37).zip(chroma(91)).flat_map(|(u, v)| [u << 6, v << 6]).collect();
