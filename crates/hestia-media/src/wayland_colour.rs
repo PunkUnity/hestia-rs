@@ -45,6 +45,9 @@ pub struct OutputColour {
     pub name: String,
     pub transfer_function: Option<TransferFunction>,
     pub primaries: Option<Primaries>,
+    /// Red, green, blue and white as x and y in millionths. KWin names no
+    /// primaries while Night Light moves the white point.
+    pub chromaticities: Option<[(i32, i32); 4]>,
     /// Minimum (0.0001 cd/m² units), maximum and reference luminance
     /// (cd/m²) of the description's transfer function.
     pub luminances: Option<(u32, u32, u32)>,
@@ -67,13 +70,43 @@ impl OutputColour {
         match self.transfer_function {
             Some(TransferFunction::St2084Pq) => true,
             Some(TransferFunction::Gamma22) => {
-                self.primaries == Some(Primaries::Bt2020)
+                self.bt2020()
                     && self
                         .target_luminance
-                        .is_some_and(|(_, peak)| u64::from(peak) > PQ_REFERENCE_WHITE)
+                        .is_some_and(|(_, peak)| f64::from(peak) * self.tint() > PQ_REFERENCE_WHITE as f64)
             }
             _ => false,
         }
+    }
+
+    /// BT.2020, whatever its white point.
+    fn bt2020(&self) -> bool {
+        const BT2020: [(i32, i32); 3] = [(708_000, 292_000), (170_000, 797_000), (131_000, 46_000)];
+        self.primaries == Some(Primaries::Bt2020)
+            || self.chromaticities.is_some_and(|given| {
+                given.iter().zip(&BT2020).all(|(a, b)| {
+                    // Room for rounding.
+                    a.0.abs_diff(b.0) <= 1000 && a.1.abs_diff(b.1) <= 1000
+                })
+            })
+    }
+
+    /// How much brighter the output is without Night Light. KWin tints white by
+    /// dimming sRGB's green and blue, and scales the peak by the luminance that
+    /// leaves: this is the red of a white as bright as before.
+    fn tint(&self) -> f64 {
+        let Some([.., (x, y)]) = self.chromaticities.filter(|_| self.bt2020()) else {
+            return 1.0;
+        };
+        if x <= 0 || y <= 0 {
+            return 1.0;
+        }
+        let (x, y) = (f64::from(x) / 1e6, f64::from(y) / 1e6);
+        let (x, z) = (x / y, (1.0 - x - y) / y);
+        let red = 3.240_970 * x - 1.537_383 - 0.498_611 * z;
+        let green = -0.969_244 * x + 1.875_968 + 0.041_555 * z;
+        let blue = 0.055_630 * x - 0.203_977 + 1.056_972 * z;
+        red.max(green).max(blue).max(1.0)
     }
 
     /// The output's peak (cd/m²): the compositor's figure, or the monitor's
@@ -247,6 +280,9 @@ impl ColourManagement {
                 o.transfer_function,
                 o.primaries
             );
+            if o.primaries.is_none() && o.bt2020() {
+                s.push_str(", BT.2020 with a tinted white");
+            }
             if let Some((_, max)) = o.target_luminance {
                 let _ = write!(s, ", peak {max} cd/m²");
             }
@@ -447,6 +483,16 @@ impl Dispatch<WpImageDescriptionInfoV1, usize> for Query {
         match event {
             wp_image_description_info_v1::Event::TfNamed { tf } => o.transfer_function = known(tf),
             wp_image_description_info_v1::Event::PrimariesNamed { primaries } => o.primaries = known(primaries),
+            wp_image_description_info_v1::Event::Primaries {
+                r_x,
+                r_y,
+                g_x,
+                g_y,
+                b_x,
+                b_y,
+                w_x,
+                w_y,
+            } => o.chromaticities = Some([(r_x, r_y), (g_x, g_y), (b_x, b_y), (w_x, w_y)]),
             wp_image_description_info_v1::Event::Luminances {
                 min_lum,
                 max_lum,
@@ -628,7 +674,12 @@ mod tests {
                     display.dispatch_clients(&mut server).unwrap();
                     for info in server.pending.drain(..) {
                         let screen = &server.screen;
-                        info.primaries_named(Primaries::try_from(u32::from(screen.primaries.unwrap())).unwrap());
+                        if let Some([r, g, b, w]) = screen.chromaticities {
+                            info.primaries(r.0, r.1, g.0, g.1, b.0, b.1, w.0, w.1);
+                        }
+                        if let Some(primaries) = screen.primaries {
+                            info.primaries_named(Primaries::try_from(u32::from(primaries)).unwrap());
+                        }
                         info.tf_named(
                             TransferFunction::try_from(u32::from(screen.transfer_function.unwrap())).unwrap(),
                         );
@@ -655,6 +706,7 @@ mod tests {
             name: "DP-1".into(),
             transfer_function: Some(transfer_function),
             primaries: Some(primaries),
+            chromaticities: None,
             luminances: Some(luminances),
             target_luminance: Some(target_luminance),
             edid_peak: None,
@@ -793,6 +845,43 @@ mod tests {
         assert_eq!(
             query(screen(Gamma22, Bt2020, (100, 200, 102), (100, 200))),
             (false, None)
+        );
+    }
+
+    /// KWin 6.8 with Night Light on, as it comes from its `applyNightLight`.
+    #[test]
+    fn night_light_does_not_hide_an_hdr_screen() {
+        const RED: (i32, i32) = (708_000, 292_000);
+        const GREEN: (i32, i32) = (170_000, 797_000);
+        const BLUE: (i32, i32) = (131_000, 46_000);
+        // White with its sRGB channels at 1, 0.755 and 0.515.
+        const WARM: (i32, i32) = (358_300, 365_000);
+        let tinted = |primaries: [(i32, i32); 3], peak, reference| {
+            let [r, g, b] = primaries;
+            let mut output = screen(
+                TransferFunction::Gamma22,
+                Primaries::Bt2020,
+                (0, 410, reference),
+                (0, peak),
+            );
+            output.primaries = None;
+            output.chromaticities = Some([r, g, b, WARM]);
+            query_compositor(Some(output))
+        };
+        // 410 cd/m² and "SDR brightness" at 370, both dimmed to about 77 %.
+        let c = tinted([RED, GREEN, BLUE], 317, 286);
+        assert_eq!(c.hdr_screen(), Ok(()), "{}", c.summary());
+        assert_eq!(c.video_peak(), Some(225), "the dimming cancels out");
+        // Dimmed below SDR's peak, yet above it without the tint.
+        assert!(tinted([RED, GREEN, BLUE], 180, 171).hdr_screen().is_ok());
+        // An SDR screen with a wide gamut: KWin's 200 cd/m², then HDR at 250.
+        assert!(tinted([RED, GREEN, BLUE], 158, 158).hdr_screen().is_err());
+        assert!(tinted([RED, GREEN, BLUE], 198, 158).hdr_screen().is_ok());
+        // A bright one that isn't BT.2020.
+        assert!(
+            tinted([(680_000, 320_000), (265_000, 690_000), (150_000, 60_000)], 317, 286)
+                .hdr_screen()
+                .is_err()
         );
     }
 
