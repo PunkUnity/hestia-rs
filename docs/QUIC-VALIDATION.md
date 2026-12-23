@@ -560,6 +560,57 @@ prerecorded 320×180 video, silent audio output, and headless canvas draws.
 The production matrix still requires physical display measurements and a
 matched GameStream run.
 
+## Encoder recovery after a skipped video sequence
+The QUIC sender now requests a keyframe when the encoder's video sequence
+skips a number. This uses the same 250 ms request limit as stale video and
+the reliable WebSocket sender. The browser's existing feedback still
+handles losses that happen after a datagram leaves the sender.
+
+At roughly 100 ms simulated RTT, the paired Chromium fixture omitted one
+encoded video unit before the transport. It polled the same keyframe flag
+used by Hermes and supplied a prepared IDR when that flag was raised.
+Times below run from the omitted unit to the fixture encoder observing
+the flag. They are not display or input-to-photon timings.
+
+| QUIC sender | Trials | Gap to encoder request | Pictures decoded |
+| --- | ---: | ---: | ---: |
+| Before | 5 | 446–467 ms, median 466 ms | 90–100 |
+| With sequence detection | 3 | 32–33 ms, median 33 ms | 118, 118, 84 |
+
+In the 84-picture run, the producer queue rejected two additional video
+units. The fixture injected an IDR only for the first gap. All eight QUIC
+gap trials decoded 100 Opus packets. The WebSocket controls observed
+the first request at about 33 ms both before and after the change.
+All six ordinary baseline runs and the ordinary candidate QUIC run decoded
+120 pictures and 100 Opus packets without a queue rejection or video expiry.
+The ordinary candidate WebSocket run decoded 76 pictures and 90 Opus packets.
+Its producer queue rejected 17 video units and 10 Opus packets, and four more
+video units expired. Physical LAN and WAN game-capture validation remains open.
+
+### Consecutive sender-side video losses
+
+A second loss during the 250 ms sender cooldown remains pending. The next
+video unit after the interval allows one deferred keyframe request. This
+applies to skipped sequences and expired video units on both transports.
+
+The paired Chromium fixture omitted two units, at sequences 10 and 18,
+and returned a prepared IDR each time it observed a request. The same
+two-endpoint link measured about 101–104 ms RTT. Each row covers three runs.
+The times measure from the second omission to the producer observing the
+request.
+
+| Transport | Requests observed after the second gap before the change | With a deferred request |
+| --- | --- | --- |
+| QUIC | 320, 333, 400 ms | 160, 167, 173 ms |
+| WebSocket | 252 ms, 317 ms, one run without a second request | 150, 150, 167 ms |
+
+Some runs also had producer queue rejections. One QUIC candidate run
+observed a request only after the second omission and decoded 76 pictures
+and 80 Opus packets. The producer reported 19 video and 20 Opus queue
+rejections in that run. These measurements describe the sender's recovery
+signal under a controlled loss. Decoder and presentation performance with
+live capture remains to be measured.
+
 ## Browser playback over WebSocket
 
 The released `@moq/web-transport-ws` 0.3.0 polyfill implements reliable
