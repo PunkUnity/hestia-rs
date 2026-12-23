@@ -11,13 +11,15 @@ export function drawVideoFrame(surface, frame) {
 
 // Keep only the latest due picture. Both main-thread and worker playout
 // use the same queue and report the same draw measurements.
-export function createRealtimeVideo(draw, nowMs) {
+export function createRealtimeVideo(draw, nowMs, monotonicMs = () => performance.now()) {
     const pending = [];
     const delays = [];
     let dropped = 0;
     let drawn = 0;
     let peakPending = 0;
     let firstDrawMs;
+    let lastDrawCompletedMs;
+    let longestDrawGapMs = 0;
 
     return {
         enqueue(frame) {
@@ -42,6 +44,13 @@ export function createRealtimeVideo(draw, nowMs) {
             try {
                 draw(ready);
                 const drawnAt = nowMs();
+                // The playout clock can be resampled. Measure gaps on the
+                // renderer's monotonic clock instead.
+                const completedAt = monotonicMs();
+                if (lastDrawCompletedMs !== undefined) {
+                    longestDrawGapMs = Math.max(longestDrawGapMs, completedAt - lastDrawCompletedMs);
+                }
+                lastDrawCompletedMs = completedAt;
                 firstDrawMs ??= drawnAt;
                 delays.push(drawnAt - ready.timestamp / 1000);
                 drawn++;
@@ -57,6 +66,7 @@ export function createRealtimeVideo(draw, nowMs) {
                 videoDropped: dropped,
                 peakVideoPending: peakPending,
                 firstVideoDrawMs: firstDrawMs,
+                videoDrawGapMaxMs: drawn > 1 ? longestDrawGapMs : null,
                 videoDrawDelayP95Ms: delays[Math.ceil(delays.length * 0.95) - 1]
             };
         },

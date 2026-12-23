@@ -8,6 +8,10 @@ export class AudioFrameQueue {
     missed = 0;
     trimmedFrames = 0;
     playedFrames = 0;
+    lastPlayedEndFrame;
+    gapCount = 0;
+    gapFrames = 0;
+    longestGapFrames = 0;
     peakPending = 0;
     onsetFrame;
 
@@ -49,6 +53,13 @@ export class AudioFrameQueue {
                         }
                     }
                 }
+                if (this.lastPlayedEndFrame !== undefined && start > this.lastPlayedEndFrame) {
+                    const gap = start - this.lastPlayedEndFrame;
+                    this.gapCount++;
+                    this.gapFrames += gap;
+                    this.longestGapFrames = Math.max(this.longestGapFrames, gap);
+                }
+                this.lastPlayedEndFrame = stop;
                 this.playedFrames += stop - start;
                 cursor = stop;
             }
@@ -66,6 +77,9 @@ export class AudioFrameQueue {
             audioMissed: this.missed,
             audioTrimmedFrames: this.trimmedFrames,
             audioPlayedFrames: this.playedFrames,
+            audioGapCount: this.gapCount,
+            audioGapFrames: this.gapFrames,
+            audioGapMaxFrames: this.longestGapFrames,
             audioPeakPending: this.peakPending,
             onsetFrame: this.onsetFrame ?? null,
         };

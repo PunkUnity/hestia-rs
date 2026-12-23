@@ -4,6 +4,7 @@ import { drawVideoFrame } from "./realtime-video.mjs";
 import { createWorkerPlayout } from "./worker-playout.mjs";
 
 const SAMPLE_RATE = 48_000;
+const MAX_PENDING_OPUS_PACKETS = 32;
 // A legal Opus packet cannot span more than 120 ms.
 const MAX_OPUS_PACKET_MS = 120;
 // Raw stereo GameStream Opus carries no container pre-skip or gain.
@@ -33,6 +34,7 @@ export async function createPairedPlayout(canvas, videoWorker, audioWorklet) {
     let video;
     let audio;
     let audioError;
+    const submittedAudioTimes = [];
     let audioDecoded = 0;
     let audioDecodeDrops = 0;
     let audioExpiredBeforeDecode = 0;
@@ -44,12 +46,16 @@ export async function createPairedPlayout(canvas, videoWorker, audioWorklet) {
             error: error => { audioError = error; },
             output: data => {
                 try {
+                    // WebCodecs can return a continuous PCM timeline across
+                    // missing input packets. Use the submitted source time.
+                    const timestampUs = submittedAudioTimes.shift();
+                    if (timestampUs === undefined) throw new Error("unexpected Opus decoder output");
                     const channels = Array.from({ length: data.numberOfChannels }, (_, planeIndex) => {
                         const samples = new Float32Array(data.numberOfFrames);
                         data.copyTo(samples, { planeIndex, format: "f32-planar" });
                         return samples;
                     });
-                    realtime.audio(data.timestamp, ...channels);
+                    realtime.audio(timestampUs, ...channels);
                     audioDecoded++;
                 } catch (error) {
                     audioError = error;
@@ -100,16 +106,18 @@ export async function createPairedPlayout(canvas, videoWorker, audioWorklet) {
                 audioExpiredBeforeDecode++;
                 return;
             }
-            if (audio.decodeQueueSize >= 32) {
+            if (submittedAudioTimes.length >= MAX_PENDING_OPUS_PACKETS) {
                 audioDecodeDrops++;
                 return;
             }
             audio.decode(new EncodedAudioChunk({ type: "key", timestamp: timestampUs, data: payload }));
+            submittedAudioTimes.push(timestampUs);
             peakAudioDecodeQueue = Math.max(peakAudioDecodeQueue, audio.decodeQueueSize);
         },
         async finish() {
             await audio.flush();
             if (audioError) throw audioError;
+            if (submittedAudioTimes.length !== 0) throw new Error("Opus decoder returned incomplete audio");
             const result = await video?.finish();
             const decode = worker ? result?.media : result;
             const videoDecode = decode && {

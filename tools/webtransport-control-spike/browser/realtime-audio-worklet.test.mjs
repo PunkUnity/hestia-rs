@@ -20,6 +20,9 @@ test("renders both channels across quantum boundaries and keeps gaps silent", ()
         audioMissed: 0,
         audioTrimmedFrames: 0,
         audioPlayedFrames: 4,
+        audioGapCount: 1,
+        audioGapFrames: 2,
+        audioGapMaxFrames: 2,
         audioPeakPending: 2,
         onsetFrame: 2,
     });
@@ -37,6 +40,9 @@ test("drops fully late audio and trims a partial block to the live timeline", ()
         audioMissed: 1,
         audioTrimmedFrames: 2,
         audioPlayedFrames: 2,
+        audioGapCount: 0,
+        audioGapFrames: 0,
+        audioGapMaxFrames: 0,
         audioPeakPending: 2,
         onsetFrame: 5,
     });
@@ -57,4 +63,19 @@ test("preserves an earlier block when timestamps overlap and bounds the queue", 
     assert.equal(queue.add(138, planar([2], [-2])), false);
     assert.equal(queue.stats().audioMissed, 1);
     assert.equal(queue.stats().audioPeakPending, 128);
+});
+
+test("counts uncovered frames between blocks and excludes startup and tail", () => {
+    const queue = new AudioFrameQueue();
+    queue.add(3, planar([0], [0]));
+    queue.add(6, planar([0], [0]));
+    queue.add(12, planar([0, 0], [0, 0]));
+    for (let frame = 0; frame < 20; frame += 4) queue.render(frame, silent(4));
+
+    const stats = queue.stats();
+    assert.equal(stats.audioPlayedFrames, 4);
+    assert.equal(stats.audioGapCount, 2);
+    assert.equal(stats.audioGapFrames, 7);
+    assert.equal(stats.audioGapMaxFrames, 5);
+    assert.equal(stats.onsetFrame, null);
 });
