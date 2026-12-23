@@ -71,11 +71,15 @@ async fn only_the_launch_owner_can_claim_live_media() -> Result<()> {
         assert!(probe(&control).await?);
 
         let owner_session = connect(client, label.clone()).await?;
+        // The encoder can produce audio while the claim is still pending.
+        source.try_opus(0, 0, [9])?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(attach_media_with_video_repair(&owner_session, ticket).await?);
         assert!(!attach_media(&control, ticket).await?);
-        source.try_opus(0, 5_000, [1, 2, 3])?;
+        source.try_opus(1, 5_000, [1, 2, 3])?;
         let payload = owner_session.recv_datagram().await?;
-        assert_eq!(parse_opus_datagram(&payload)?, (0, 5_000, &[1, 2, 3][..]));
+        assert_eq!(parse_opus_datagram(&payload)?, (1, 5_000, &[1, 2, 3][..]));
+        assert_eq!(source.expired_opus_units(), 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), foreign_session.recv_datagram())
                 .await
@@ -128,7 +132,7 @@ async fn only_the_launch_owner_can_claim_live_media() -> Result<()> {
         let _closed = tokio::time::timeout(Duration::from_secs(1), owner_session.closed()).await?;
         assert_eq!(input.poll(), Some(GamepadEvent::Ended));
         assert_eq!(input.poll(), None);
-        assert!(source.try_opus(1, 10_000, [4]).is_err());
+        assert!(source.try_opus(2, 10_000, [4]).is_err());
         assert!(!probe(&control).await?);
         assert!(probe(&foreign_session).await?);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())

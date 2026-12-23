@@ -283,6 +283,22 @@ runs. The clip's fixed keyframe cadence and the observed receive variation
 limit comparisons of video timing. These measurements describe headless
 decoder input. Audible gap and A/V sync still need device playback tests.
 
+#### Live WebTransport Opus queue deadline
+
+The native and browser QUIC senders give live Opus packets 60 ms from
+host enqueue to transport admission. If a packet waits past that
+deadline, the sender drops it and continues with the next packet. The
+limit covers the host application queue and transport admission.
+The receiver handles gaps through its existing Opus playout path.
+
+The paired attachment test queued an Opus packet before the media claim,
+aged it for 100 ms, then submitted a new packet. The receiver got the
+fresh packet and the host counted one expiry. A blocked-send test
+also verified that admission waiting ends at the deadline. A paced
+Chromium replay decoded all 120 pictures and 400 Opus packets with
+zero host Opus expiries. Its playout reported 242 audio scheduling
+misses. Audible continuity and end-to-end timing remain open.
+
 #### Opt-in video in the native CLI
 
 The regular `hestia stream` command can request a paired H.264 SDR
