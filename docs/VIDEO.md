@@ -156,6 +156,11 @@ A host whose own screen isn't in HDR mode sends SDR in the 10-bit stream and
 says so. That video is drawn in the window with the stream's own colours, with
 no HDR surface or tone map, and a notice says the host is sending SDR.
 
+The statistics overlay says which of these a 10-bit stream gets: `HDR` (handed to
+the compositor as HDR), `HDR shown as SDR` or `10-bit SDR`. The stream report
+counts the pictures of each and notes when it changes. The overlay says nothing
+while 10-bit video is converted on the CPU, or on Android.
+
 ### VA-API (Linux)
 
 `hestia-media`'s `vaapi` module, built with the `vaapi` feature (on by

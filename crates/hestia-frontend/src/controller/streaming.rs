@@ -24,7 +24,7 @@ use crate::controller_mouse::{self, ControllerMouse};
 use crate::gamepad::{MAX_CONTROLLERS, ShortcutState};
 use crate::input::{PointerPhase, RawPointer};
 use crate::pad_menu::{self, PadMenu};
-use crate::presentation::{Presentation, UiPresenter};
+use crate::presentation::{Presentation, TenBitShown, UiPresenter};
 use crate::stream_input::{self, GestureAction, Held, ImeEvent, Picture, StreamInput, VideoRect};
 use crate::ui::{Screen, View};
 use crate::video_backend::StreamVideo;
@@ -515,6 +515,8 @@ struct Listener {
     diagnosis: Mutex<diagnosis::DiagnosisTracker>,
     report: SharedReport,
     present: Arc<Presentation>,
+    /// How 10-bit pictures were shown a second ago.
+    ten_bit_shown: Mutex<Option<TenBitShown>>,
     target_fps: u32,
     spikes: Mutex<SpikeHistory>,
     host_id: String,
@@ -727,8 +729,20 @@ impl Listener {
         Some((sample, verdict))
     }
 
+    /// Logs when 10-bit pictures start to be shown another way.
+    fn watch_ten_bit(&self) {
+        let now = self.present.gpu.ten_bit.latest();
+        let before = std::mem::replace(&mut *self.ten_bit_shown.lock().unwrap_or_else(|p| p.into_inner()), now);
+        if now != before {
+            let shown = now.map_or("10-bit video converted on the CPU", TenBitShown::label);
+            let message = format!("picture on this client: {shown}");
+            info!("{message}");
+            report::lock(&self.report).event(message);
+        }
+    }
+
     fn stats_line(&self, s: &StatsSample, verdict: &diagnosis::Diagnosis) -> String {
-        let mut line = format_stats(&self.label, s, self.stats_layout);
+        let mut line = format_stats(&self.label, self.present.gpu.ten_bit.latest(), s, self.stats_layout);
         let mut spikes = self.spikes.lock().unwrap_or_else(|p| p.into_inner());
         spikes.record(verdict.bottleneck);
         if verdict.bottleneck != Bottleneck::None {
@@ -741,7 +755,7 @@ impl Listener {
     }
 }
 
-fn format_stats(label: &str, sample: &StatsSample, layout: StatsLayout) -> String {
+fn format_stats(label: &str, ten_bit: Option<TenBitShown>, sample: &StatsSample, layout: StatsLayout) -> String {
     let rates = match sample.direct_release_fps {
         Some(fps) => format!("{:.0} in / {fps:.0} released fps", sample.fps),
         None => format!("{:.0} fps", sample.decoded_fps.unwrap_or(sample.fps)),
@@ -754,6 +768,7 @@ fn format_stats(label: &str, sample: &StatsSample, layout: StatsLayout) -> Strin
     };
     let metrics = [
         Some(label.to_owned()),
+        ten_bit.map(|shown| shown.label().to_owned()),
         Some(rates),
         Some(mbps),
         Some(format!("RTT {} ms", sample.rtt_ms)),
@@ -780,6 +795,7 @@ impl SessionListener for Listener {
                     self.request_provenance(stats.rtt_ms);
                 }
                 self.watch_radio();
+                self.watch_ten_bit();
                 if let Some((sample, verdict)) = self.sample(stats) {
                     // Frames arrive, none decode: say so on the picture even
                     // with statistics hidden (it says "Waiting for video").
@@ -1043,6 +1059,7 @@ impl Controller {
             report: session_report.clone(),
             present: present.clone(),
             target_fps: config.fps,
+            ten_bit_shown: Mutex::new(None),
             spikes: Mutex::new(SpikeHistory::default()),
             host_id: host_id.clone(),
             hermes,
@@ -1486,6 +1503,12 @@ impl Controller {
                     // What the HDR video path found here: 10-bit is offered
                     // only with HDR on, a 10-bit decoder and an HDR screen.
                     let section = "HDR on this client";
+                    let ten_bit = &present.gpu.ten_bit;
+                    if TenBitShown::ALL.iter().any(|&shown| ten_bit.count(shown) > 0) {
+                        for shown in TenBitShown::ALL {
+                            r.field(section, &format!("pictures: {}", shown.label()), ten_bit.count(shown));
+                        }
+                    }
                     r.field(
                         section,
                         "compositor",
@@ -2585,6 +2608,21 @@ mod tests {
             ..Default::default()
         });
         assert!(super::types_ascii_as_keys(&snapshot));
+    }
+
+    #[test]
+    fn statistics_say_how_ten_bit_video_is_shown() {
+        let sample = StatsSample::default();
+        let line = |shown| super::format_stats("1920×1080 Hevc", shown, &sample, StatsLayout::Vertical);
+        assert_eq!(line(None).lines().nth(1), Some("0 fps"));
+        for (shown, text) in [
+            (TenBitShown::Hdr, "HDR"),
+            (TenBitShown::ToneMapped, "HDR shown as SDR"),
+            (TenBitShown::Sdr, "10-bit SDR"),
+        ] {
+            let line = line(Some(shown));
+            assert_eq!(line.lines().take(2).collect::<Vec<_>>(), ["1920×1080 Hevc", text]);
+        }
     }
 
     #[test]

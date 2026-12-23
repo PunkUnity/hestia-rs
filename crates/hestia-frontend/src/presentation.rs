@@ -9,7 +9,7 @@
 //! while the window renders. [`GpuWindow`] tells that renderer which stream
 //! is active.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -33,10 +33,75 @@ pub struct GpuVideoStats {
     pub receive_to_draw: LatencyHistogram,
     pub recovery: RecoveryLatency,
     pub loss_to_draw: RecoveryLatency,
+    /// How the window showed 10-bit pictures (Linux).
+    pub ten_bit: TenBitStats,
     /// When drawn pictures reached the screen, when the window can tell.
     pub glass: GlassStats,
     #[cfg(target_os = "android")]
     pub(crate) pip: PipDraw,
+}
+
+/// How a 10-bit picture was shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TenBitShown {
+    /// Handed to the compositor as HDR.
+    Hdr,
+    /// HDR video converted to SDR, because the window or the screen is SDR.
+    ToneMapped,
+    /// The host sent SDR in a 10-bit stream.
+    Sdr,
+}
+
+impl TenBitShown {
+    pub const ALL: [Self; 3] = [Self::Hdr, Self::ToneMapped, Self::Sdr];
+
+    /// `sdr`: the host sent it as SDR. `as_hdr`: it went to an HDR surface.
+    pub fn new(sdr: bool, as_hdr: bool) -> Self {
+        match (as_hdr, sdr) {
+            (true, _) => Self::Hdr,
+            (false, true) => Self::Sdr,
+            (false, false) => Self::ToneMapped,
+        }
+    }
+
+    /// For the statistics overlay.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hdr => "HDR",
+            Self::ToneMapped => "HDR shown as SDR",
+            Self::Sdr => "10-bit SDR",
+        }
+    }
+}
+
+/// Counts of drawn 10-bit pictures by how they were shown, and the latest.
+#[derive(Default)]
+pub struct TenBitStats {
+    counts: [AtomicU64; 3],
+    /// Index into [`TenBitShown::ALL`] plus one; 0 before the first picture
+    /// and after one converted on the CPU.
+    latest: AtomicU8,
+}
+
+impl TenBitStats {
+    pub fn record(&self, shown: TenBitShown) {
+        self.counts[shown as usize].fetch_add(1, Ordering::Relaxed);
+        self.latest.store(shown as u8 + 1, Ordering::Relaxed);
+    }
+
+    /// The window got a picture converted on the CPU instead.
+    pub fn left_gpu(&self) {
+        self.latest.store(0, Ordering::Relaxed);
+    }
+
+    pub fn latest(&self) -> Option<TenBitShown> {
+        let index = usize::from(self.latest.load(Ordering::Relaxed)).checked_sub(1)?;
+        TenBitShown::ALL.get(index).copied()
+    }
+
+    pub fn count(&self, shown: TenBitShown) -> u64 {
+        self.counts[shown as usize].load(Ordering::Relaxed)
+    }
 }
 
 /// When drawn pictures reached the screen, by the compositor's own clock
@@ -368,6 +433,7 @@ impl FramePresenter for UiPresenter {
                 return;
             }
             ui.show_video_frame(&frame);
+            presentation.gpu.ten_bit.left_gpu();
             let delivered_at = Instant::now();
             presentation.recovery.record(frame.idr_requested_at, delivered_at);
             presentation
@@ -402,6 +468,29 @@ mod tests {
             sequence,
             refresh_ns,
         }
+    }
+
+    #[test]
+    fn ten_bit_pictures_are_counted_by_how_they_were_shown() {
+        let stats = TenBitStats::default();
+        assert_eq!(stats.latest(), None);
+        for shown in [
+            TenBitShown::Sdr,
+            TenBitShown::Hdr,
+            TenBitShown::Hdr,
+            TenBitShown::ToneMapped,
+        ] {
+            stats.record(shown);
+            assert_eq!(stats.latest(), Some(shown));
+        }
+        assert_eq!(TenBitShown::ALL.map(|shown| stats.count(shown)), [2, 1, 1]);
+        stats.left_gpu();
+        assert_eq!(stats.latest(), None);
+        assert_eq!(stats.count(TenBitShown::Hdr), 2);
+
+        assert_eq!(TenBitShown::new(false, true), TenBitShown::Hdr);
+        assert_eq!(TenBitShown::new(false, false), TenBitShown::ToneMapped);
+        assert_eq!(TenBitShown::new(true, false), TenBitShown::Sdr);
     }
 
     #[test]

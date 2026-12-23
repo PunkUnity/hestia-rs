@@ -32,7 +32,7 @@ use hestia_frontend::gl_yuv::YuvPass;
 use hestia_frontend::gl_yuv::{Nv12Images, P010Planes, VideoScale};
 use hestia_frontend::presentation::GpuWindow;
 #[cfg(target_os = "linux")]
-use hestia_frontend::presentation::Presentation;
+use hestia_frontend::presentation::{Presentation, TenBitShown};
 #[cfg(target_os = "linux")]
 use hestia_media::native_picture::DmabufPicture;
 use hestia_media::native_picture::NativePicture;
@@ -72,6 +72,17 @@ fn tone_map_peak(sdr: bool, metadata: Option<HdrStaticMetadata>) -> Option<f32> 
 /// whether it was reallocated. The error says whether only DMA-BUF import
 /// failed (the rest of the GPU path still works).
 type Drawn = Result<((u32, u32), (u32, bool)), (String, bool)>;
+
+/// How a drawn picture was shown, for the statistics; `None` for 8-bit ones.
+#[cfg(target_os = "linux")]
+fn ten_bit_shown(frame: &DecodedFrame, on_hdr_layer: bool) -> Option<TenBitShown> {
+    let sdr = match &frame.buffer {
+        FrameBuffer::Native(NativePicture::Dmabuf(picture)) if picture.ten_bit => picture.sdr,
+        FrameBuffer::Native(NativePicture::P010(picture)) => picture.sdr,
+        _ => return None,
+    };
+    Some(TenBitShown::new(sdr, on_hdr_layer))
+}
 
 /// The part of a decoder's buffer the picture covers, in texture
 /// coordinates (1088 coded rows for 1080 shown).
@@ -563,6 +574,10 @@ impl Renderer {
                 stats.ready_to_draw.record(now.duration_since(frame.decoded_at));
                 stats.receive_to_draw.record(now.duration_since(frame.received_at));
                 stats.record_draw(frame.idr_requested_at, frame.loss_detected_at, now);
+                #[cfg(target_os = "linux")]
+                if let Some(shown) = ten_bit_shown(&frame, texture == HDR_SHOWN) {
+                    stats.ten_bit.record(shown);
+                }
                 #[cfg(target_os = "linux")]
                 if texture == HDR_SHOWN {
                     // Shown already: the window's next commit doesn't carry
