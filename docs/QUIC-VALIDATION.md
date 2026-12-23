@@ -1145,3 +1145,24 @@ physical display and audio timing remain unmeasured.
 With the private null sink unavailable, Firefox's AudioContext stayed
 suspended. The bounded startup returned an actionable playout error and
 the same WSS run still reported 120 H.264 units and 399 Opus packets.
+
+Two further Firefox QUIC pairs compared the main-thread canvas and the
+dedicated video worker with the same replay. The worker drew 26 and 56
+frames across its runs. The main thread drew 46 and 17. The shared runner
+was throttled in 107–123 cgroup periods per sample, and sender rejections
+varied across runs. The worker samples establish compatibility with
+Firefox's OffscreenCanvas path.
+
+#### Browser setup and media offer lifetime
+
+Hermes gives a browser 10 seconds to claim a one-use media offer. A
+headless Firefox run with the audio backend unavailable spent 5,315 ms
+between receiving the offer and attaching over WSS. Preparing Web Audio and
+the decoder before launch reduced that window to 123 ms. The same initial
+audio setup still took 5,231 ms and returned a playout error before
+launch. Both runs received all 120 video units. The patched run received
+397 of 400 Opus packets.
+
+`playout_init_ms` and `offer_response_to_attach_ms` report those two
+intervals on the browser clock. This loopback test measured how much of
+the offer lifetime the waiting browser consumed.
