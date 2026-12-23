@@ -500,6 +500,25 @@ The delayed per-run p95 ranged from 57.49 to 134.77 ms idle and from
 in the single-process fixture. The measurements end at the host
 controller queue and leave hardware and internet path timing open.
 
+#### Controller timing on an overloaded downlink
+
+A further three paired comparisons used 50 ms of delay each way, a
+12 Mbps host downlink, and a 40 ms relay queue limit. Both controllers
+received the same synthetic load of about 23 Mbps of video plus Opus,
+while the host polled controller states every 4 ms.
+
+| Quinn controller | Complete video units | Opus datagrams | Relay drops | Median per-run p50 input | Median per-run p95 input |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CUBIC | 11, 10, 9 | 115, 100, 95 | 270, 283, 288 | 55.15 ms | 106.53 ms |
+| BBR | 7, 7, 9 | 107, 123, 118 | 911, 1,045, 1,322 | 57.23 ms | 71.91 ms |
+
+All 720 controller states in the capped runs arrived in order. The
+per-run p95 ranged from 57.29 to 122.40 ms for CUBIC and 60.20 to
+378.57 ms for BBR. Both controllers delivered few complete video units
+under this offered load. The fixture uses synthetic media and an
+isolated relay. The available measurements leave the production
+congestion controller selection open.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and

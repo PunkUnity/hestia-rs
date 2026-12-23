@@ -76,6 +76,16 @@ impl BrowserListener {
         certificate: CertificateDer<'static>,
         private_key: PrivateKeyDer<'static>,
     ) -> Result<Self> {
+        Self::bind_with_transport(local, certificate, private_key, quinn::TransportConfig::default())
+    }
+
+    /// Bind with caller-supplied QUIC transport settings.
+    pub fn bind_with_transport(
+        local: SocketAddr,
+        certificate: CertificateDer<'static>,
+        private_key: PrivateKeyDer<'static>,
+        transport: quinn::TransportConfig,
+    ) -> Result<Self> {
         let certificate_hash = digest(&SHA256, certificate.as_ref()).as_ref().try_into()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -84,7 +94,8 @@ impl BrowserListener {
             .with_single_cert(vec![certificate], private_key)?;
         tls.alpn_protocols = vec![ALPN.as_bytes().to_vec()];
         tls.send_tls13_tickets = 0;
-        let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        config.transport_config(Arc::new(transport));
         Ok(Self {
             endpoint: bind_endpoint(local, config)?,
             certificate_hash,
