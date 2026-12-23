@@ -64,6 +64,8 @@ pub struct DmabufPicture {
     /// The same for every picture decoded into the same buffer, so a
     /// renderer can keep its imports.
     pub buffer_id: u64,
+    /// P010 (16-bit samples, 10 used) instead of NV12.
+    pub ten_bit: bool,
     /// Keeps the memory out of the decoder's reach while the picture lives.
     _owner: Arc<dyn std::any::Any + Send + Sync>,
 }
@@ -86,6 +88,7 @@ impl DmabufPicture {
             height,
             colorimetry,
             buffer_id,
+            ten_bit: false,
             _owner: owner,
         }
     }
@@ -387,6 +390,9 @@ pub struct GpuRendererStatus {
     /// The renderer draws [`P010Picture`]s (Linux).
     #[cfg(target_os = "linux")]
     ten_bit: AtomicBool,
+    /// The renderer draws 10-bit [`DmabufPicture`]s too (Linux).
+    #[cfg(target_os = "linux")]
+    ten_bit_dmabuf: AtomicBool,
 }
 
 impl GpuRendererStatus {
@@ -406,6 +412,22 @@ impl GpuRendererStatus {
     #[cfg(target_os = "linux")]
     pub fn set_ten_bit(&self, draws: bool) {
         self.ten_bit.store(draws, Ordering::Release);
+    }
+
+    /// The renderer draws 10-bit [`DmabufPicture`]s (P010 planes imported
+    /// as `R16` and `GR1616`), with no copy.
+    #[cfg(target_os = "linux")]
+    pub fn set_ten_bit_dmabuf(&self, draws: bool) {
+        self.ten_bit_dmabuf.store(draws, Ordering::Release);
+    }
+
+    /// Importing a 10-bit DMA-BUF failed: decoders read 10-bit pictures back
+    /// instead. 8-bit ones stay zero-copy.
+    #[cfg(target_os = "linux")]
+    pub fn ten_bit_dmabuf_failed(&self, why: String) {
+        if self.ten_bit_dmabuf.swap(false, Ordering::AcqRel) {
+            log::warn!("10-bit DMA-BUF video import failed, 10-bit pictures are copied instead: {why}");
+        }
     }
 
     /// The renderer can draw [`DmabufPicture`]s from buffers on its GPU
@@ -592,6 +614,12 @@ impl GpuOutput {
     #[cfg(target_os = "linux")]
     pub fn ten_bit(&self) -> bool {
         self.available() && self.renderer.ten_bit.load(Ordering::Acquire)
+    }
+
+    /// The renderer draws 10-bit [`DmabufPicture`]s now: no copy.
+    #[cfg(target_os = "linux")]
+    pub fn ten_bit_dmabuf(&self) -> bool {
+        self.dmabuf() && self.ten_bit() && self.renderer.ten_bit_dmabuf.load(Ordering::Acquire)
     }
 
     /// The renderer's GPU, as a DRM render node, when it knows it.

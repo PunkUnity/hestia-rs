@@ -226,8 +226,8 @@ The native paired probe's `--failover` mode uses one H.264 decoder and one
 stereo Opus decoder. It prefers WebTransport after the first complete
 keyframe. After 250 ms without mirror video, it requests a GameStream
 keyframe if the current GameStream picture is predictive. The next
-complete GameStream keyframe switches both tracks. WebTransport can recover
-in the background while the decoder keeps using GameStream.
+complete GameStream keyframe switched both tracks in the initial replays.
+WebTransport can recover in the background after GameStream takes over.
 
 The replay repeated each profile twice using the same two-second 320×180
 clip, 60 fps H.264, and five-millisecond Opus packets. The relay interrupted
@@ -278,6 +278,36 @@ The receiver scheduled a request immediately when fallback began, and the
 replay reached its next scheduled keyframe roughly 250 ms later. This
 breakdown gives the live-encoder fixture separate measurements for the
 fallback decision and the subsequent keyframe wait.
+
+The full Hermes fixture passed its live H.264 and Opus handoff check with
+audio gated on the video keyframe. The test confirmed that the relay
+interrupted and restored QUIC traffic, with both tracks decoding through
+GameStream after the switch.
+[Live Hermes host job](https://github.com/Open-Pantheon/Hermes/actions/runs/50631116020/job/156230027598)
+
+#### Native audio during video recovery
+
+After video fallback begins, the probe can switch audio on the next
+GameStream Opus packet if the mirror has been silent for at least 120 ms.
+Healthy mirror audio can continue during the video recovery. An early audio
+switch resets Opus state once and keeps that track on GameStream.
+
+Two alternating runs per variant on each profile used the same prerecorded
+clip. The loopback relay cut QUIC for 1.2 seconds. The shaped link cut QUIC
+for 350 ms at 102.7 ms median measured RTT.
+
+| Profile | Median Opus submission gap when audio waited for video | Median Opus submission gap with early audio fallback | Median lead of GameStream audio over its next video keyframe submission |
+| --- | ---: | ---: | ---: |
+| Loopback | 521 ms | 218 ms | 315 ms |
+| Shaped link | 652 ms | 256 ms | 275 ms |
+
+All eight runs recorded zero decode errors or video backlog drops. The
+loopback video gaps were 509–530 ms in the first variant and 537–612 ms
+with early audio fallback. One early-audio run received 18 WebTransport
+pictures before the switch, compared with 30–31 in the other loopback
+runs. The clip's fixed keyframe cadence and the observed receive variation
+limit comparisons of video timing. These measurements describe headless
+decoder input. Audible gap and A/V sync still need device playback tests.
 
 ### Browser delivery on a shaped 1080p60 link
 

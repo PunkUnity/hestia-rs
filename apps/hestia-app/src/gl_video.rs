@@ -23,12 +23,16 @@ use std::time::Instant;
 
 #[cfg(target_os = "linux")]
 use hestia_frontend::gl_dmabuf::{DmabufImporter, DmabufReadFence};
+#[cfg(target_os = "linux")]
+use hestia_frontend::gl_hdr::TenBitPicture;
 use hestia_frontend::gl_yuv::YuvPass;
 #[cfg(target_os = "linux")]
 use hestia_frontend::gl_yuv::{Nv12Images, P010Planes, VideoScale};
 use hestia_frontend::presentation::GpuWindow;
 #[cfg(target_os = "linux")]
 use hestia_frontend::presentation::Presentation;
+#[cfg(target_os = "linux")]
+use hestia_media::native_picture::DmabufPicture;
 use hestia_media::native_picture::NativePicture;
 use hestia_media::{DecodedFrame, FrameBuffer};
 use log::{info, warn};
@@ -49,6 +53,16 @@ const HDR10_PEAK_NITS: f32 = 1000.0;
 /// whether it was reallocated. The error says whether only DMA-BUF import
 /// failed (the rest of the GPU path still works).
 type Drawn = Result<((u32, u32), (u32, bool)), (String, bool)>;
+
+/// The part of a decoder's buffer the picture covers, in texture
+/// coordinates (1088 coded rows for 1080 shown).
+#[cfg(target_os = "linux")]
+fn coded_scale(picture: &DmabufPicture) -> [f32; 2] {
+    [
+        picture.width as f32 / picture.coded_width.max(1) as f32,
+        picture.height as f32 / picture.coded_height.max(1) as f32,
+    ]
+}
 
 /// The "texture" of a picture shown on the HDR layer instead of in the
 /// window: there is nothing for the stream view to show.
@@ -77,6 +91,10 @@ struct Renderer {
     /// 10-bit pictures shown as HDR below the window (Linux).
     #[cfg(target_os = "linux")]
     hdr: HdrVideo,
+    /// The read fence of a DMA-BUF picture just shown on the HDR layer (made
+    /// in the layer's own context).
+    #[cfg(target_os = "linux")]
+    hdr_fence: Option<DmabufReadFence>,
 }
 
 /// Whether 10-bit pictures go to an HDR surface below the window or are
@@ -162,6 +180,10 @@ impl Renderer {
                     self.gpu.status.set_ten_bit_window(found);
                     // 10-bit (HDR10) pictures, shown tone-mapped to SDR.
                     self.gpu.status.set_ten_bit(pass.draws_ten_bit());
+                    // ... and straight from decoders' DMA-BUFs, with no copy.
+                    self.gpu
+                        .status
+                        .set_ten_bit_dmabuf(pass.draws_ten_bit() && self.dmabuf.is_some());
                     hestia_media::wayland_colour::check_in_background();
                 }
                 #[cfg(target_os = "linux")]
@@ -199,6 +221,13 @@ impl Renderer {
     /// Converts the frame's picture into the pass's target texture; `None`
     /// when it isn't one the pass draws.
     fn draw(&mut self, frame: &DecodedFrame) -> Option<Drawn> {
+        self.pass.as_ref()?;
+        #[cfg(target_os = "linux")]
+        if let FrameBuffer::Native(NativePicture::Dmabuf(picture)) = &frame.buffer
+            && picture.ten_bit
+        {
+            return self.draw_ten_bit_dmabuf(picture);
+        }
         let pass = self.pass.as_mut()?;
         match &frame.buffer {
             FrameBuffer::Native(NativePicture::Planar(picture)) => {
@@ -224,10 +253,7 @@ impl Renderer {
                         images: imported.images,
                         width: size.0,
                         height: size.1,
-                        scale: [
-                            size.0 as f32 / picture.coded_width.max(1) as f32,
-                            size.1 as f32 / picture.coded_height.max(1) as f32,
-                        ],
+                        scale: coded_scale(picture),
                         matrix,
                         offset,
                     })
@@ -252,9 +278,9 @@ impl Renderer {
                 if let Some(generation) = generation
                     && self.hdr.wanted(generation)
                 {
-                    match self.show_hdr(generation, &planes) {
+                    match self.show_hdr(generation, TenBitPicture::Planes(&planes), None) {
                         // Nothing for the window to show: see `HDR_SHOWN`.
-                        Ok(()) => {
+                        Ok(_) => {
                             if let Some(presentation) = self.gpu.active() {
                                 presentation.gpu.planar_upload.record(started.elapsed());
                             }
@@ -292,9 +318,15 @@ impl Renderer {
     }
 
     /// Shows a 10-bit picture on the HDR layer below the window, making the
-    /// layer for the stream first.
+    /// layer for the stream first. With an `importer` (a DMA-BUF picture),
+    /// returns the picture's read fence, made in the layer's context.
     #[cfg(target_os = "linux")]
-    fn show_hdr(&mut self, generation: u64, planes: &P010Planes<'_>) -> Result<(), String> {
+    fn show_hdr(
+        &mut self,
+        generation: u64,
+        picture: TenBitPicture<'_>,
+        importer: Option<&DmabufImporter>,
+    ) -> Result<Option<DmabufReadFence>, String> {
         let ui = self.weak.upgrade().ok_or("the window is gone")?;
         let window = ui.window();
         if self.hdr.layer.as_ref().is_none_or(|(g, _)| *g != generation) {
@@ -304,13 +336,81 @@ impl Renderer {
         let (_, layer) = self.hdr.layer.as_mut().ok_or("no HDR layer")?;
         let size = window.size();
         let scale = VideoScale::from_setting(ui.get_stream_video_scale());
-        layer.show(planes, (size.width, size.height), window.scale_factor(), scale)?;
+        let fence = layer.show(picture, (size.width, size.height), window.scale_factor(), scale, || {
+            importer.map(DmabufImporter::read_fence)
+        })?;
+        let fence = fence.transpose()?;
         if !ui.get_stream_hdr_video() {
             // The window goes clear over the video; its old picture goes.
             self.clear_image();
             ui.set_stream_hdr_video(true);
         }
-        Ok(())
+        Ok(fence)
+    }
+
+    /// Draws a 10-bit picture straight from the decoder's DMA-BUF: on the
+    /// HDR layer, or tone-mapped into the window. If importing it fails, 10-bit
+    /// pictures are read back from then on (8-bit ones stay zero-copy) and this
+    /// one is dropped.
+    #[cfg(target_os = "linux")]
+    fn draw_ten_bit_dmabuf(&mut self, picture: &DmabufPicture) -> Option<Drawn> {
+        // Out of `self` while its images are in use.
+        let Some(importer) = self.dmabuf.take() else {
+            return Some(Err(("no DMA-BUF importer".into(), true)));
+        };
+        let drawn = self.draw_ten_bit_images(&importer, picture);
+        self.dmabuf = Some(importer);
+        drawn
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draw_ten_bit_images(&mut self, importer: &DmabufImporter, picture: &DmabufPicture) -> Option<Drawn> {
+        let size = (picture.width, picture.height);
+        let imported = match importer.import(picture) {
+            Ok(imported) => imported,
+            Err(e) => {
+                self.gpu.status.ten_bit_dmabuf_failed(e);
+                return None;
+            }
+        };
+        let (matrix, offset) = picture.colorimetry.gpu_conversion_at(10);
+        let images = Nv12Images {
+            images: imported.images,
+            width: size.0,
+            height: size.1,
+            scale: coded_scale(picture),
+            matrix,
+            offset,
+        };
+        let generation = self.gpu.active().map(|p| p.generation);
+        if let Some(generation) = generation
+            && self.hdr.wanted(generation)
+        {
+            match self.show_hdr(generation, TenBitPicture::Images(&images), Some(importer)) {
+                Ok(fence) => {
+                    drop(imported);
+                    self.hdr_fence = fence;
+                    return Some(Ok((size, (HDR_SHOWN, false))));
+                }
+                Err(e) => {
+                    warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
+                    self.hdr.failed = true;
+                    self.hide_hdr();
+                }
+            }
+        }
+        let pass = self.pass.as_mut()?;
+        let drawn = pass.draw_p010_images_sdr(&images, HDR10_PEAK_NITS);
+        drop(imported);
+        match drawn {
+            Ok(drawn) => Some(Ok((size, drawn))),
+            Err(e) => {
+                // The GPU may have sampled part of it: wait before it goes.
+                pass.finish();
+                self.gpu.status.ten_bit_dmabuf_failed(e);
+                None
+            }
+        }
     }
 
     /// Takes the HDR layer away and the window back to its own pictures.
@@ -328,7 +428,14 @@ impl Renderer {
         if let Some(pass) = &self.pass {
             pass.finish();
         }
+        // A picture on the HDR layer was read in the layer's context.
+        if let Some((fence, _)) = &self.dmabuf_read
+            && !matches!(fence.wait(std::time::Duration::from_secs(1)), Ok(true))
+        {
+            warn!("a video picture's GPU reads did not finish in time");
+        }
         self.dmabuf_read = None;
+        self.hdr_fence = None;
     }
 
     #[cfg(target_os = "linux")]
@@ -400,7 +507,11 @@ impl Renderer {
                 stats.record_draw(frame.idr_requested_at, frame.loss_detected_at, now);
                 #[cfg(target_os = "linux")]
                 if texture == HDR_SHOWN {
-                    // Shown already: the window's next commit doesn't carry it.
+                    // Shown already: the window's next commit doesn't carry
+                    // it. A DMA-BUF picture is kept until its reads finish.
+                    if let Some(fence) = self.hdr_fence.take() {
+                        self.dmabuf_read = Some((fence, frame));
+                    }
                     return;
                 }
                 #[cfg(target_os = "linux")]
@@ -521,6 +632,8 @@ pub(crate) fn install(ui: &AppWindow, gpu: Arc<GpuWindow>) {
         drawn: None,
         #[cfg(target_os = "linux")]
         hdr: HdrVideo::default(),
+        #[cfg(target_os = "linux")]
+        hdr_fence: None,
     };
     let result = ui.window().set_rendering_notifier(move |state, api| match state {
         RenderingState::RenderingSetup => renderer.setup(api),

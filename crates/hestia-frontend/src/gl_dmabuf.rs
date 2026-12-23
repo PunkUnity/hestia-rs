@@ -46,6 +46,9 @@ const PLANE_ATTRIBS: [[EglInt; 5]; 2] = [
 
 const DRM_FORMAT_R8: u32 = u32::from_le_bytes(*b"R8  ");
 const DRM_FORMAT_GR88: u32 = u32::from_le_bytes(*b"GR88");
+/// P010's planes: 16-bit luma, and 16-bit chroma pairs (U low, V high).
+const DRM_FORMAT_R16: u32 = u32::from_le_bytes(*b"R16 ");
+const DRM_FORMAT_GR1616: u32 = u32::from_le_bytes(*b"GR32");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
@@ -155,8 +158,13 @@ impl DmabufImporter {
             .luma_chroma()
             .ok_or_else(|| format!("a DMA-BUF picture with {} planes", picture.planes.len()))?;
         let (w, h) = (picture.coded_width, picture.coded_height);
-        let luma = self.image(DRM_FORMAT_R8, (w, h), y, y_aux)?;
-        let chroma = match self.image(DRM_FORMAT_GR88, (w.div_ceil(2), h.div_ceil(2)), uv, uv_aux) {
+        let (luma_format, chroma_format) = if picture.ten_bit {
+            (DRM_FORMAT_R16, DRM_FORMAT_GR1616)
+        } else {
+            (DRM_FORMAT_R8, DRM_FORMAT_GR88)
+        };
+        let luma = self.image(luma_format, (w, h), y, y_aux)?;
+        let chroma = match self.image(chroma_format, (w.div_ceil(2), h.div_ceil(2)), uv, uv_aux) {
             Ok(image) => image,
             Err(e) => {
                 // SAFETY: an image this importer created.
@@ -300,6 +308,19 @@ impl DmabufReadFence {
             _ => Err("eglClientWaitSyncKHR failed for the video read fence".into()),
         }
     }
+
+    /// Waits up to `timeout` for the reads to finish (for a fence of a
+    /// context whose work a `glFinish` in another context doesn't cover).
+    pub fn wait(&self, timeout: std::time::Duration) -> Result<bool, String> {
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: as in `signaled`.
+        let result = unsafe { (self.wait)(self.display, self.sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, nanos) };
+        match result {
+            EGL_CONDITION_SATISFIED_KHR => Ok(true),
+            EGL_TIMEOUT_EXPIRED_KHR => Ok(false),
+            _ => Err("eglClientWaitSyncKHR failed for the video read fence".into()),
+        }
+    }
 }
 
 impl Drop for DmabufReadFence {
@@ -313,7 +334,7 @@ impl Drop for DmabufReadFence {
 /// bound to keep the memory until they are respecified).
 pub struct ImportedNv12<'a> {
     importer: &'a DmabufImporter,
-    /// Luma (`R8`), chroma (`GR88`).
+    /// Luma (`R8`), chroma (`GR88`); for 10-bit pictures `R16`, `GR1616`.
     pub images: [*mut c_void; 2],
 }
 
@@ -334,6 +355,9 @@ mod tests {
     fn drm_fourccs_match_the_kernel_codes() {
         assert_eq!(DRM_FORMAT_R8, 0x2020_3852);
         assert_eq!(DRM_FORMAT_GR88, 0x3838_5247);
+        // drm_fourcc.h: R16 is 'R16 ', GR1616 is 'GR32'.
+        assert_eq!(DRM_FORMAT_R16, 0x2036_3152);
+        assert_eq!(DRM_FORMAT_GR1616, 0x3233_5247);
     }
 }
 
