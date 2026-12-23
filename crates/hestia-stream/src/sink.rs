@@ -84,6 +84,19 @@ impl HostHdr {
     pub fn pq(&self) -> bool {
         self.enabled != Some(false)
     }
+
+    /// [`Self::pq`] for a picture whose stream signals `transfer`, an H.273
+    /// transfer_characteristics code. The host's message can arrive some
+    /// frames before or after the switch, so it only decides when the stream
+    /// doesn't say (2) or says something hosts don't send.
+    pub fn pq_for(&self, transfer: u32) -> bool {
+        match transfer {
+            16 => true,
+            // BT.709, gamma 2.2 and 2.8, BT.601, SMPTE 240M, sRGB, BT.2020 SDR.
+            1 | 4..=7 | 13..=15 => false,
+            _ => self.pq(),
+        }
+    }
 }
 
 /// The host's latest HDR mode and static metadata. Each stream has its own
@@ -218,6 +231,23 @@ mod tests {
             }
             .pq()
         );
+    }
+
+    #[test]
+    fn the_streams_own_transfer_goes_before_the_hosts_message() {
+        for enabled in [None, Some(true), Some(false)] {
+            let host = HostHdr {
+                enabled,
+                metadata: None,
+            };
+            assert!(host.pq_for(16));
+            for sdr in [1, 6, 13, 14] {
+                assert!(!host.pq_for(sdr), "{sdr}");
+            }
+            for unknown in [0, 2, 3, 18, 255] {
+                assert_eq!(host.pq_for(unknown), host.pq(), "{unknown}");
+            }
+        }
     }
 
     #[test]

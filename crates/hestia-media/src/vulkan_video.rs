@@ -955,7 +955,8 @@ impl VulkanDecoder {
         let copier = self.copier.as_ref().ok_or("not configured")?;
         unsafe { copier.copy(frame, &slot) }.map_err(|e| self.fail(e))?;
         let host = self.host_hdr();
-        let sdr = ten_bit && !host.pq();
+        // FFmpeg gives each picture the transfer function of its own headers.
+        let sdr = ten_bit && !host.pq_for(frame.color_trc as u32);
         // SDR in a 10-bit stream has the colours the bitstream signals, as
         // 8-bit video does.
         let colorimetry = colorimetry_of(frame, self.colorimetry, ten_bit && !sdr);
@@ -1130,6 +1131,38 @@ mod tests {
         assert_eq!(odd.coded_width(), 1408);
         // Buffers of the two depths never stand in for each other.
         assert_ne!(Layout::p010(1920, 1080), Layout::nv12(1920, 1080));
+    }
+
+    /// Without a GPU: FFmpeg has no software AV1 decoder, but reads the
+    /// headers before it asks for a hardware one.
+    #[test]
+    fn ffmpeg_reads_the_transfer_function_of_the_ten_bit_clips() {
+        for (codec, id) in [
+            (VideoCodec::Hevc, ff::AVCodecID::AV_CODEC_ID_HEVC),
+            (VideoCodec::Av1, ff::AVCodecID::AV_CODEC_ID_AV1),
+        ] {
+            let unit = crate::benchmark::ten_bit_reference_access_units(codec).unwrap()[0];
+            unsafe {
+                let decoder = ff::avcodec_find_decoder(id);
+                let mut context = ff::avcodec_alloc_context3(decoder);
+                (*context).thread_count = 1;
+                assert_eq!(ff::avcodec_open2(context, decoder, ptr::null_mut()), 0);
+                let mut packet = ff::av_packet_alloc();
+                assert_eq!(ff::av_new_packet(packet, unit.len() as c_int), 0);
+                ptr::copy_nonoverlapping(unit.as_ptr(), (*packet).data, unit.len());
+                ff::avcodec_send_packet(context, packet);
+                let mut frame = ff::av_frame_alloc();
+                if codec == VideoCodec::Hevc {
+                    ff::avcodec_send_packet(context, ptr::null());
+                    assert_eq!(ff::avcodec_receive_frame(context, frame), 0);
+                    assert_eq!((*frame).color_trc as u32, 16);
+                }
+                assert_eq!((*context).color_trc as u32, 16, "{codec:?}");
+                ff::av_frame_free(&mut frame);
+                ff::av_packet_free(&mut packet);
+                ff::avcodec_free_context(&mut context);
+            }
+        }
     }
 
     #[test]

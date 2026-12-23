@@ -93,7 +93,7 @@ fn ten_bit_clip(codec: VideoCodec) -> Option<Clip> {
 
 /// The 10-bit reference clip as access units (IDR first), for decoders
 /// configured for a 10-bit stream to check themselves on.
-#[cfg(all(target_os = "linux", feature = "vaapi"))]
+#[cfg(all(target_os = "linux", any(feature = "vaapi", all(test, feature = "vulkan-video"))))]
 pub(crate) fn ten_bit_reference_access_units(codec: VideoCodec) -> Result<Vec<&'static [u8]>, String> {
     ten_bit_clip(codec).ok_or("no 10-bit reference clip")?.access_units()
 }
