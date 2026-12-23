@@ -154,6 +154,7 @@ def run(args):
                         "keyOnly": args.command == "key", "seconds": args.seconds,
                         "playout": args.playout, "videoWorker": args.video_worker,
                         "audioWorklet": args.audio_worklet, "gamepad": args.gamepad,
+                        "verifyVideoRepair": args.verify_video_repair,
                     }
                 elif self.path == "/offer" and args.command == "sample" and KEY.fullmatch(data):
                     record = state.offer(data.decode("ascii"))
@@ -188,7 +189,14 @@ def run(args):
                     report = wait_report(state, browser, 90 + args.seconds)
                     result, status = state.finish(report)
                     print(json.dumps({"origin": server.origin, **result}), flush=True)
-                    return status or int("error" in report or "playout_error" in report)
+                    repaired = report.get("video_repair", {}).get("recovered") is True
+                    failed = (
+                        "error" in report or "playout_error" in report
+                        or args.verify_video_repair and (
+                            report.get("browser_media_status") != "attached" or not repaired
+                        )
+                    )
+                    return status or int(failed)
                 finally:
                     browser.terminate()
         finally:
@@ -210,6 +218,8 @@ def main():
     parser.add_argument("--app-id", type=int)
     parser.add_argument("--playout", action="store_true", help="decode and schedule browser video and audio")
     parser.add_argument("--video-worker", action="store_true", help="decode and draw video in a dedicated worker")
+    parser.add_argument("--verify-video-repair", action="store_true",
+                        help="discard one video fragment and require byte-for-byte repair")
     parser.add_argument("--gamepad", action="store_true", help="request one browser controller on this launch")
     parser.add_argument("--headed", action="store_true", help="show Chromium for a physical controller test")
     parser.add_argument("--audio-worklet", action="store_true", help="render timestamped audio on an AudioWorklet")
@@ -224,6 +234,8 @@ def main():
         parser.error("--audio-worklet requires --playout")
     if args.playout and args.command != "sample":
         parser.error("--playout requires sample")
+    if args.verify_video_repair and args.command != "sample":
+        parser.error("--verify-video-repair requires sample")
     if args.gamepad and args.command != "sample":
         parser.error("--gamepad requires sample")
     if args.bitrate_kbps is not None and (
