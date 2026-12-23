@@ -110,21 +110,32 @@ pub struct EncodedFrame {
 pub enum SubmitResult {
     Ok,
     /// The decoder lost its reference; ask the host for an IDR frame.
-    NeedKeyframe,
+    NeedKeyframe(KeyframeCause),
+}
+
+/// Why a sink needs a keyframe, which decides how soon the host is asked again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeCause {
+    /// Decoding failed. The next keyframe may fail too, so repeated requests
+    /// space out.
+    Error,
+    /// The decoder works but fell too far behind and its queue was emptied:
+    /// a keyframe gets it going again, so it is asked for without delay.
+    Backlog,
 }
 
 /// Lets a sink that decodes on its own thread ask the host for an IDR frame
-/// after the fact (a decode error a few frames after `submit` returned).
+/// after the fact (a decode error or a backlog found after `submit` returned).
 #[derive(Clone)]
-pub struct KeyframeRequester(Arc<dyn Fn() + Send + Sync>);
+pub struct KeyframeRequester(Arc<dyn Fn(KeyframeCause) + Send + Sync>);
 
 impl KeyframeRequester {
-    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(f: impl Fn(KeyframeCause) + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
 
-    pub fn request(&self) {
-        (self.0)()
+    pub fn request(&self, cause: KeyframeCause) {
+        (self.0)(cause)
     }
 }
 

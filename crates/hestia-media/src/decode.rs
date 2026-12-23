@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hestia_stream::sink::HdrMetadataSource;
-use hestia_stream::{EncodedFrame, KeyframeRequester, SubmitResult, VideoFormat, VideoSink};
+use hestia_stream::{EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoFormat, VideoSink};
 use log::{info, warn};
 
 /// Pixel storage owned by a decoded picture.
@@ -404,10 +404,22 @@ struct Queue {
     independent_frames: bool,
     generation: u64,
     max_age: Duration,
+    /// Decoding failed and no picture has come out since.
+    failing: bool,
     closed: bool,
 }
 
 impl Queue {
+    /// Why a backlog needs a keyframe. A decoder can take longer to fail than
+    /// the backlog limit: its queue then ages out first, but it isn't just slow.
+    fn backlog_cause(&self) -> KeyframeCause {
+        if self.failing {
+            KeyframeCause::Error
+        } else {
+            KeyframeCause::Backlog
+        }
+    }
+
     fn invalidate(&mut self) -> u64 {
         let dropped = self.frames.len() as u64;
         self.frames.clear();
@@ -462,6 +474,7 @@ impl DecodingSink {
                     independent_frames: false,
                     generation: 0,
                     max_age: Duration::ZERO,
+                    failing: false,
                     closed: false,
                 }),
                 ready: Condvar::new(),
@@ -584,7 +597,7 @@ impl VideoSink for DecodingSink {
         if queue.waiting_for_keyframe && !frame.keyframe {
             if overloaded {
                 self.shared.dropped_backlog(1);
-                return SubmitResult::NeedKeyframe;
+                return SubmitResult::NeedKeyframe(queue.backlog_cause());
             }
             self.shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return SubmitResult::Ok;
@@ -617,6 +630,19 @@ impl VideoSink for DecodingSink {
 impl Drop for DecodingSink {
     fn drop(&mut self) {
         self.cleanup();
+    }
+}
+
+fn note_error(stats: &DecodeStats, input_number: Option<u32>, e: &str) {
+    // The first few in full, then a reminder now and then: a
+    // decoder failing every frame would bury the log.
+    let errors = stats.errors.fetch_add(1, Ordering::Relaxed) + 1;
+    if errors <= 5 || errors.is_multiple_of(100) {
+        if let Some(frame) = input_number {
+            warn!("decode error on frame {frame} ({errors} so far): {e}");
+        } else {
+            warn!("decode output error ({errors} so far): {e}");
+        }
     }
 }
 
@@ -660,6 +686,7 @@ fn decode_loop(
             shared.stats.queue_wait.record(queue_age);
             if !queue.independent_frames && queue_age > queue.max_age {
                 let dropped = queue.invalidate();
+                let cause = queue.backlog_cause();
                 drop(queue);
                 warn!(
                     "decoder {} ms behind: dropping {} frames for a keyframe",
@@ -668,7 +695,7 @@ fn decode_loop(
                 );
                 shared.dropped_backlog(dropped + 1);
                 if let Some(r) = &requester {
-                    r.request();
+                    r.request(cause);
                 }
                 continue;
             }
@@ -719,9 +746,17 @@ fn decode_loop(
             }
             return;
         }
+        match &result {
+            Ok(Some(_)) => queue.failing = false,
+            Ok(None) => {}
+            Err(_) => queue.failing = true,
+        }
         if queue.generation != generation {
             // A newer keyframe may already be queued. Its generation owns recovery.
             drop(queue);
+            if let Err(e) = &result {
+                note_error(&shared.stats, input_number, e);
+            }
             picture.discard_native();
             if input_number.is_some() {
                 shared.dropped_backlog(1);
@@ -791,19 +826,10 @@ fn decode_loop(
                 let dropped = if independent { 1 } else { queue.invalidate() };
                 drop(queue);
                 picture.discard_native();
-                // The first few in full, then a reminder now and then: a
-                // decoder failing every frame would bury the log.
-                let errors = shared.stats.errors.fetch_add(1, Ordering::Relaxed) + 1;
-                if errors <= 5 || errors.is_multiple_of(100) {
-                    if let Some(frame) = input_number {
-                        warn!("decode error on frame {frame} ({errors} so far): {e}");
-                    } else {
-                        warn!("decode output error ({errors} so far): {e}");
-                    }
-                }
+                note_error(&shared.stats, input_number, &e);
                 shared.stats.dropped.fetch_add(dropped, Ordering::Relaxed);
                 if !independent && let Some(r) = &requester {
-                    r.request();
+                    r.request(KeyframeCause::Error);
                 }
             }
         }
@@ -994,8 +1020,8 @@ mod tests {
             Box::new(Fake { fail: vec![3] }),
             Box::new(move |f: &DecodedFrame| s.lock().unwrap().push(f.rgba().unwrap()[0] as u32)),
         );
-        sink.attach_keyframe_requester(KeyframeRequester::new(move || {
-            requested.send(()).unwrap();
+        sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| {
+            requested.send(cause).unwrap();
         }));
         sink.setup(H264, 1280, 720, 60).unwrap();
 
@@ -1003,7 +1029,10 @@ mod tests {
         assert_eq!(sink.submit(frame(1, false)), SubmitResult::Ok);
         sink.submit(frame(2, true));
         sink.submit(frame(3, false));
-        request.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            request.recv_timeout(Duration::from_secs(1)).unwrap(),
+            KeyframeCause::Error
+        );
         for n in 4..=6 {
             sink.submit(frame(n, false));
         }
@@ -1030,8 +1059,8 @@ mod tests {
             Box::new(Fake { fail: vec![] }),
             Box::new(move |f: &DecodedFrame| s.lock().unwrap().push(f.rgba().unwrap()[0] as u32)),
         );
-        sink.attach_keyframe_requester(KeyframeRequester::new(move || {
-            requested.send(()).unwrap();
+        sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| {
+            requested.send(cause).unwrap();
         }));
         sink.setup(H264, 1280, 720, 60).unwrap();
         // Hold the first presentation while queuing the rest. This test checks
@@ -1047,6 +1076,125 @@ mod tests {
         assert_eq!(*shown.lock().unwrap(), (1..=20).collect::<Vec<_>>());
         assert!(request.try_recv().is_err(), "no keyframe needed");
         assert_eq!(sink.stats().dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// Falling behind is reported as such on both paths, never as a failure.
+    #[test]
+    fn a_backlog_is_told_apart_from_a_decode_error() {
+        // Found by the decode thread, then by `submit`.
+        for frames_after_aging in [0, 1] {
+            let shown = Arc::new(Mutex::new(()));
+            let (requested, request) = mpsc::channel();
+            let (started, first_shown) = mpsc::channel();
+            let s = shown.clone();
+            let mut sink = DecodingSink::new(
+                Box::new(Fake { fail: vec![] }),
+                Box::new(move |_: &DecodedFrame| {
+                    started.send(()).unwrap();
+                    drop(s.lock().unwrap());
+                }),
+            );
+            sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| {
+                requested.send(cause).unwrap();
+            }));
+            sink.setup(H264, 1280, 720, 60).unwrap();
+            sink.shared.queue().max_age = Duration::MAX;
+            let hold_output = shown.lock().unwrap();
+            sink.submit(frame(1, true));
+            first_shown.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(sink.submit(frame(2, false)), SubmitResult::Ok);
+            sink.shared.queue().max_age = Duration::ZERO;
+            std::thread::sleep(Duration::from_millis(1));
+            for n in 0..frames_after_aging {
+                assert_eq!(
+                    sink.submit(frame(3 + n, false)),
+                    SubmitResult::NeedKeyframe(KeyframeCause::Backlog)
+                );
+            }
+            drop(hold_output);
+            if frames_after_aging == 0 {
+                assert_eq!(
+                    request.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    KeyframeCause::Backlog
+                );
+            }
+            sink.cleanup();
+            assert!(request.try_recv().is_err(), "one request per backlog");
+            assert_eq!(sink.stats().errors.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// A decoder can wait longer than the backlog limit before it fails (a
+    /// hardware one reopened for a keyframe, say). Its queue ages out first,
+    /// yet the requests must space out as for any other failure.
+    #[test]
+    fn a_backlog_behind_a_failing_decoder_is_a_decode_error() {
+        /// Holds each frame until told how it ends.
+        struct Held {
+            started: mpsc::Sender<()>,
+            outcome: mpsc::Receiver<Result<bool, String>>,
+        }
+
+        impl FrameDecoder for Held {
+            fn name(&self) -> &'static str {
+                "held"
+            }
+            fn supports(&self, _: VideoFormat) -> bool {
+                true
+            }
+            fn decode(&mut self, _: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
+                self.started.send(()).unwrap();
+                out.reshape(1, 1);
+                self.outcome.recv_timeout(Duration::from_secs(2)).unwrap()
+            }
+        }
+
+        let wait = Duration::from_secs(2);
+        let (started, decoding) = mpsc::channel();
+        let (finish, outcome) = mpsc::channel();
+        let (requested, request) = mpsc::channel();
+        let mut sink = DecodingSink::new(Box::new(Held { started, outcome }), Box::new(|_: &DecodedFrame| {}));
+        sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| {
+            requested.send(cause).unwrap();
+        }));
+        sink.setup(H264, 1280, 720, 60).unwrap();
+        // Each keyframe is held in the decoder until the frame behind it is
+        // too old, so its outcome always comes after the flush.
+        let backlog_behind_a_keyframe = |sink: &mut DecodingSink, n| {
+            sink.shared.queue().max_age = Duration::MAX;
+            sink.submit(frame(n, true));
+            // The previous keyframe ends here, with this one already queued.
+            if n > 1 {
+                finish
+                    .send(if n == 4 { Err("no picture".into()) } else { Ok(true) })
+                    .unwrap();
+            }
+            decoding.recv_timeout(wait).unwrap();
+            sink.submit(frame(n + 1, false));
+            sink.shared.queue().max_age = Duration::ZERO;
+            std::thread::sleep(Duration::from_millis(1));
+            sink.submit(frame(n + 2, false))
+        };
+        // Nothing has failed yet; then the first keyframe has; then the
+        // second one gave a picture, only late.
+        for (n, cause) in [
+            (1, KeyframeCause::Backlog),
+            (4, KeyframeCause::Error),
+            (7, KeyframeCause::Backlog),
+        ] {
+            assert_eq!(
+                backlog_behind_a_keyframe(&mut sink, n),
+                SubmitResult::NeedKeyframe(cause),
+                "keyframe {n}"
+            );
+        }
+        // The decode thread finds the next backlog itself, after a failure.
+        sink.submit(frame(10, true));
+        finish.send(Err("no picture".into())).unwrap();
+        assert_eq!(request.recv_timeout(wait).unwrap(), KeyframeCause::Error);
+        sink.cleanup();
+        assert!(request.try_recv().is_err(), "a late failure asks for nothing itself");
+        assert_eq!(sink.stats().errors.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1094,7 +1242,7 @@ mod tests {
         let (send_idr, idrs) = mpsc::channel();
         let mut sink = DecodingSink::new(Box::new(Broken(false)), Box::new(|_: &DecodedFrame| {}));
         sink.attach_failure_handler(Box::new(move |reason| send_error.send(reason).unwrap()));
-        sink.attach_keyframe_requester(KeyframeRequester::new(move || send_idr.send(()).unwrap()));
+        sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| send_idr.send(cause).unwrap()));
         sink.setup(H264, 1280, 720, 60).unwrap();
         sink.submit(frame(1, true));
         assert_eq!(

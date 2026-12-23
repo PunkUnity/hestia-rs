@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 pub(super) use hestia_core::stream::media_route::Route;
 use hestia_core::stream::media_route::{AudioHandoff, VideoAction as FrameAction, VideoRoute as Selection};
-use hestia_core::stream::{AudioFormat, EncodedFrame, KeyframeRequester, SubmitResult, VideoSink};
+use hestia_core::stream::{AudioFormat, EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoSink};
 
 use super::{FORMAT, FPS, HEIGHT, WIDTH, elapsed_ms, opus_probe::OpusProbe};
 
@@ -86,13 +86,13 @@ impl Playback {
     pub(super) fn new(mut video: Box<dyn VideoSink>, has_offer: bool) -> Result<Self, String> {
         let requester = Arc::new(Mutex::new(None::<KeyframeRequester>));
         let video_requester = requester.clone();
-        video.attach_keyframe_requester(KeyframeRequester::new(move || {
+        video.attach_keyframe_requester(KeyframeRequester::new(move |cause| {
             let request = video_requester
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone();
             if let Some(request) = request {
-                request.request();
+                request.request(cause);
             }
         }));
         let mut opus = OpusProbe::new(true);
@@ -145,7 +145,7 @@ impl Playback {
             FrameAction::Skip => return SubmitResult::Ok,
             FrameAction::RequestKeyframe => {
                 media.fallback_started.get_or_insert(now);
-                return SubmitResult::NeedKeyframe;
+                return SubmitResult::NeedKeyframe(KeyframeCause::Error);
             }
             FrameAction::Decode => {}
         }
