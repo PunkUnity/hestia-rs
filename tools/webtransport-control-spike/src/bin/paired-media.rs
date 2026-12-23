@@ -31,7 +31,7 @@ use hestia_webtransport::media::{
     parse_opus_datagram,
 };
 use hestia_webtransport::native::KeyframeRequests;
-use hestia_webtransport::{MediaTicket, attach_media_with_video_repair};
+use hestia_webtransport::{MediaTicket, attach_media, attach_media_with_video_repair};
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 use webtransport_control_spike::paired_endpoint::{Result, connect};
@@ -473,6 +473,7 @@ async fn observe_mirror(
     mut decoder: Option<Box<dyn VideoSink>>,
     playback: Option<Playback>,
     relay_mode: Option<RelayMode>,
+    video_repair: bool,
 ) -> (&'static str, Mirror) {
     let mut stats = Mirror {
         opus_decoder: OpusProbe::new(decoder.is_some()),
@@ -498,7 +499,12 @@ async fn observe_mirror(
     let endpoint = relay.as_ref().map_or(offer.endpoint, Relay::endpoint);
     let attach = async {
         let session = connect(&client, endpoint).await?;
-        let accepted = attach_media_with_video_repair(&session, MediaTicket::from_bytes(offer.ticket)).await?;
+        let ticket = MediaTicket::from_bytes(offer.ticket);
+        let accepted = if video_repair {
+            attach_media_with_video_repair(&session, ticket).await?
+        } else {
+            attach_media(&session, ticket).await?
+        };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(accepted.then_some(session))
     };
     let session = tokio::select! {
@@ -573,7 +579,14 @@ async fn observe_mirror(
     ("attached", stats)
 }
 
-type ProbeOptions = (u64, MediaMirrorRequest, Option<NonZeroU32>, bool, Option<RelayMode>);
+type ProbeOptions = (
+    u64,
+    MediaMirrorRequest,
+    Option<NonZeroU32>,
+    bool,
+    Option<RelayMode>,
+    bool,
+);
 
 fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOptions> {
     let mut args = args.peekable();
@@ -589,9 +602,11 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOpti
     let mut bitrate = None;
     let mut failover = false;
     let mut relay_mode = None;
+    let mut video_repair = true;
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--failover") if !failover => failover = true,
+            Some("--no-video-repair") if video_repair => video_repair = false,
             Some("--rebind-webtransport") if relay_mode.is_none() => relay_mode = Some(RelayMode::Rebind),
             Some("--interrupt-webtransport-ms") if relay_mode.is_none() => {
                 let value = args.next().ok_or("missing WebTransport interruption duration")?;
@@ -627,7 +642,10 @@ fn parse_probe_options(args: impl Iterator<Item = OsString>) -> Result<ProbeOpti
     if relay_mode.is_some() && !failover {
         return Err("WebTransport relay options require --failover".into());
     }
-    Ok((seconds, mirror, bitrate, failover, relay_mode))
+    if !video_repair && mirror != MediaMirrorRequest::Native {
+        return Err("--no-video-repair requires the native media probe".into());
+    }
+    Ok((seconds, mirror, bitrate, failover, relay_mode, video_repair))
 }
 
 fn write_browser_offer(mut output: impl Write, offer: Option<&BrowserMediaOffer>) -> io::Result<()> {
@@ -650,11 +668,11 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let (Some(data_dir), Some(host_id), Some(app_id)) = (args.next(), args.next(), args.next()) else {
         return Err(
-            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--failover [--interrupt-webtransport-ms MS | --rebind-webtransport]] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
+            "usage: paired-media HESTIA_DATA_DIR HOST_ID APP_ID [SECONDS] [--bitrate-kbps KBPS] [--no-video-repair] [--failover [--interrupt-webtransport-ms MS | --rebind-webtransport]] [--browser|--browser-gamepad PUBLIC_KEY_HEX]"
                 .into(),
         );
     };
-    let (seconds, mirror, bitrate, failover, relay_mode) = parse_probe_options(args)?;
+    let (seconds, mirror, bitrate, failover, relay_mode, video_repair) = parse_probe_options(args)?;
     if failover && !cfg!(feature = "software-decode") {
         return Err("--failover requires a build with the software-decode feature".into());
     }
@@ -712,6 +730,9 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    if mirror == MediaMirrorRequest::Native {
+        println!("webtransport_video_repair_requested={video_repair}");
+    }
     println!("launch_ready_ms={}", elapsed_ms(Some(launch_ready)));
     println!("launch_resumed={}", launched.response.resumed);
     println!("requested_bitrate_kbps={requested_bitrate_kbps}");
@@ -773,6 +794,7 @@ fn main() -> Result<()> {
                         mirror_decode.sink,
                         playback.clone(),
                         relay_mode,
+                        video_repair,
                     )
                     .await;
                     if let Some(playback) = playback {
@@ -855,24 +877,27 @@ mod tests {
     fn browser_probe_accepts_an_enrolled_key_with_or_without_a_duration() {
         let key = format!("04{}", "12".repeat(64));
         let sample = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
-        assert_eq!(sample(&[]).unwrap(), (5, MediaMirrorRequest::Native, None, false, None));
+        assert_eq!(
+            sample(&[]).unwrap(),
+            (5, MediaMirrorRequest::Native, None, false, None, true)
+        );
         assert_eq!(
             sample(&["7"]).unwrap(),
-            (7, MediaMirrorRequest::Native, None, false, None)
+            (7, MediaMirrorRequest::Native, None, false, None, true)
         );
         let mut expected = [0x12; PUBLIC_KEY_LEN];
         expected[0] = 4;
         assert_eq!(
             sample(&["--browser", &key]).unwrap(),
-            (5, MediaMirrorRequest::Browser(expected), None, false, None)
+            (5, MediaMirrorRequest::Browser(expected), None, false, None, true)
         );
         assert_eq!(
             sample(&["7", "--browser", &key]).unwrap(),
-            (7, MediaMirrorRequest::Browser(expected), None, false, None)
+            (7, MediaMirrorRequest::Browser(expected), None, false, None, true)
         );
         assert_eq!(
             sample(&["--browser-gamepad", &key]).unwrap(),
-            (5, MediaMirrorRequest::BrowserGamepad(expected), None, false, None)
+            (5, MediaMirrorRequest::BrowserGamepad(expected), None, false, None, true)
         );
         assert!(sample(&["--browser"]).is_err());
         assert!(sample(&["--browser", "04"]).is_err());
@@ -888,7 +913,7 @@ mod tests {
         let parse = |values: &[&str]| parse_probe_options(values.iter().map(OsString::from));
         assert_eq!(
             parse(&["--bitrate-kbps", "6000"]).unwrap(),
-            (5, MediaMirrorRequest::Native, NonZeroU32::new(6000), false, None)
+            (5, MediaMirrorRequest::Native, NonZeroU32::new(6000), false, None, true)
         );
         let mut browser = [0x12; PUBLIC_KEY_LEN];
         browser[0] = 4;
@@ -899,7 +924,8 @@ mod tests {
                 MediaMirrorRequest::Browser(browser),
                 NonZeroU32::new(16000),
                 false,
-                None
+                None,
+                true
             )
         );
         assert!(parse(&["--bitrate-kbps", "0"]).is_err());
@@ -914,7 +940,7 @@ mod tests {
         let key = format!("04{}", "12".repeat(64));
         assert_eq!(
             parse(&["--failover"]).unwrap(),
-            (5, MediaMirrorRequest::Native, None, true, None)
+            (5, MediaMirrorRequest::Native, None, true, None, true)
         );
         assert!(parse(&["--failover", "--failover"]).is_err());
         assert!(parse(&["--failover", "--browser", &key]).is_err());
@@ -922,11 +948,24 @@ mod tests {
     }
 
     #[test]
+    fn original_video_claim_is_available_only_for_native_comparisons() {
+        let parse = |options: &[&str]| parse_probe_options(options.iter().map(OsString::from));
+        let key = format!("04{}", "12".repeat(64));
+        assert_eq!(
+            parse(&["--no-video-repair"]).unwrap(),
+            (5, MediaMirrorRequest::Native, None, false, None, false)
+        );
+        assert!(parse(&["--no-video-repair", "--no-video-repair"]).is_err());
+        assert!(parse(&["--no-video-repair", "--browser", &key]).is_err());
+        assert!(parse(&["--browser-gamepad", &key, "--no-video-repair"]).is_err());
+    }
+
+    #[test]
     fn rebind_requires_failover_and_excludes_interruption() {
         let parse = |options: &[&str]| parse_probe_options(options.iter().map(OsString::from));
         assert_eq!(
             parse(&["--failover", "--rebind-webtransport"]).unwrap(),
-            (5, MediaMirrorRequest::Native, None, true, Some(RelayMode::Rebind))
+            (5, MediaMirrorRequest::Native, None, true, Some(RelayMode::Rebind), true)
         );
         assert!(parse(&["--rebind-webtransport"]).is_err());
         assert!(
@@ -959,7 +998,8 @@ mod tests {
                 MediaMirrorRequest::Native,
                 None,
                 true,
-                Some(RelayMode::Interrupt(Duration::from_millis(350)))
+                Some(RelayMode::Interrupt(Duration::from_millis(350))),
+                true
             )
         );
         assert!(parse(&["--interrupt-webtransport-ms", "350"]).is_err());
