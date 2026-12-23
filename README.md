@@ -131,7 +131,7 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   - Decoding runs on its own thread and never drops a compressed frame for
     being late (dropping one would cost a keyframe): bursts decode through
     and only the newest picture is shown. Keyframe requests back off when
-    they don't fix a failing decoder.
+    they don't fix a failing decoder, but not for one that only fell behind.
 - **Audio**: stereo, 5.1 and 7.1 Opus. On Linux, surround uses the speaker
   layout reported by the default ALSA device. If stereo playback fails
   during a stream, Hestia retries with the default buffer size and then

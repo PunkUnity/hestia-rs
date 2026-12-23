@@ -24,7 +24,7 @@ use log::{debug, info, warn};
 
 use crate::fec;
 use crate::pool::{BufferPool, PooledBytes};
-use crate::sink::{EncodedFrame, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink};
+use crate::sink::{EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink};
 
 pub const RTP_HEADER_LEN: usize = 12;
 pub const MAX_RTP_HEADER_LEN: usize = 16;
@@ -992,6 +992,7 @@ pub struct VideoRecoveryCounters {
     pub loss_to_send_us: AtomicU64,
     pub max_loss_to_send_us: AtomicU64,
     pub decoder_requests: AtomicU64,
+    pub backlog_requests: AtomicU64,
     pub silence_requests: AtomicU64,
     pub retries: AtomicU64,
     pub send_errors: AtomicU64,
@@ -1015,6 +1016,7 @@ impl VideoRecoveryCounters {
         [
             &self.loss_requests,
             &self.decoder_requests,
+            &self.backlog_requests,
             &self.silence_requests,
             &self.retries,
         ]
@@ -1027,6 +1029,7 @@ impl VideoRecoveryCounters {
         match reason {
             IdrReason::Loss => &self.loss_requests,
             IdrReason::Decoder => &self.decoder_requests,
+            IdrReason::Backlog => &self.backlog_requests,
             IdrReason::Silence => &self.silence_requests,
             IdrReason::Retry => &self.retries,
         }
@@ -1158,12 +1161,10 @@ impl VideoReceiver {
         let emit = Arc::new(emit);
         // The decoder's requests go through the receive loop, which keeps
         // one IDR request in flight (see `IdrRequests`).
-        let decoder_wants_idr = Arc::new(AtomicBool::new(false));
+        let decoder_wants_idr = Arc::new(DecoderRequests::default());
         {
-            let flag = decoder_wants_idr.clone();
-            sink.attach_keyframe_requester(KeyframeRequester::new(move || {
-                flag.store(true, Ordering::Relaxed);
-            }));
+            let requests = decoder_wants_idr.clone();
+            sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| requests.set(cause)));
         }
         let failed = emit.clone();
         sink.attach_failure_handler(Box::new(move |why| {
@@ -1291,6 +1292,35 @@ impl VideoActivity {
     }
 }
 
+/// Keyframe requests the decode thread left for the receive loop. One flag
+/// per cause, so a backlog can't overwrite an error the loop hasn't seen yet.
+#[derive(Debug, Default)]
+struct DecoderRequests {
+    error: AtomicBool,
+    backlog: AtomicBool,
+}
+
+impl DecoderRequests {
+    fn set(&self, cause: KeyframeCause) {
+        match cause {
+            KeyframeCause::Error => &self.error,
+            KeyframeCause::Backlog => &self.backlog,
+        }
+        .store(true, Ordering::Relaxed);
+    }
+
+    /// Takes both: one keyframe answers them, at the error's pace.
+    fn take(&self) -> Option<KeyframeCause> {
+        let error = self.error.swap(false, Ordering::Relaxed);
+        let backlog = self.backlog.swap(false, Ordering::Relaxed);
+        if error {
+            Some(KeyframeCause::Error)
+        } else {
+            backlog.then_some(KeyframeCause::Backlog)
+        }
+    }
+}
+
 /// What happened to a completed frame offered to the decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Offered {
@@ -1308,7 +1338,7 @@ enum Offered {
 /// asked for earlier) is submitted and ends the wait.
 #[derive(Debug, Default)]
 struct KeyframeGate {
-    waiting: bool,
+    waiting: Option<KeyframeCause>,
 }
 
 impl KeyframeGate {
@@ -1316,23 +1346,25 @@ impl KeyframeGate {
     /// for a keyframe. `honour_need_keyframe` is false for codecs whose frames
     /// stand alone (PyroWave), where the decoder's answer is ignored.
     fn offer(&mut self, sink: &mut dyn VideoSink, frame: EncodedFrame, honour_need_keyframe: bool) -> Offered {
-        if self.waiting && !frame.keyframe {
+        if self.waiting.is_some() && !frame.keyframe {
             return Offered::Skipped;
         }
         let keyframe = frame.keyframe;
-        if sink.submit(frame) == SubmitResult::NeedKeyframe && honour_need_keyframe {
-            self.waiting = true;
+        if let SubmitResult::NeedKeyframe(cause) = sink.submit(frame)
+            && honour_need_keyframe
+        {
+            self.waiting = Some(cause);
             Offered::NeedKeyframe
         } else {
             if keyframe {
-                self.waiting = false;
+                self.waiting = None;
             }
             Offered::Submitted
         }
     }
 
-    /// The decoder still needs a keyframe at the end of the batch.
-    fn waiting(&self) -> bool {
+    /// Why the decoder still needs a keyframe at the end of the batch, if it does.
+    fn waiting(&self) -> Option<KeyframeCause> {
         self.waiting
     }
 }
@@ -1545,7 +1577,7 @@ fn receive_loop(
     emit: &impl Fn(VideoFeedback),
     stop: Arc<AtomicBool>,
     counters: Arc<VideoCounters>,
-    decoder_wants_idr: Arc<AtomicBool>,
+    decoder_wants_idr: Arc<DecoderRequests>,
 ) {
     let mut assembler = FrameAssembler::new(cfg.packet_size, cfg.format.codec);
     assembler.report_fec = cfg.report_fec;
@@ -1582,9 +1614,11 @@ fn receive_loop(
         {
             idr.note_timing(&counters.recovery);
         }
-        if decoder_wants_idr.swap(false, Ordering::Relaxed) && cfg.format.codec != VideoCodec::PyroWave {
+        if let Some(cause) = decoder_wants_idr.take()
+            && cfg.format.codec != VideoCodec::PyroWave
+        {
             assembler.wait_for_keyframe();
-            if let Some(reason) = idr.want(now, IdrReason::Decoder) {
+            if let Some(reason) = idr.want(now, cause.into()) {
                 counters.recovery.request(reason, idr.loss_detected_at, emit);
             }
         }
@@ -1675,7 +1709,7 @@ fn receive_loop(
                     }
                 }
                 AssemblerOutput::Frame(frame) => {
-                    if gate.waiting() && !frame.keyframe {
+                    if gate.waiting().is_some() && !frame.keyframe {
                         // Out of the assembler already: count it as the
                         // assembler would have, had it been told sooner.
                         assembler.stats.dropped_waiting_idr += 1;
@@ -1727,9 +1761,9 @@ fn receive_loop(
         }
         // Only when no keyframe followed in this batch: one that did has
         // already given the decoder a fresh reference.
-        if gate.waiting() {
+        if let Some(cause) = gate.waiting() {
             assembler.wait_for_keyframe();
-            if let Some(reason) = idr.want(Instant::now(), IdrReason::Decoder) {
+            if let Some(reason) = idr.want(Instant::now(), cause.into()) {
                 counters.recovery.request(reason, idr.loss_detected_at, emit);
             }
         }
@@ -1759,8 +1793,19 @@ fn receive_loop(
 enum IdrReason {
     Loss,
     Decoder,
+    /// The decoder fell behind and dropped its queue.
+    Backlog,
     Silence,
     Retry,
+}
+
+impl From<KeyframeCause> for IdrReason {
+    fn from(cause: KeyframeCause) -> Self {
+        match cause {
+            KeyframeCause::Error => Self::Decoder,
+            KeyframeCause::Backlog => Self::Backlog,
+        }
+    }
 }
 
 /// Keyframe requests: one in flight at a time. Losses while waiting don't
@@ -1771,6 +1816,8 @@ enum IdrReason {
 /// trip once it is known ([`IdrRequests::adapt`]). When keyframes don't help
 /// (the decoder fails again right after each one), requests space out, up to
 /// [`IdrRequests::MAX_GAP`] apart, until the stream runs cleanly again.
+/// A decoder that only fell behind is not failing: its request waits for the
+/// minimum gap at most, and neither adds to that spacing nor cuts it short.
 #[derive(Debug)]
 struct IdrRequests {
     /// First assembly loss in this episode, including deferred requests.
@@ -1778,6 +1825,9 @@ struct IdrRequests {
     pending_since: Option<Instant>,
     first_request: Option<Instant>,
     last_sent: Option<Instant>,
+    /// The last request that wasn't for a backlog: how long ago the decoder
+    /// last had to recover from anything but being slow.
+    last_recovery: Option<Instant>,
     /// Least time between requests; grows while keyframes don't help.
     gap: Duration,
     /// The gap already grew for the last request.
@@ -1786,7 +1836,8 @@ struct IdrRequests {
     deferred: Option<IdrReason>,
     /// How long a request may go unanswered before asking again.
     retry: Duration,
-    /// Least spacing after the last request before a fresh loss asks again.
+    /// Least spacing after the last request before a fresh loss or a decoder
+    /// that fell behind asks again.
     min_gap: Duration,
 }
 
@@ -1797,6 +1848,7 @@ impl Default for IdrRequests {
             pending_since: None,
             first_request: None,
             last_sent: None,
+            last_recovery: None,
             gap: Duration::ZERO,
             grew: false,
             deferred: None,
@@ -1849,6 +1901,21 @@ impl IdrRequests {
         if self.pending_since.is_some() {
             return self.retry_due(now);
         }
+        if reason == IdrReason::Backlog {
+            if self.deferred.is_some() {
+                // The held-back request brings the keyframe, at its own pace.
+                return self.retry_due(now);
+            }
+            // Backlogs can keep requests closer than STORM for a whole stream:
+            // don't let that keep the spacing of long-gone errors alive.
+            if self
+                .last_recovery
+                .is_none_or(|at| now.duration_since(at) >= Self::STORM)
+            {
+                self.gap = Duration::ZERO;
+                self.grew = false;
+            }
+        }
         match self.last_sent.map(|at| now.duration_since(at)) {
             Some(since) if since < Self::STORM => {
                 // A fresh transport loss after a usable IDR is a new episode.
@@ -1857,12 +1924,15 @@ impl IdrRequests {
                     self.gap = self.min_gap;
                     self.deferred = Some(reason);
                     self.grew = true;
-                } else if !self.grew {
+                } else if reason != IdrReason::Backlog && !self.grew {
                     self.gap = (self.gap * 2).clamp(self.min_gap, Self::MAX_GAP);
                     self.grew = true;
                 }
-                if since < self.gap {
-                    self.deferred.get_or_insert(reason);
+                if since < self.spacing(reason) {
+                    // Anything else outranks a held-back backlog.
+                    if matches!(self.deferred, None | Some(IdrReason::Backlog)) {
+                        self.deferred = Some(reason);
+                    }
                     return None;
                 }
             }
@@ -1871,7 +1941,19 @@ impl IdrRequests {
         Some(self.send(now, reason))
     }
 
+    /// Least time between the last request and one for `reason`.
+    fn spacing(&self, reason: IdrReason) -> Duration {
+        if reason == IdrReason::Backlog {
+            self.min_gap
+        } else {
+            self.gap
+        }
+    }
+
     fn send(&mut self, now: Instant, reason: IdrReason) -> IdrReason {
+        if reason != IdrReason::Backlog {
+            self.last_recovery = Some(now);
+        }
         self.pending_since = Some(now);
         self.first_request.get_or_insert(now);
         self.last_sent = Some(now);
@@ -1885,9 +1967,10 @@ impl IdrRequests {
     fn retry_due(&mut self, now: Instant) -> Option<IdrReason> {
         match (self.pending_since, self.last_sent) {
             (Some(at), _) if now.duration_since(at) >= self.retry => Some(self.send(now, IdrReason::Retry)),
-            (None, Some(last)) if now.duration_since(last) >= self.gap => {
-                self.deferred.map(|reason| self.send(now, reason))
-            }
+            (None, Some(last)) => self
+                .deferred
+                .filter(|&reason| now.duration_since(last) >= self.spacing(reason))
+                .map(|reason| self.send(now, reason)),
             _ => None,
         }
     }
@@ -1983,7 +2066,7 @@ mod tests {
         fn submit(&mut self, frame: EncodedFrame) -> SubmitResult {
             self.submitted.push(frame.frame_number);
             if !frame.keyframe && self.overloaded.contains(&frame.frame_number) {
-                SubmitResult::NeedKeyframe
+                SubmitResult::NeedKeyframe(KeyframeCause::Backlog)
             } else {
                 SubmitResult::Ok
             }
@@ -2002,7 +2085,11 @@ mod tests {
         }
     }
 
-    fn offer_batch(sink: &mut BacklogSink, batch: &[(u32, bool)], honour: bool) -> (Vec<Offered>, bool) {
+    fn offer_batch(
+        sink: &mut BacklogSink,
+        batch: &[(u32, bool)],
+        honour: bool,
+    ) -> (Vec<Offered>, Option<KeyframeCause>) {
         let mut gate = KeyframeGate::default();
         let offered = batch
             .iter()
@@ -2029,7 +2116,7 @@ mod tests {
         );
         assert_eq!(sink.submitted, [10, 12, 13]);
         // The keyframe arrived: no second request needed.
-        assert!(!waiting);
+        assert_eq!(waiting, None);
     }
 
     #[test]
@@ -2041,7 +2128,7 @@ mod tests {
         let (offered, waiting) = offer_batch(&mut sink, &[(19, false), (20, false), (21, false)], true);
         assert_eq!(offered, [Offered::Submitted, Offered::NeedKeyframe, Offered::Skipped]);
         assert_eq!(sink.submitted, [19, 20]);
-        assert!(waiting);
+        assert_eq!(waiting, Some(KeyframeCause::Backlog));
     }
 
     #[test]
@@ -2053,7 +2140,7 @@ mod tests {
         let (offered, waiting) = offer_batch(&mut sink, &[(1, false), (2, false)], false);
         assert_eq!(offered, [Offered::Submitted, Offered::Submitted]);
         assert_eq!(sink.submitted, [1, 2]);
-        assert!(!waiting);
+        assert_eq!(waiting, None);
     }
 
     #[test]
@@ -2650,6 +2737,160 @@ mod tests {
         // Running cleanly for a while: the next loss asks right away.
         let later = 30_000;
         assert_eq!(idr.want(ms(later), IdrReason::Loss), Some(IdrReason::Loss));
+    }
+
+    #[test]
+    fn an_error_outranks_a_backlog_the_loop_has_not_seen() {
+        let requests = DecoderRequests::default();
+        assert_eq!(requests.take(), None);
+        requests.set(KeyframeCause::Backlog);
+        assert_eq!(requests.take(), Some(KeyframeCause::Backlog));
+        requests.set(KeyframeCause::Error);
+        requests.set(KeyframeCause::Backlog);
+        assert_eq!(requests.take(), Some(KeyframeCause::Error));
+        assert_eq!(requests.take(), None, "one keyframe answers both");
+    }
+
+    /// Replays a 60 fps stream for 30 s into a decoder taking `decode_us` per
+    /// frame, with `DecodingSink`'s 300 ms backlog limit and a host that
+    /// answers 20 ms after each request. Returns when requests went out and
+    /// the longest wait from a flush to its keyframe, in milliseconds.
+    fn replay_slow_decoder(decode_us: u64, reason: IdrReason) -> (Vec<u64>, u64) {
+        const MAX_AGE_US: u64 = 300_000;
+        let t0 = Instant::now();
+        let mut idr = IdrRequests::default();
+        idr.adapt(
+            Duration::from_millis(3),
+            Duration::from_millis(1),
+            Duration::from_micros(16_667),
+        );
+        let mut queue = std::collections::VecDeque::from([0u64]);
+        let (mut busy_until, mut next_frame) = (0, 16_667);
+        let mut flushed_at = None;
+        let mut answer_at = None;
+        let (mut sent, mut longest) = (Vec::new(), 0);
+        for us in (0..30_000_000u64).step_by(1000) {
+            let now = t0 + Duration::from_micros(us);
+            let mut flush = false;
+            if us >= busy_until
+                && let Some(queued) = queue.pop_front()
+            {
+                if us - queued > MAX_AGE_US {
+                    flush = true;
+                } else {
+                    busy_until = us.max(busy_until) + decode_us;
+                }
+            }
+            if us >= next_frame {
+                next_frame += 16_667;
+                if answer_at.is_some_and(|at| us >= at) {
+                    answer_at = None;
+                    idr.keyframe_arrived();
+                    longest = longest.max(us - flushed_at.take().unwrap());
+                }
+                flush |= queue.front().is_some_and(|queued| us - queued > MAX_AGE_US);
+                if flushed_at.is_none() && !flush {
+                    queue.push_back(us);
+                }
+            }
+            let mut request = None;
+            if flush {
+                queue.clear();
+                flushed_at = Some(us);
+                request = idr.want(now, reason);
+            }
+            if request.or_else(|| idr.retry_due(now)).is_some() {
+                sent.push(us / 1000);
+                answer_at = Some(us + 20_000);
+            }
+        }
+        (sent, longest / 1000)
+    }
+
+    #[test]
+    fn a_slow_decoder_gets_its_keyframes_without_delay() {
+        // 45 fps from a 60 fps stream: a flush every 1.2 s or so.
+        let (sent, longest) = replay_slow_decoder(22_222, IdrReason::Backlog);
+        assert!((15..=30).contains(&sent.len()), "{sent:?}");
+        assert!(longest <= 40, "froze for {longest} ms");
+        // Taken for failures, the same flushes freeze the stream for seconds.
+        let (_, longest) = replay_slow_decoder(22_222, IdrReason::Decoder);
+        assert!(longest >= 1500, "{longest} ms");
+    }
+
+    #[test]
+    fn a_hung_decoder_asks_no_faster_than_its_queue_ages() {
+        let (sent, _) = replay_slow_decoder(60_000_000, IdrReason::Backlog);
+        assert!(sent.len() > 10, "{sent:?}");
+        assert!(sent.windows(2).all(|w| w[1] - w[0] >= 300), "{sent:?}");
+    }
+
+    #[test]
+    fn backlogs_wait_the_minimum_gap_and_leave_the_error_spacing_alone() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        // Errors right after each keyframe: 0, 250, 750, 1750.
+        assert_eq!(idr.want(ms(0), IdrReason::Decoder), Some(IdrReason::Decoder));
+        for (failed, sent) in [(50, 250), (300, 750), (800, 1750)] {
+            idr.keyframe_arrived();
+            assert_eq!(idr.want(ms(failed), IdrReason::Decoder), None);
+            assert_eq!(idr.retry_due(ms(sent - 1)), None);
+            assert_eq!(idr.retry_due(ms(sent)), Some(IdrReason::Decoder));
+        }
+        // Already asked for: nothing more to send.
+        assert_eq!(idr.want(ms(1760), IdrReason::Backlog), None);
+        idr.keyframe_arrived();
+        // This time it decodes, only too slowly: the minimum gap, not 2 s.
+        assert_eq!(idr.want(ms(1900), IdrReason::Backlog), None);
+        assert_eq!(idr.retry_due(ms(1999)), None);
+        assert_eq!(idr.retry_due(ms(2000)), Some(IdrReason::Backlog));
+        idr.keyframe_arrived();
+        // Failing again goes on from the spacing the errors had reached, and
+        // a backlog meanwhile doesn't bring that request forward.
+        assert_eq!(idr.want(ms(2050), IdrReason::Decoder), None);
+        assert_eq!(idr.want(ms(2400), IdrReason::Backlog), None);
+        assert_eq!(idr.want(ms(3600), IdrReason::Backlog), None);
+        assert_eq!(idr.retry_due(ms(3999)), None);
+        assert_eq!(idr.retry_due(ms(4000)), Some(IdrReason::Decoder));
+    }
+
+    #[test]
+    fn an_error_takes_over_a_held_back_backlog() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        assert_eq!(idr.want(ms(0), IdrReason::Decoder), Some(IdrReason::Decoder));
+        idr.keyframe_arrived();
+        assert_eq!(idr.want(ms(50), IdrReason::Decoder), None);
+        assert_eq!(idr.retry_due(ms(250)), Some(IdrReason::Decoder));
+        idr.keyframe_arrived();
+        assert_eq!(idr.want(ms(300), IdrReason::Backlog), None);
+        assert_eq!(idr.want(ms(310), IdrReason::Decoder), None);
+        assert_eq!(idr.retry_due(ms(749)), None);
+        assert_eq!(idr.retry_due(ms(750)), Some(IdrReason::Decoder));
+    }
+
+    #[test]
+    fn steady_backlogs_dont_keep_old_error_spacing_alive() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        idr.want(ms(0), IdrReason::Decoder);
+        for (failed, sent) in [(50, 250), (300, 750), (800, 1750)] {
+            idr.keyframe_arrived();
+            idr.want(ms(failed), IdrReason::Decoder);
+            assert_eq!(idr.retry_due(ms(sent)), Some(IdrReason::Decoder));
+        }
+        // Never 1.5 s without a request, but no errors either.
+        for t in [2950, 4150, 5350] {
+            idr.keyframe_arrived();
+            assert_eq!(idr.want(ms(t), IdrReason::Backlog), Some(IdrReason::Backlog));
+        }
+        idr.keyframe_arrived();
+        // A first error after that is a new one: the minimum gap.
+        assert_eq!(idr.want(ms(5400), IdrReason::Decoder), None);
+        assert_eq!(idr.retry_due(ms(5600)), Some(IdrReason::Decoder));
     }
 
     #[test]

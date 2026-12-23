@@ -423,7 +423,7 @@ impl Mirror {
                                     .as_mut()
                                     .map_or(SubmitResult::Ok, |decoder| decoder.submit(frame))
                             };
-                            if result == SubmitResult::NeedKeyframe {
+                            if let SubmitResult::NeedKeyframe(_) = result {
                                 self.decoder_keyframe_pending.notify_one();
                             }
                         }
@@ -510,7 +510,7 @@ async fn observe_mirror(
     stats.attached = Some(launch.elapsed());
     if let Some(decoder) = decoder.as_mut() {
         let pending = stats.decoder_keyframe_pending.clone();
-        decoder.attach_keyframe_requester(KeyframeRequester::new(move || pending.notify_one()));
+        decoder.attach_keyframe_requester(KeyframeRequester::new(move |_| pending.notify_one()));
         if let Err(error) = decoder.setup(FORMAT, WIDTH, HEIGHT, FPS) {
             eprintln!("WebTransport decoder setup: {error}");
             return ("decoder setup failed", stats);

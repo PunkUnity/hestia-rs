@@ -50,8 +50,12 @@ late: each is a reference for the next, so dropping one would cost a
 keyframe. Bursts (Wi-Fi, VPNs, a large keyframe) are decoded through and only
 the newest picture is shown. Only a decoder that cannot keep up at all
 (48 frames queued, or the oldest one waiting longer than 300 ms, or eight
-frame times at low frame rates) is flushed, and an IDR requested. Decoder errors flush the queue and request an IDR too;
-repeated failures space the requests out instead of flooding the host.
+frame times at low frame rates) is flushed, and an IDR requested. The
+decoder still works, so that request waits at most the spacing of a fresh
+loss (section 1), unless decoding failed and no picture has come out since:
+then it counts as a decoder error. Decoder errors flush the queue and
+request an IDR too; repeated failures space the requests out, up to 4 s
+apart, instead of flooding the host.
 
 ## 3. Decoders
 
@@ -358,7 +362,9 @@ GPU path matters even more there.
 The report's video sections, from the network to the screen:
 
 * **Video transport**: packets, frames assembled, frames lost, FEC
-  recoveries, IDR requests by cause, the reorder window, and the keyframe
+  recoveries, IDR requests by cause (*from decoder* counts errors, *from
+  decoder backlog* a decoder too slow for the stream), the reorder window,
+  and the keyframe
   request timing the round trip gave.
 * **Decoder totals**: the decoder in use as it calls itself (fallbacks and
   the GPU/CPU colour switch show up here), decoded, dropped, errors, resets,

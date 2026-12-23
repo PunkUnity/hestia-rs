@@ -47,7 +47,8 @@ pub use microphone::MicrophoneSender;
 pub use rtsp::SessionUrl;
 pub use session::StreamSession;
 pub use sink::{
-    AudioFormat, AudioSink, EncodedFrame, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink,
+    AudioFormat, AudioSink, EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat,
+    VideoSink,
 };
 
 /// Client preference for optional GameStream media encryption.

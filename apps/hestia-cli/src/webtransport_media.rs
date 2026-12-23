@@ -11,7 +11,8 @@ use hestia_core::stream::media_route::{AudioHandoff, Route, VideoAction, VideoRo
 use hestia_core::stream::sink::HdrMetadataSource;
 use hestia_core::stream::video::is_keyframe_bitstream;
 use hestia_core::stream::{
-    AudioFormat, AudioSink, EncodedFrame, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink,
+    AudioFormat, AudioSink, EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat,
+    VideoSink,
 };
 use hestia_webtransport::media::{
     AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VideoFrameAssembler, parse_opus_datagram,
@@ -55,7 +56,7 @@ impl RoutedVideo {
         let now = Instant::now();
         match self.route.select(source, frame.keyframe, now) {
             VideoAction::Skip => return SubmitResult::Ok,
-            VideoAction::RequestKeyframe => return SubmitResult::NeedKeyframe,
+            VideoAction::RequestKeyframe => return SubmitResult::NeedKeyframe(KeyframeCause::Error),
             VideoAction::Decode => {}
         }
         if source == Route::GameStream && self.mirror_frames != 0 && self.game_frames == 0 {
@@ -465,7 +466,8 @@ async fn receive(
                         loss_detected_at: None,
                         host_latency: None,
                     };
-                    if lock(video).submit(Route::WebTransport, frame) == SubmitResult::NeedKeyframe {
+                    // This path spaces its requests evenly, whatever the cause.
+                    if let SubmitResult::NeedKeyframe(_) = lock(video).submit(Route::WebTransport, frame) {
                         decoder_needs_keyframe = true;
                     }
                 }
