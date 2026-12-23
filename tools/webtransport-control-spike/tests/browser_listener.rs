@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hestia_webtransport::abi::{
     BrowserEndpoint, BrowserHandle, BrowserOptions, GamepadSnapshot, LaunchTicket,
@@ -624,5 +624,149 @@ async fn browser_gamepad_preserves_order_and_requires_an_enabled_offer() -> Resu
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "measures timing on the current test environment"]
+async fn gamepad_timing_with_and_without_media() -> Result<()> {
+    // Hermes polls at 4 ms. Keep input timestamps and host observations
+    // on the same monotonic clock to avoid clock synchronization error.
+    const POLL_PERIOD: Duration = Duration::from_millis(4);
+    const UPDATE_PERIOD: Duration = Duration::from_micros(8_333);
+    const UPDATES: i16 = 120;
+
+    async fn sample(with_media: bool) -> Result<()> {
+        let key = browser_key();
+        let key_bytes = key.public_key().as_ref().try_into()?;
+        let listener = bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        let request = request(listener.local_addr()?, ORIGIN_URL);
+        let pin = listener.certificate_hash();
+        let (ticket, source) = listener.media_offers().prepare_browser(&key_bytes)?;
+        let mut input = source.enable_gamepad().ok_or("controller queue is unavailable")?;
+        let (stop, server) = spawn(listener, key_bytes, Arc::new(AtomicBool::new(true)))?;
+        let client = client(pin)?;
+        let session = Session::from(client.connect(request).await?);
+        prove(&session, &key, &pin).await?;
+        assert!(hestia_webtransport::attach_media_with_video_repair(&session, ticket).await?);
+        let mut writer = open_gamepad(&session).await?.ok_or("controller stream was denied")?;
+        let sent = (0..UPDATES)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<OnceLock<Instant>>>();
+
+        let send_input = async {
+            sleep(Duration::from_millis(150)).await;
+            let mut ticks = tokio::time::interval(UPDATE_PERIOD);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            for i in 0..UPDATES {
+                ticks.tick().await;
+                sent[i as usize].set(Instant::now()).unwrap();
+                let state = GamepadState {
+                    sticks: [i, 0, 0, 0],
+                    ..GamepadState::default()
+                };
+                writer.update(Some(state)).await?;
+            }
+            Result::Ok(())
+        };
+        let poll_input = async {
+            let mut ticks = tokio::time::interval(POLL_PERIOD);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut delays = Vec::with_capacity(UPDATES as usize);
+            while delays.len() < UPDATES as usize {
+                ticks.tick().await;
+                while let Some(event) = input.poll() {
+                    let GamepadEvent::State(Some(state)) = event else {
+                        return Err("controller ended during timing sample".into());
+                    };
+                    assert_eq!(state.sticks[0] as usize, delays.len());
+                    let started = sent[delays.len()].get().ok_or("controller state was not timed")?;
+                    delays.push(started.elapsed());
+                }
+            }
+            Result::Ok(delays)
+        };
+        let (finished, mut done) = oneshot::channel();
+        let send_media = async {
+            if !with_media {
+                return Ok(());
+            }
+            let finished = &mut done;
+            let video = async {
+                let mut ticks = tokio::time::interval(Duration::from_micros(16_667));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                for sequence in 0.. {
+                    ticks.tick().await;
+                    let _ = source.try_video(sequence, u64::from(sequence) * 16_667, vec![0x42; 48_000]);
+                }
+            };
+            let opus = async {
+                let mut ticks = tokio::time::interval(Duration::from_millis(5));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                for sequence in 0.. {
+                    ticks.tick().await;
+                    let _ = source.try_opus(sequence, u64::from(sequence) * 5_000, [0x42; 320]);
+                }
+            };
+            tokio::select! {
+                _ = finished => (),
+                _ = video => (),
+                _ = opus => (),
+            }
+            Result::Ok(())
+        };
+        let mut video_datagrams = 0;
+        let mut opus_datagrams = 0;
+        let receive_media = async {
+            loop {
+                let datagram = match session.recv_datagram().await {
+                    Ok(datagram) => datagram,
+                    Err(error) => return Result::Err(error.into()),
+                };
+                match datagram.first() {
+                    Some(&VIDEO_DATAGRAM) => video_datagrams += 1,
+                    Some(&OPUS_DATAGRAM) => opus_datagrams += 1,
+                    _ => (),
+                }
+            }
+        };
+        let timing = async {
+            let ((), delays) = tokio::try_join!(send_input, poll_input)?;
+            let _ = finished.send(());
+            Result::Ok(delays)
+        };
+        let mut delays = timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = async { tokio::try_join!(timing, send_media).map(|(delays, ())| delays) } => result,
+                result = receive_media, if with_media => {
+                    result?;
+                    Err("media observation ended before controller sampling finished".into())
+                }
+            }
+        })
+        .await??;
+        assert_eq!(delays.len(), UPDATES as usize);
+        if with_media {
+            assert!(video_datagrams > 0 && opus_datagrams > 0);
+        }
+        delays.sort_unstable();
+        let ms = |p: usize| delays[(p * delays.len()).div_ceil(100) - 1].as_secs_f64() * 1_000.0;
+        println!(
+            "media={with_media} updates={} video_datagrams={video_datagrams} opus_datagrams={opus_datagrams} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+            delays.len(),
+            ms(50),
+            ms(95),
+            ms(99),
+            ms(100)
+        );
+        writer.finish()?;
+        session.close(0, "timing sample complete");
+        let _ = stop.send(());
+        server.await?;
+        Ok(())
+    }
+
+    sample(false).await?;
+    sample(true).await?;
     Ok(())
 }

@@ -70,6 +70,16 @@ and persist enrolled public keys, enforce current access policy, and deliver
 and rotate the browser TLS identity. The native paired listener authenticates
 its own sessions with the GameStream client certificate.
 
+To sample controller arrival with and without media, run the opt-in
+loopback benchmark from the repository root. The report measures from
+each client write to the host's controller queue poll.
+
+```sh
+cargo test --locked --manifest-path tools/webtransport-control-spike/Cargo.toml \
+  --features software-decode --test browser_listener \
+  gamepad_timing_with_and_without_media -- --ignored --nocapture
+```
+
 ## Verify browser video over datagrams
 
 After building the Chromium fixture and WASM bindings, generate a small
