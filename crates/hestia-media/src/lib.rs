@@ -65,6 +65,8 @@ pub mod picture_mailbox;
 mod pyrowave;
 #[cfg(target_os = "linux")]
 mod pyrowave_dmabuf;
+#[cfg(target_os = "linux")]
+mod pyrowave_readback;
 #[cfg(feature = "openh264")]
 pub mod software_h264;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]

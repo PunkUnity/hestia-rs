@@ -5,6 +5,8 @@ use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -17,8 +19,12 @@ use crate::decode::DecodeStats;
 use crate::decode::FrameTiming;
 use crate::native_picture::{GpuOutput, NativePicture, PlanarPicture, PlanePool};
 #[cfg(target_os = "linux")]
-use crate::pyrowave_dmabuf::{GpuApi, GpuDecode, Ring, SdkDevice};
+use crate::pyrowave_dmabuf::{Colour, GpuApi, GpuDecode, Ring, SdkDevice};
+#[cfg(target_os = "linux")]
+use crate::pyrowave_readback::ReadBack;
 use crate::{DecodedFrame, DecoderChoice, EncodedFrame, FrameBuffer, FrameDecoder, VideoCodec, VideoFormat};
+#[cfg(target_os = "linux")]
+use hestia_stream::sink::HdrMetadataSource;
 
 type Handle = *mut c_void;
 type Destroy = unsafe extern "C" fn(Handle);
@@ -27,6 +33,21 @@ const FORMAT: VideoFormat = VideoFormat {
     ten_bit: false,
     yuv444: false,
 };
+/// HDR10, or SDR from a host whose screen isn't in HDR mode (Linux).
+#[cfg(target_os = "linux")]
+const TEN_BIT: VideoFormat = VideoFormat {
+    ten_bit: true,
+    ..FORMAT
+};
+
+/// Whether the last HDR launch could offer 10 bits, for the stream report.
+#[cfg(target_os = "linux")]
+static TEN_BIT_OFFER: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ten_bit_offer() -> Option<String> {
+    TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
 
 #[repr(C)]
 struct DecoderInfo {
@@ -132,6 +153,7 @@ struct Decoder {
     api: Arc<Api>,
     device: Handle,
     decoder: Handle,
+    format: VideoFormat,
     width: u32,
     height: u32,
     gpu: Option<Arc<GpuOutput>>,
@@ -146,6 +168,9 @@ struct Decoder {
 struct SharedOutput {
     /// Pictures the window imports; without them every picture is copied.
     ring: Option<Ring>,
+    /// 10-bit pictures to copy: the SDK's own read-back has 8 bits.
+    copies: Option<ReadBack>,
+    hdr: Option<HdrMetadataSource>,
     /// Why pictures are copied for the whole stream.
     copy_reason: Option<String>,
     /// The last picture stayed in GPU memory.
@@ -179,8 +204,13 @@ impl Drop for Decoder {
                 (self.api.decoder_destroy)(self.decoder);
             }
             #[cfg(target_os = "linux")]
-            if let Some(ring) = &mut self.shared.ring {
-                ring.destroy();
+            {
+                if let Some(ring) = &mut self.shared.ring {
+                    ring.destroy();
+                }
+                if let Some(copies) = &mut self.shared.copies {
+                    copies.destroy();
+                }
             }
             if !self.device.is_null() {
                 (self.api.device_destroy)(self.device);
@@ -207,12 +237,88 @@ fn open_device(
     gpu: Option<Arc<GpuOutput>>,
     allow_software_icd: bool,
 ) -> Result<DecoderChoice, String> {
-    let decoder = Decoder::new(width, height, gpu, allow_software_icd)?;
+    let decoder = Decoder::new(FORMAT, width, height, gpu, allow_software_icd)?;
     Ok((Box::new(decoder), vec![FORMAT]))
 }
 
+/// Like [`open`], for an HDR launch: only 10 bits. The error is what is
+/// missing for that. `strict`: a copy through CPU memory counts as missing.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_ten_bit(
+    width: u32,
+    height: u32,
+    gpu: Option<Arc<GpuOutput>>,
+    strict: bool,
+) -> Result<DecoderChoice, String> {
+    let opened = can_show_ten_bit(gpu.as_deref())
+        .and_then(|()| crate::wayland_colour::hdr_screen())
+        .and_then(|()| Decoder::new(TEN_BIT, width, height, gpu, false))
+        .and_then(|mut decoder| {
+            if strict {
+                decoder.require_gpu_output()?;
+            }
+            Ok(decoder)
+        });
+    let answer = match &opened {
+        Ok(decoder) => format!("offered ({})", decoder.name()),
+        Err(missing) => format!("not offered: {missing}"),
+    };
+    log::info!("HDR video (PyroWave): {answer}");
+    *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
+    opened.map(|decoder| (Box::new(decoder) as Box<dyn FrameDecoder>, vec![TEN_BIT]))
+}
+
+#[cfg(target_os = "linux")]
+fn can_show_ten_bit(gpu: Option<&GpuOutput>) -> Result<(), String> {
+    if gpu.is_some_and(GpuOutput::ten_bit) {
+        Ok(())
+    } else {
+        Err("the window's GPU renderer doesn't draw 10-bit pictures".into())
+    }
+}
+
+/// Whether Strict GPU-only can be kept: nothing makes the decoder copy, and
+/// the window imports its pictures.
+#[cfg(target_os = "linux")]
+fn keeps_in_gpu_memory(gpu_video: bool, copy_reason: Option<&str>, imports: bool) -> Result<(), String> {
+    if !gpu_video {
+        return Err("Strict GPU-only needs GPU video. Turn on GPU video in stream settings.".into());
+    }
+    let why = match copy_reason {
+        Some(why) => why,
+        None if !imports => "the window cannot import PyroWave pictures",
+        None => return Ok(()),
+    };
+    Err(format!(
+        "Strict GPU-only is on, and PyroWave would copy pictures through CPU memory here: {why}"
+    ))
+}
+
+/// Whether a 10-bit frame is SDR. Hermes says so in each frame: byte 7, the
+/// end of the start-of-frame header, has colour bits that the 0.5 decoder
+/// doesn't read.
+#[cfg(target_os = "linux")]
+fn ten_bit_frame_is_sdr(data: &[u8]) -> Result<bool, String> {
+    match data.get(7) {
+        // BT.2020 primaries, PQ, BT.2020 matrix, limited range.
+        Some(0x78) => Ok(false),
+        // BT.709, limited range.
+        Some(0x40) => Ok(true),
+        Some(other) => Err(format!(
+            "The host sent 10-bit PyroWave video in colours this client doesn't know ({other:#04x})"
+        )),
+        None => Err("The host sent a 10-bit PyroWave frame without a header".into()),
+    }
+}
+
 impl Decoder {
-    fn new(width: u32, height: u32, gpu: Option<Arc<GpuOutput>>, allow_software_icd: bool) -> Result<Self, String> {
+    fn new(
+        format: VideoFormat,
+        width: u32,
+        height: u32,
+        gpu: Option<Arc<GpuOutput>>,
+        allow_software_icd: bool,
+    ) -> Result<Self, String> {
         if !crate::video_decoder::PYROWAVE_SUPPORTED {
             return Err("PyroWave needs a 64-bit Android app and Vulkan GPU".into());
         }
@@ -227,6 +333,7 @@ impl Decoder {
             api: api.clone(),
             device: ptr::null_mut(),
             decoder: ptr::null_mut(),
+            format,
             width,
             height,
             gpu,
@@ -276,6 +383,7 @@ impl Decoder {
         session.open_decoder(allow_software_icd)?;
         #[cfg(target_os = "linux")]
         {
+            session.prepare_copies()?;
             session.shared.copy_reason = copy_reason;
         }
         Ok(session.announce())
@@ -324,6 +432,7 @@ impl Decoder {
             return Err("PyroWave could not open it".into());
         }
         self.open_decoder(allow_software_icd)?;
+        self.prepare_copies()?;
         Ok(true)
     }
 
@@ -364,8 +473,12 @@ impl Decoder {
         if !output.dmabuf() {
             return Err("the window cannot import DMA-BUF pictures".into());
         }
-        if !output.planar_dmabuf() {
-            return Err("the window could not import PyroWave pictures before".into());
+        if !self.window_imports() {
+            return Err(if self.format.ten_bit {
+                "the window cannot import linear R16 images".into()
+            } else {
+                "the window could not import PyroWave pictures before".into()
+            });
         }
         let api = self.api.gpu.clone()?;
         if any_device {
@@ -395,19 +508,109 @@ impl Decoder {
             return Err("PyroWave draws its pictures on this GPU, which needs a copy".into());
         }
         self.open_decoder(any_device)?;
+        let format = if self.format.ten_bit {
+            vk::Format::R16_UNORM
+        } else {
+            vk::Format::R8_UNORM
+        };
+        let size = (self.width, self.height);
+        // SAFETY: the handles are this session's own, on this thread only.
+        let ring = self.with_sdk_device(|sdk| unsafe { Ring::new(api, sdk, size, format) })?;
+        self.shared.ring = Some(ring);
+        self.shared.in_use = true;
+        Ok(())
+    }
+
+    /// Whether the window takes this stream's pictures from GPU memory now.
+    #[cfg(target_os = "linux")]
+    fn window_imports(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| {
+            if self.format.ten_bit {
+                gpu.planar_ten_bit_dmabuf()
+            } else {
+                gpu.planar_dmabuf()
+            }
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_sdk_device<T>(&self, make: impl FnOnce(&SdkDevice<'_>) -> Result<T, String>) -> Result<T, String> {
         let (entry, instance, physical, device) = self.vulkan()?;
-        let sdk = SdkDevice {
+        make(&SdkDevice {
             entry: &entry,
             instance: &instance,
             physical,
             device,
             sdk: self.device,
-        };
+        })
+    }
+
+    /// Makes what copying 10-bit pictures takes; 8-bit ones need nothing.
+    #[cfg(target_os = "linux")]
+    fn prepare_copies(&mut self) -> Result<(), String> {
+        if !self.format.ten_bit || self.shared.copies.is_some() {
+            return Ok(());
+        }
+        // SAFETY: a live device.
+        if unsafe { (self.api.prefers_fragment)(self.device) } {
+            return Err("PyroWave decodes only 8-bit video on this GPU".into());
+        }
+        let (api, size) = (self.api.gpu.clone()?, (self.width, self.height));
         // SAFETY: the handles are this session's own, on this thread only.
-        let ring = unsafe { Ring::new(api, &sdk, (self.width, self.height), vk::Format::R8_UNORM) }?;
-        self.shared.ring = Some(ring);
-        self.shared.in_use = true;
+        let copies = self.with_sdk_device(|sdk| unsafe { ReadBack::new(api, sdk, size) })?;
+        self.shared.copies = Some(copies);
         Ok(())
+    }
+
+    /// Decodes the pushed 10-bit frame and copies it out as 16-bit samples.
+    #[cfg(target_os = "linux")]
+    fn copy_ten_bit(
+        &mut self,
+        colour: Colour,
+        out: &mut DecodedFrame,
+        mut timing: FrameTiming,
+    ) -> Result<Option<FrameTiming>, String> {
+        let gpu = self.gpu.as_ref();
+        // Read on both sides of `ten_bit`: see `decode_shared`.
+        let was_available = gpu.is_some_and(|gpu| gpu.available());
+        if !gpu.is_some_and(|gpu| gpu.ten_bit()) {
+            if gpu.is_some_and(|gpu| !(was_available && gpu.available()) && gpu.failure().is_none()) {
+                // The renderer is away and may come back.
+                return Ok(None);
+            }
+            return self.stop("The window can no longer draw 10-bit video".into());
+        }
+        // The first picture that can't stay in GPU memory after all.
+        if let Err(why) = self.prepare_copies() {
+            return self.stop(format!("PyroWave cannot copy 10-bit pictures here: {why}"));
+        }
+        let Some(copies) = &mut self.shared.copies else {
+            return Ok(None);
+        };
+        // SAFETY: made for this decoder, on its device.
+        match unsafe { copies.decode(self.decoder, colour, &self.pool) } {
+            GpuDecode::Picture(picture) => {
+                timing.codec_output_at = Instant::now();
+                out.width = self.width;
+                out.height = self.height;
+                out.buffer = FrameBuffer::Native(picture);
+                Ok(Some(timing))
+            }
+            GpuDecode::Busy => Ok(None),
+            GpuDecode::Unusable(why) => self.stop(why),
+            GpuDecode::Fatal(why) => {
+                self.shared.abandoned = true;
+                self.stop(why)
+            }
+        }
+    }
+
+    /// Ends the stream.
+    #[cfg(target_os = "linux")]
+    fn stop<T>(&mut self, why: String) -> Result<T, String> {
+        log::warn!("PyroWave decoder stopped: {why}");
+        self.shared.failed = Some(why.clone());
+        Err(why)
     }
 
     /// Decodes the pushed frame into GPU memory; `None` when it has to be
@@ -415,26 +618,28 @@ impl Decoder {
     #[cfg(target_os = "linux")]
     fn decode_shared(
         &mut self,
+        colour: Colour,
         out: &mut DecodedFrame,
         timing: &mut FrameTiming,
     ) -> Option<Result<Option<FrameTiming>, String>> {
-        let imports = self.gpu.as_ref().is_some_and(|gpu| gpu.planar_dmabuf());
-        // Read after `imports`: a renderer that pauses in between is away,
-        // not unable to show the picture.
-        let available = self.gpu.as_ref().is_some_and(|gpu| gpu.available());
+        // Read on both sides of `imports`: a renderer that pauses or comes back
+        // in between is away, not unable to show the picture.
+        let was_available = self.gpu.as_ref().is_some_and(|gpu| gpu.available());
+        let imports = self.window_imports();
+        let available = was_available && self.gpu.as_ref().is_some_and(|gpu| gpu.available());
         let shared = &mut self.shared;
         if imports
             && shared.copy_reason.is_none()
             && let Some(ring) = &mut shared.ring
         {
             // SAFETY: the ring was made for this decoder, on its device.
-            match unsafe { ring.decode(self.decoder, Colorimetry::Bt709Limited) } {
+            match unsafe { ring.decode(self.decoder, colour) } {
                 GpuDecode::Picture(picture) => {
                     timing.codec_output_at = Instant::now();
                     shared.in_use = true;
                     out.width = self.width;
                     out.height = self.height;
-                    out.buffer = FrameBuffer::Native(NativePicture::Dmabuf(picture));
+                    out.buffer = FrameBuffer::Native(picture);
                     return Some(Ok(Some(*timing)));
                 }
                 GpuDecode::Busy => {
@@ -480,6 +685,9 @@ impl FrameDecoder for Decoder {
         if self.shared.in_use {
             return "PyroWave (Vulkan, zero-copy)";
         }
+        if self.format.ten_bit {
+            return "PyroWave (Vulkan, 16-bit readback)";
+        }
         "PyroWave (Vulkan, I420 readback)"
     }
 
@@ -489,30 +697,25 @@ impl FrameDecoder for Decoder {
     }
 
     #[cfg(target_os = "linux")]
+    fn attach_hdr_metadata(&mut self, source: HdrMetadataSource) {
+        self.shared.hdr = Some(source);
+    }
+
+    #[cfg(target_os = "linux")]
     fn terminal_error(&self) -> Option<&str> {
         self.shared.failed.as_deref()
     }
 
     #[cfg(target_os = "linux")]
     fn require_gpu_output(&mut self) -> Result<(), String> {
-        let Some(gpu) = &self.gpu else {
-            return Err("Strict GPU-only needs GPU video. Turn on GPU video in stream settings.".into());
-        };
-        let why = match &self.shared.copy_reason {
-            Some(why) => why.as_str(),
-            None if !gpu.planar_dmabuf() => "the window cannot import PyroWave pictures",
-            None => {
-                self.shared.strict = true;
-                return Ok(());
-            }
-        };
-        Err(format!(
-            "Strict GPU-only is on, and PyroWave would copy pictures through CPU memory here: {why}"
-        ))
+        let gpu_video = self.gpu.is_some();
+        keeps_in_gpu_memory(gpu_video, self.shared.copy_reason.as_deref(), self.window_imports())?;
+        self.shared.strict = true;
+        Ok(())
     }
 
     fn supports(&self, format: VideoFormat) -> bool {
-        format == FORMAT
+        format == self.format
     }
     fn configure(&mut self, format: VideoFormat, width: u32, height: u32, _: u32) -> Result<(), String> {
         if !self.supports(format) || (width, height) != (self.width, self.height) {
@@ -540,6 +743,25 @@ impl FrameDecoder for Decoder {
         if frame.data.is_empty() || frame.data.len() > 64 * 1024 * 1024 {
             return Err("Invalid PyroWave frame length".into());
         }
+        #[cfg(target_os = "linux")]
+        let colour = if self.format.ten_bit {
+            let sdr = match ten_bit_frame_is_sdr(&frame.data) {
+                Ok(sdr) => sdr,
+                Err(why) => return self.stop(why),
+            };
+            let host = self.shared.hdr.as_ref();
+            Colour {
+                colorimetry: Colorimetry::Bt709Limited.for_ten_bit(sdr),
+                sdr,
+                metadata: host.and_then(|host| host.lock().unwrap_or_else(|p| p.into_inner()).metadata),
+            }
+        } else {
+            Colour {
+                colorimetry: Colorimetry::Bt709Limited,
+                sdr: false,
+                metadata: None,
+            }
+        };
         // SAFETY: complete owned access unit; the SDK copies the packet.
         unsafe {
             (self.api.clear)(self.decoder);
@@ -552,8 +774,12 @@ impl FrameDecoder for Decoder {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Some(result) = self.decode_shared(out, &mut timing) {
+        if let Some(result) = self.decode_shared(colour, out, &mut timing) {
             return result;
+        }
+        #[cfg(target_os = "linux")]
+        if self.format.ten_bit {
+            return self.copy_ten_bit(colour, out, timing);
         }
         let (w, h) = (self.width as usize, self.height as usize);
         let color = Colorimetry::Bt709Limited;
@@ -605,6 +831,43 @@ mod tests {
         for size in [(0, 720), (1279, 720), (1280, 721), (8194, 2)] {
             assert!(open(size.0, size.1, None).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ten_bit_frames_name_their_colours() {
+        let frame = |tag| [0, 0, 0, 0x80, 1, 0, 0, tag, 9];
+        assert_eq!(ten_bit_frame_is_sdr(&frame(0x78)), Ok(false));
+        assert_eq!(ten_bit_frame_is_sdr(&frame(0x40)), Ok(true));
+        // 8-bit streams leave it at 0; the rest are mixtures, full range or
+        // 4:4:4.
+        for tag in [0, 0x08, 0x38, 0x48, 0x58, 0x68, 0x7c, 0xc0, 0xf8, 0xff] {
+            let why = ten_bit_frame_is_sdr(&frame(tag)).unwrap_err();
+            assert!(why.contains(&format!("{tag:#04x}")), "{why}");
+        }
+        assert!(ten_bit_frame_is_sdr(&frame(0x78)[..7]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_gpu_only_takes_no_copied_pictures() {
+        assert!(keeps_in_gpu_memory(true, None, true).is_ok());
+        let copied = keeps_in_gpu_memory(true, Some("the window cannot import linear R16 images"), false);
+        assert!(copied.unwrap_err().ends_with("linear R16 images"));
+        assert!(keeps_in_gpu_memory(true, None, false).is_err());
+        assert!(keeps_in_gpu_memory(false, None, true).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ten_bit_needs_a_renderer_that_draws_it() {
+        assert!(can_show_ten_bit(None).is_err());
+        let status = Arc::new(GpuRendererStatus::default());
+        let output = GpuOutput::new(status.clone());
+        status.ready();
+        assert!(can_show_ten_bit(Some(&output)).is_err());
+        status.set_ten_bit(true);
+        assert!(can_show_ten_bit(Some(&output)).is_ok());
     }
 
     // Packet produced by the pinned Hermes encoder API, neutral chroma and
@@ -695,7 +958,7 @@ mod tests {
         let status = Arc::new(GpuRendererStatus::default());
         status.set_dmabuf(None);
         status.ready();
-        let open = || Decoder::new(128, 96, Some(Arc::new(GpuOutput::new(status.clone()))), true).unwrap();
+        let open = || Decoder::new(FORMAT, 128, 96, Some(Arc::new(GpuOutput::new(status.clone()))), true).unwrap();
         let mut decoder = open();
         if let Some(why) = decoder.shared.copy_reason.clone() {
             // Set where the GPU can do it (CI's software driver can't), so
@@ -764,5 +1027,61 @@ mod tests {
         status.planar_dmabuf_failed("test".into());
         assert!(decoder.decode(&encoded(3), &mut out).is_err());
         assert!(decoder.terminal_error().unwrap().contains("Strict GPU-only"));
+    }
+
+    /// The 8-bit fixture, marked as Hermes marks 10-bit video: decoded into
+    /// 16-bit planes it has the same levels, as fractions of the range.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the PyroWave 0.5 runtime and a Vulkan ICD"]
+    fn decodes_reference_frame_on_vulkan_in_ten_bits() {
+        let status = Arc::new(GpuRendererStatus::default());
+        status.set_dmabuf(None);
+        status.set_ten_bit(true);
+        status.set_planar_ten_bit_dmabuf(true);
+        status.ready();
+        let output = Arc::new(GpuOutput::new(status.clone()));
+        // CI's software driver can't share pictures, but it can copy them.
+        let mut decoder = Decoder::new(TEN_BIT, 128, 96, Some(output), true).unwrap();
+        assert!(decoder.supports(TEN_BIT) && !decoder.supports(FORMAT));
+        let tagged = |frame_number, tag| {
+            let mut frame = encoded(frame_number);
+            frame.data[7] = tag;
+            frame
+        };
+        let mut out = DecodedFrame::default();
+        if decoder.shared.ring.is_some() {
+            assert!(decoder.decode(&tagged(1, 0x78), &mut out).unwrap());
+            let FrameBuffer::Native(NativePicture::Dmabuf(picture)) = &out.buffer else {
+                panic!("expected a picture in GPU memory")
+            };
+            assert!(picture.ten_bit && !picture.sdr && picture.split_planes().is_some());
+            assert_eq!(picture.colorimetry, Colorimetry::Bt2020Limited);
+        }
+        if let Some(why) = &decoder.shared.copy_reason {
+            assert!(std::env::var_os("HESTIA_EXPECT_ZERO_COPY").is_none(), "{why}");
+        }
+        // The window stops importing R16: copied, still in 16 bits.
+        status.planar_ten_bit_dmabuf_failed("test".into());
+        assert!(decoder.decode(&tagged(2, 0x40), &mut out).unwrap());
+        assert_eq!(decoder.name(), "PyroWave (Vulkan, 16-bit readback)");
+        let FrameBuffer::Native(NativePicture::P010(picture)) = &out.buffer else {
+            panic!("expected 16-bit planes")
+        };
+        assert!(picture.sdr);
+        assert_eq!(picture.colorimetry, Colorimetry::Bt709Limited);
+        let (y, uv) = picture.planes();
+        for (i, &luma) in y.iter().enumerate() {
+            let want = if i % 128 < 64 { 40 } else { 200 } * 257;
+            assert!(luma.abs_diff(want) <= 2 * 257, "luma {i}: {luma}");
+        }
+        assert!(uv.iter().all(|c| c.abs_diff(128 * 257) <= 2 * 257));
+        // Without a renderer it waits; colours it doesn't know end it.
+        status.pause();
+        assert!(!decoder.decode(&tagged(3, 0x78), &mut out).unwrap());
+        assert!(decoder.terminal_error().is_none());
+        status.ready();
+        assert!(decoder.decode(&tagged(4, 0), &mut out).is_err());
+        assert!(decoder.terminal_error().unwrap().contains("0x00"));
     }
 }

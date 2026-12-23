@@ -62,6 +62,7 @@ type DestroyImage = unsafe extern "C" fn(EglDisplay, EglImage) -> u32;
 type CreateSync = unsafe extern "C" fn(EglDisplay, u32, *const EglInt) -> EglSync;
 type ClientWaitSync = unsafe extern "C" fn(EglDisplay, EglSync, EglInt, u64) -> EglInt;
 type DestroySync = unsafe extern "C" fn(EglDisplay, EglSync) -> u32;
+type QueryModifiers = unsafe extern "C" fn(EglDisplay, EglInt, EglInt, *mut u64, *mut u32, *mut EglInt) -> u32;
 type QueryDisplayAttrib = unsafe extern "C" fn(EglDisplay, EglInt, *mut EglAttrib) -> u32;
 type QueryDeviceString = unsafe extern "C" fn(*mut c_void, EglInt) -> *const c_char;
 
@@ -77,6 +78,9 @@ pub struct DmabufImporter {
     /// `EGL_EXT_image_dma_buf_import_modifiers`: tiled and compressed
     /// buffers can be imported.
     modifiers: bool,
+    /// Linear `R16` images can be imported and sampled as ordinary textures:
+    /// 10-bit pictures with separate chroma planes.
+    pub linear_r16: bool,
     /// The display's GPU, for decoding on the same one.
     pub render_node: Option<PathBuf>,
 }
@@ -139,6 +143,12 @@ impl DmabufImporter {
             let wait_sync = proc_address(c"eglClientWaitSyncKHR").ok_or_else(|| missing("eglClientWaitSyncKHR"))?;
             let destroy_sync = proc_address(c"eglDestroySyncKHR").ok_or_else(|| missing("eglDestroySyncKHR"))?;
             let render_node = render_node(display, query_string, &proc_address);
+            let linear_r16 = modifiers
+                && proc_address(c"eglQueryDmaBufModifiersEXT").is_some_and(|query| {
+                    let query = std::mem::transmute::<*mut c_void, QueryModifiers>(query);
+                    let found = texture_modifiers(display, query, DRM_FORMAT_R16);
+                    found.contains(&DRM_FORMAT_MOD_LINEAR)
+                });
             Ok(Self {
                 display,
                 create_image: std::mem::transmute::<*mut c_void, CreateImage>(create_image),
@@ -148,6 +158,7 @@ impl DmabufImporter {
                 destroy_sync: std::mem::transmute::<*mut c_void, DestroySync>(destroy_sync),
                 get_error,
                 modifiers,
+                linear_r16,
                 render_node,
             })
         }
@@ -263,6 +274,36 @@ impl DmabufImporter {
     }
 }
 
+/// The modifiers EGL imports `fourcc` with as an ordinary texture; none when
+/// it doesn't take the format. The renderer can't sample the external-only
+/// ones.
+unsafe fn texture_modifiers(display: EglDisplay, query: QueryModifiers, fourcc: u32) -> Vec<u64> {
+    let fourcc = fourcc as EglInt;
+    let mut count = 0;
+    // SAFETY: with no room for any, EGL only counts them; then the arrays
+    // have room for `count`.
+    unsafe {
+        if query(display, fourcc, 0, ptr::null_mut(), ptr::null_mut(), &mut count) == 0 || count <= 0 {
+            return Vec::new();
+        }
+        let (mut modifiers, mut external_only) = (vec![0; count as usize], vec![1; count as usize]);
+        let room = count;
+        if query(
+            display,
+            fourcc,
+            room,
+            modifiers.as_mut_ptr(),
+            external_only.as_mut_ptr(),
+            &mut count,
+        ) == 0
+        {
+            return Vec::new();
+        }
+        let found = modifiers.into_iter().zip(external_only).take(count.max(0) as usize);
+        found.filter(|&(_, external)| external == 0).map(|(m, _)| m).collect()
+    }
+}
+
 /// The display's DRM render node (`EGL_EXT_device_query` and
 /// `EGL_EXT_device_drm_render_node`), if EGL tells.
 unsafe fn render_node(
@@ -358,6 +399,38 @@ impl Drop for ImportedNv12<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_modifiers_for_ordinary_textures_count() {
+        /// R16: a tiled modifier, and linear ones for external textures
+        /// only. Anything else: linear.
+        unsafe extern "C" fn query(
+            _: EglDisplay,
+            fourcc: EglInt,
+            room: EglInt,
+            modifiers: *mut u64,
+            external_only: *mut u32,
+            count: *mut EglInt,
+        ) -> u32 {
+            let known: &[(u64, u32)] = match fourcc as u32 {
+                DRM_FORMAT_R16 => &[(7, 0), (DRM_FORMAT_MOD_LINEAR, 1)],
+                DRM_FORMAT_R8 => &[(DRM_FORMAT_MOD_LINEAR, 0)],
+                _ => return 0,
+            };
+            unsafe {
+                *count = known.len() as EglInt;
+                for (i, &(modifier, external)) in known.iter().enumerate().take(room as usize) {
+                    *modifiers.add(i) = modifier;
+                    *external_only.add(i) = external;
+                }
+            }
+            1
+        }
+        let found = |fourcc| unsafe { texture_modifiers(ptr::null_mut(), query, fourcc) };
+        assert_eq!(found(DRM_FORMAT_R16), [7]);
+        assert_eq!(found(DRM_FORMAT_R8), [DRM_FORMAT_MOD_LINEAR]);
+        assert!(found(DRM_FORMAT_GR1616).is_empty());
+    }
 
     #[test]
     fn drm_fourccs_match_the_kernel_codes() {

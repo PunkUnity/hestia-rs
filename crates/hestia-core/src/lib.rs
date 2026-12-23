@@ -577,7 +577,12 @@ impl LaunchedSession {
             .iter()
             .copied()
             .filter(|f| (f.codec == VideoCodec::PyroWave) == (preferred == Some(VideoCodec::PyroWave)))
-            .filter(|f| self.request.hdr || !f.ten_bit)
+            .filter(|f| match f.codec {
+                // The host's display may be in HDR by now, and an 8-bit
+                // stream of that has wrong colours: 10-bit or nothing.
+                VideoCodec::PyroWave if self.request.hdr => f.ten_bit && self.server_info.pyrowave_hdr10,
+                _ => self.request.hdr || !f.ten_bit,
+            })
             .collect();
         video_formats.sort_by_key(|f| (!f.ten_bit, preferred.is_some_and(|codec| f.codec != codec)));
         if video_formats.is_empty() {
@@ -1594,7 +1599,7 @@ impl HestiaClient {
 
         let (settings, video) = select(&server_info)?;
         if settings.codec == CodecPreference::PyroWave {
-            if settings.video_range.is_hdr() {
+            if settings.video_range.is_hdr() && !server_info.pyrowave_hdr10 {
                 return Err(CoreError::Invalid(
                     "PyroWave requires SDR. Turn off HDR in stream settings.".into(),
                 ));
@@ -2057,6 +2062,27 @@ mod tests {
             );
         }
         assert!(session("", CodecPreference::PyroWave).stream_config(&[H264]).is_err());
+    }
+
+    #[test]
+    fn an_hdr_launch_offers_pyrowave_in_ten_bits_only() {
+        let pyro = VideoFormat {
+            codec: VideoCodec::PyroWave,
+            ..H264
+        };
+        let ten = VideoFormat { ten_bit: true, ..pyro };
+        let offered = |hdr, capable, formats: &[VideoFormat]| {
+            let mut launched = session("", CodecPreference::PyroWave);
+            launched.request.hdr = hdr;
+            launched.server_info.pyrowave_hdr10 = capable;
+            launched.stream_config(formats).ok().map(|c| c.video_formats)
+        };
+        assert_eq!(offered(true, true, &[pyro, ten, HEVC10]), Some(vec![ten]));
+        assert_eq!(offered(true, true, &[pyro]), None);
+        assert_eq!(offered(true, false, &[pyro, ten]), None);
+        for capable in [true, false] {
+            assert_eq!(offered(false, capable, &[pyro, ten]), Some(vec![pyro]));
+        }
     }
 
     #[test]

@@ -1214,6 +1214,11 @@ impl Controller {
                         "Vulkan Video HDR10 offer",
                         hestia_media::vulkan_video::ten_bit_offer().unwrap_or_else(|| "not checked".into()),
                     );
+                    r.field(
+                        section,
+                        "PyroWave HDR10 offer",
+                        hestia_media::video_decoder::pyrowave_ten_bit_offer().unwrap_or_else(|| "not checked".into()),
+                    );
                 }
                 r.field("Decoder totals", "decoded", decode.decoded.load(Ordering::Relaxed));
                 r.field("Decoder totals", "dropped", decode.dropped.load(Ordering::Relaxed));

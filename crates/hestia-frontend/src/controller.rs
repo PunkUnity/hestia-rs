@@ -1098,9 +1098,9 @@ impl Controller {
                         use hestia_core::CoreError;
 
                         let mut effective = settings.clone();
-                        let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info.codec_mode_support)
-                            .map_err(CoreError::Invalid)?;
-                        launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info.codec_mode_support);
+                        let decoder =
+                            StreamVideo::for_launch(&mut effective, &c.gpu_window, info).map_err(CoreError::Invalid)?;
+                        launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
                         if launch.hdr_fallback {
                             report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
                         }

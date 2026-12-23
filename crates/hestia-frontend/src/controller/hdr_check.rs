@@ -117,7 +117,7 @@ impl HdrCheck {
         if host_modes == 0 {
             return "unknown";
         }
-        if !hestia_core::stream::sdp::can_negotiate_hdr(formats, host_modes) {
+        if !hestia_core::stream::sdp::can_negotiate_hdr(formats, host_modes, false) {
             return "no shared HDR codec";
         }
         if self != Self::Hdr10 {

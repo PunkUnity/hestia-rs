@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use hestia_core::nvhttp::ServerInfo;
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
 use hestia_core::{StreamSettings, VideoRange};
 use hestia_media::{AudioFormat, AudioSink, VideoFormat};
@@ -26,9 +27,9 @@ pub(super) enum LaunchStatus {
 }
 
 impl Launch {
-    pub fn apply_hdr_limit(&mut self, settings: &mut StreamSettings, formats: &[VideoFormat], host_modes: u32) {
-        self.hdr_fallback =
-            settings.video_range.is_hdr() && !hestia_core::stream::sdp::can_negotiate_hdr(formats, host_modes);
+    pub fn apply_hdr_limit(&mut self, settings: &mut StreamSettings, formats: &[VideoFormat], host: &ServerInfo) {
+        self.hdr_fallback = settings.video_range.is_hdr()
+            && !hestia_core::stream::sdp::can_negotiate_hdr(formats, host.codec_mode_support, host.pyrowave_hdr10);
         if self.hdr_fallback {
             settings.video_range = VideoRange::Sdr;
         }
@@ -125,16 +126,41 @@ mod tests {
             hdr_fallback: false,
         };
 
-        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], SCM_HEVC_MAIN10);
+        let host = |codec_mode_support| ServerInfo {
+            codec_mode_support,
+            ..Default::default()
+        };
+
+        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_HEVC_MAIN10));
         assert_eq!(settings.video_range, VideoRange::Hdr);
         assert!(!launch.hdr_fallback);
 
-        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], SCM_AV1_MAIN10);
+        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_AV1_MAIN10));
         assert_eq!(settings.video_range, VideoRange::Sdr);
         assert!(launch.hdr_fallback);
 
-        launch.apply_hdr_limit(&mut settings, &[SDR], SCM_HEVC_MAIN10);
+        launch.apply_hdr_limit(&mut settings, &[SDR], &host(SCM_HEVC_MAIN10));
         assert_eq!(settings.video_range, VideoRange::Sdr);
         assert!(!launch.hdr_fallback);
+
+        // PyroWave in 10 bits takes the host's own word for it.
+        let pyrowave = |ten_bit| VideoFormat {
+            codec: hestia_media::VideoCodec::PyroWave,
+            ten_bit,
+            yuv444: false,
+        };
+        for (capable, ten_bit, range) in [
+            (true, true, VideoRange::Hdr),
+            (true, false, VideoRange::Sdr),
+            (false, true, VideoRange::Sdr),
+        ] {
+            settings.video_range = VideoRange::Hdr;
+            let host = ServerInfo {
+                pyrowave_hdr10: capable,
+                ..host(u32::MAX)
+            };
+            launch.apply_hdr_limit(&mut settings, &[pyrowave(ten_bit)], &host);
+            assert_eq!(settings.video_range, range);
+        }
     }
 }

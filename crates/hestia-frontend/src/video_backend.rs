@@ -63,11 +63,30 @@ impl StreamVideo {
     pub(crate) fn for_launch(
         settings: &mut StreamSettings,
         window: &GpuWindow,
-        #[cfg_attr(not(target_os = "android"), allow(unused_variables))] host_modes: u32,
+        #[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused_variables))]
+        host: &hestia_core::nvhttp::ServerInfo,
     ) -> Result<Self, String> {
         #[cfg(target_os = "android")]
         if settings.video_range.is_hdr() {
+            let host_modes = host.codec_mode_support;
             return select_android_hdr_video(settings, host_modes, |settings| Self::select(settings, window));
+        }
+        #[cfg(target_os = "linux")]
+        if settings.codec == hestia_core::CodecPreference::PyroWave
+            && settings.video_range.is_hdr()
+            && host.pyrowave_hdr10
+        {
+            let gpu = settings
+                .gpu_video
+                .then(|| Arc::new(GpuOutput::new(window.status.clone())));
+            let ten_bit = hestia_media::video_decoder::pyrowave_ten_bit_decoder(
+                settings.width,
+                settings.height,
+                settings.hardware_decoding,
+                gpu.clone(),
+                settings.strict_gpu_only,
+            );
+            return pyrowave_hdr_or_sdr(settings, ten_bit, gpu, |settings| Self::select(settings, window));
         }
         Self::select(settings, window)
     }
@@ -187,6 +206,32 @@ impl StreamVideo {
     }
 }
 
+/// PyroWave for an HDR launch on a host that has it in 10 bits. When this
+/// client can't show that, a new decoder for SDR: with no 10-bit format to
+/// offer, the launch then turns HDR off before the host hears of it.
+#[cfg(any(target_os = "linux", test))]
+fn pyrowave_hdr_or_sdr(
+    settings: &StreamSettings,
+    ten_bit: Result<DecoderChoice, String>,
+    gpu: Option<Arc<GpuOutput>>,
+    select: impl FnOnce(&StreamSettings) -> Result<StreamVideo, String>,
+) -> Result<StreamVideo, String> {
+    match ten_bit {
+        Ok(decoder) => Ok(StreamVideo {
+            decoder,
+            gpu,
+            hdr10plus_codecs: Vec::new(),
+            hevc_dolby_vision: false,
+        }),
+        Err(why) => {
+            log::warn!("PyroWave streams in SDR: {why}");
+            let mut sdr = settings.clone();
+            sdr.video_range = hestia_core::VideoRange::Sdr;
+            select(&sdr)
+        }
+    }
+}
+
 #[cfg(any(target_os = "android", test))]
 fn select_android_hdr_video(
     settings: &mut StreamSettings,
@@ -204,7 +249,7 @@ fn select_android_hdr_video(
         hdr.codec = CodecPreference::Auto;
     }
     if let Ok(video) = select(&hdr)
-        && hestia_core::stream::sdp::can_negotiate_hdr(&video.decoder.1, host_modes)
+        && hestia_core::stream::sdp::can_negotiate_hdr(&video.decoder.1, host_modes, false)
     {
         *settings = hdr;
         return Ok(video);
@@ -235,6 +280,41 @@ mod tests {
         fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
             unreachable!("the launch probe never decodes a frame")
         }
+    }
+
+    #[test]
+    fn an_hdr_pyrowave_launch_is_ten_bit_or_sdr() {
+        let settings = StreamSettings {
+            video_range: hestia_core::VideoRange::Hdr,
+            codec: CodecPreference::PyroWave,
+            strict_gpu_only: true,
+            ..Default::default()
+        };
+        let offer = |ten_bit| -> DecoderChoice {
+            let format = VideoFormat {
+                codec: VideoCodec::PyroWave,
+                ten_bit,
+                yuv444: false,
+            };
+            (Box::new(ProbeDecoder), vec![format])
+        };
+        let video = pyrowave_hdr_or_sdr(&settings, Ok(offer(true)), None, |_| unreachable!("no second decoder"));
+        assert!(video.unwrap().decoder.1.iter().all(|format| format.ten_bit));
+
+        // Strict GPU-only without the shared pictures, for one: SDR, still
+        // under the same rule.
+        let missing = Err("pictures would be copied".to_owned());
+        let video = pyrowave_hdr_or_sdr(&settings, missing, None, |sdr| {
+            assert_eq!(sdr.video_range, hestia_core::VideoRange::Sdr);
+            assert!(sdr.strict_gpu_only && sdr.codec == CodecPreference::PyroWave);
+            Ok(StreamVideo {
+                decoder: offer(false),
+                gpu: None,
+                hdr10plus_codecs: Vec::new(),
+                hevc_dolby_vision: false,
+            })
+        });
+        assert!(video.unwrap().decoder.1.iter().all(|format| !format.ten_bit));
     }
 
     #[test]

@@ -300,6 +300,35 @@ impl P010Picture {
         })
     }
 
+    /// Interleaves the U and V of a picture in three planes of 16-bit
+    /// samples (PyroWave's), all with their own stride (bytes).
+    pub(crate) fn copy_from_split(
+        pool: &Arc<PlanePool>,
+        [y, u, v]: [&[u8]; 3],
+        [y_stride, u_stride, v_stride]: [usize; 3],
+        width: usize,
+        height: usize,
+        colorimetry: Colorimetry,
+    ) -> Result<Self, String> {
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        let (luma, chroma) = (2 * width * height, 4 * cw * ch);
+        let mut data = pool.take(luma + chroma);
+        let (dy, duv) = data.split_at_mut(luma);
+        if !(copy_plane(y, y_stride, 2 * width, dy) && join_chroma((u, v), (u_stride, v_stride), cw, duv)) {
+            pool.put(data);
+            return Err(format!("16-bit planes too short for {width}x{height}"));
+        }
+        Ok(Self {
+            data,
+            pool: pool.clone(),
+            width: width as u32,
+            height: height as u32,
+            colorimetry,
+            sdr: false,
+            hdr_metadata: None,
+        })
+    }
+
     /// The Y and interleaved UV planes as samples.
     pub fn planes(&self) -> (std::borrow::Cow<'_, [u16]>, std::borrow::Cow<'_, [u16]>) {
         let luma = 2 * self.width as usize * self.height as usize;
@@ -391,6 +420,30 @@ fn split_chroma(src: &[u8], stride: usize, width: usize, u: &mut [u8], v: &mut [
     true
 }
 
+/// Interleaves separate U and V planes of 16-bit samples, `width` per row,
+/// in parallel like [`copy_plane`].
+#[cfg(target_os = "linux")]
+fn join_chroma((u, v): (&[u8], &[u8]), (u_stride, v_stride): (usize, usize), width: usize, dst: &mut [u8]) -> bool {
+    if width == 0 {
+        return true;
+    }
+    let (row_bytes, rows) = (2 * width, dst.len() / (4 * width));
+    if !holds_rows(u, u_stride, row_bytes, rows) || !holds_rows(v, v_stride, row_bytes, rows) {
+        return false;
+    }
+    dst.par_chunks_exact_mut(2 * row_bytes)
+        .with_min_len(ROWS_PER_TASK)
+        .enumerate()
+        .for_each(|(row, out)| {
+            let u = u[row * u_stride..][..row_bytes].as_chunks::<2>().0;
+            let v = v[row * v_stride..][..row_bytes].as_chunks::<2>().0;
+            for (pair, (&[u0, u1], &[v0, v1])) in out.as_chunks_mut::<4>().0.iter_mut().zip(u.iter().zip(v)) {
+                *pair = [u0, u1, v0, v1];
+            }
+        });
+    true
+}
+
 impl Drop for PlanarPicture {
     fn drop(&mut self) {
         self.pool.put(std::mem::take(&mut self.data));
@@ -408,6 +461,10 @@ pub struct GpuRendererStatus {
     /// It imports 8-bit ones with separate chroma planes too (Linux).
     #[cfg(target_os = "linux")]
     planar_dmabuf: AtomicBool,
+    /// It imports linear `R16` images: 10-bit pictures with separate chroma
+    /// planes (Linux).
+    #[cfg(target_os = "linux")]
+    planar_ten_bit_dmabuf: AtomicBool,
     /// The DRM render node of the renderer's GPU, when it knows it.
     #[cfg(target_os = "linux")]
     render_node: Mutex<Option<PathBuf>>,
@@ -455,6 +512,22 @@ impl GpuRendererStatus {
     pub fn ten_bit_dmabuf_failed(&self, why: String) {
         if self.ten_bit_dmabuf.swap(false, Ordering::AcqRel) {
             log::warn!("10-bit DMA-BUF video import failed, 10-bit pictures are copied instead: {why}");
+        }
+    }
+
+    /// The renderer imports 10-bit [`DmabufPicture`]s with separate chroma
+    /// planes (three linear `R16` images), with no copy.
+    #[cfg(target_os = "linux")]
+    pub fn set_planar_ten_bit_dmabuf(&self, imports: bool) {
+        self.planar_ten_bit_dmabuf.store(imports, Ordering::Release);
+    }
+
+    /// Importing one of those failed: only their decoder reads its pictures
+    /// back instead.
+    #[cfg(target_os = "linux")]
+    pub fn planar_ten_bit_dmabuf_failed(&self, why: String) {
+        if self.planar_ten_bit_dmabuf.swap(false, Ordering::AcqRel) {
+            log::warn!("10-bit PyroWave DMA-BUF import failed, its pictures are copied instead: {why}");
         }
     }
 
@@ -667,6 +740,13 @@ impl GpuOutput {
         self.dmabuf() && self.ten_bit() && self.renderer.ten_bit_dmabuf.load(Ordering::Acquire)
     }
 
+    /// The renderer draws 10-bit [`DmabufPicture`]s with separate chroma
+    /// planes now.
+    #[cfg(target_os = "linux")]
+    pub fn planar_ten_bit_dmabuf(&self) -> bool {
+        self.dmabuf() && self.ten_bit() && self.renderer.planar_ten_bit_dmabuf.load(Ordering::Acquire)
+    }
+
     /// The renderer's GPU, as a DRM render node, when it knows it.
     #[cfg(target_os = "linux")]
     pub fn render_node(&self) -> Option<PathBuf> {
@@ -735,6 +815,26 @@ mod tests {
         assert!(!output.planar_dmabuf());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linear_r16_import_is_a_capability_of_its_own() {
+        let status = Arc::new(GpuRendererStatus::default());
+        let output = GpuOutput::new(status.clone());
+        status.set_dmabuf(None);
+        status.set_ten_bit(true);
+        status.set_ten_bit_dmabuf(true);
+        status.ready();
+        assert!(output.planar_dmabuf() && output.ten_bit_dmabuf());
+        assert!(!output.planar_ten_bit_dmabuf(), "R8 and P010 say nothing about it");
+        status.set_planar_ten_bit_dmabuf(true);
+        assert!(output.planar_ten_bit_dmabuf());
+        status.planar_dmabuf_failed("test".into());
+        assert!(output.planar_ten_bit_dmabuf());
+        status.planar_ten_bit_dmabuf_failed("test".into());
+        assert!(!output.planar_ten_bit_dmabuf());
+        assert!(output.ten_bit_dmabuf(), "other 10-bit pictures stay zero-copy");
+    }
+
     #[test]
     fn planes_are_packed_and_storage_is_reused() {
         let pool = Arc::new(PlanePool::default());
@@ -794,6 +894,25 @@ mod tests {
         // Misaligned bytes are copied rather than borrowed.
         let odd = [0u8, 0x40, 0x10, 0x80, 0x3A];
         assert_eq!(*samples(&odd[1..]), [0x1040, 0x3A80]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn split_16_bit_planes_become_p010() {
+        let pool = Arc::new(PlanePool::default());
+        let le = |samples: &[u16]| samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
+        // 4x2: luma rows of 4 samples at stride 10, one chroma row.
+        let y = le(&[1, 2, 3, 0x1234, 0xEEEE, 5, 6, 7, 0xFFFF]);
+        let (u, v) = (le(&[0x8000, 0x0102]), le(&[0x4000, 0x0304]));
+        let copy = |v: &[u8]| {
+            let color = Colorimetry::Bt2020Limited;
+            P010Picture::copy_from_split(&pool, [&y, &u, v], [10, 4, 4], 4, 2, color)
+        };
+        let picture = copy(&v).unwrap();
+        let (py, puv) = picture.planes();
+        assert_eq!(*py, [1, 2, 3, 0x1234, 5, 6, 7, 0xFFFF]);
+        assert_eq!(*puv, [0x8000, 0x4000, 0x0102, 0x0304]);
+        assert!(copy(&v[..3]).is_err());
     }
 
     #[test]

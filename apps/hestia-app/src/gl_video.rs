@@ -203,6 +203,10 @@ impl Renderer {
                     self.gpu
                         .status
                         .set_ten_bit_dmabuf(pass.draws_ten_bit() && self.dmabuf.is_some());
+                    // PyroWave's have three planes, all linear R16.
+                    self.gpu
+                        .status
+                        .set_planar_ten_bit_dmabuf(self.dmabuf.as_ref().is_some_and(|i| i.linear_r16));
                     hestia_media::wayland_colour::check_in_background();
                 }
                 #[cfg(target_os = "linux")]
@@ -387,8 +391,8 @@ impl Renderer {
 
     /// Draws a 10-bit picture straight from the decoder's DMA-BUF: on the
     /// HDR layer, or tone-mapped into the window. If importing it fails, 10-bit
-    /// pictures are read back from then on (8-bit ones stay zero-copy) and this
-    /// one is dropped.
+    /// pictures laid out like it are read back from then on (others stay
+    /// zero-copy) and this one is dropped.
     #[cfg(target_os = "linux")]
     fn draw_ten_bit_dmabuf(&mut self, picture: &DmabufPicture) -> Option<Drawn> {
         // Out of `self` while its images are in use.
@@ -406,7 +410,7 @@ impl Renderer {
         let imported = match importer.import(picture) {
             Ok(imported) => imported,
             Err(e) => {
-                self.gpu.status.ten_bit_dmabuf_failed(e);
+                self.ten_bit_dmabuf_failed(picture, e);
                 return None;
             }
         };
@@ -451,9 +455,19 @@ impl Renderer {
             Err(e) => {
                 // The GPU may have sampled part of it: wait before it goes.
                 pass.finish();
-                self.gpu.status.ten_bit_dmabuf_failed(e);
+                self.ten_bit_dmabuf_failed(picture, e);
                 None
             }
+        }
+    }
+
+    /// The decoder of pictures like this one reads them back from now on.
+    #[cfg(target_os = "linux")]
+    fn ten_bit_dmabuf_failed(&self, picture: &DmabufPicture, why: String) {
+        if picture.split_planes().is_some() {
+            self.gpu.status.planar_ten_bit_dmabuf_failed(why);
+        } else {
+            self.gpu.status.ten_bit_dmabuf_failed(why);
         }
     }
 

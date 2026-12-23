@@ -16,20 +16,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
+use hestia_stream::sink::HdrStaticMetadata;
 use libloading::Library;
 
 use crate::color::Colorimetry;
-use crate::native_picture::{DmabufPicture, DmabufPlane};
+use crate::native_picture::{DmabufPicture, DmabufPlane, NativePicture};
 use crate::vk_gpu::RenderDevice;
 
-type Handle = *mut c_void;
+pub(crate) type Handle = *mut c_void;
 
 /// Pictures in the ring. The renderer holds at most three (the newest, an
 /// earlier one that Smoothest pacing keeps, and one the GPU still reads);
 /// one more is being decoded into.
 const RING: usize = 4;
 /// How long a decode may take before the GPU counts as stuck.
-const DECODE_TIMEOUT_NS: u64 = 1_000_000_000;
+pub(crate) const DECODE_TIMEOUT_NS: u64 = 1_000_000_000;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 /// Buffer ids apart from VA-API's (from 1) and Vulkan Video's (from 1 << 56).
@@ -54,8 +55,28 @@ struct ImageView {
 /// `pyrowave_gpu_buffers`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct GpuBuffers {
+pub(crate) struct GpuBuffers {
     planes: [ImageView; 3],
+}
+
+impl GpuBuffers {
+    /// Whole `R16_UNORM` images in the general layout: Y, U, V.
+    pub(crate) fn sixteen_bit(images: [(vk::Image, (u32, u32)); 3]) -> Self {
+        Self {
+            planes: images.map(|(image, (width, height))| ImageView {
+                image,
+                width,
+                height,
+                image_format: vk::Format::R16_UNORM,
+                view_format: vk::Format::R16_UNORM,
+                mip_level: 0,
+                layer: 0,
+                aspect: vk::ImageAspectFlags::COLOR,
+                swizzle: vk::ComponentSwizzle::IDENTITY,
+                layout: vk::ImageLayout::GENERAL,
+            }),
+        }
+    }
 }
 
 /// `pyrowave_image_create_info`.
@@ -108,6 +129,7 @@ pub(crate) struct GpuApi {
     image_create: unsafe extern "C" fn(*const ImageInfo<'_>, *mut Handle) -> c_int,
     image_view: unsafe extern "C" fn(Handle, vk::ImageAspectFlags, vk::ImageUsageFlags, *mut ImageView) -> c_int,
     image_destroy: unsafe extern "C" fn(Handle),
+    set_command_buffer: unsafe extern "C" fn(Handle, vk::CommandBuffer),
     decode: unsafe extern "C" fn(Handle, *const SyncOperation, *const SyncOperation, *const GpuBuffers) -> c_int,
 }
 
@@ -124,6 +146,7 @@ impl GpuApi {
             image_create: symbol!("image_create"),
             image_view: symbol!("image_get_image_view"),
             image_destroy: symbol!("image_destroy"),
+            set_command_buffer: symbol!("device_set_command_buffer"),
             decode: symbol!("decoder_decode_gpu_buffer"),
         })
     }
@@ -135,6 +158,28 @@ impl GpuApi {
         let status =
             unsafe { (self.create_by_compat)(0, 0, &gpu.device_uuid, &gpu.driver_uuid, ptr::null(), &mut device) };
         if status == 0 { device } else { ptr::null_mut() }
+    }
+
+    /// Records the decode of the frame pushed to `decoder` into `commands`,
+    /// for the caller to submit. The result is the SDK's status.
+    ///
+    /// SAFETY: `decoder` is a live, compute-path decoder on the device `sdk`,
+    /// of the size of `views`, used by nothing else during the call.
+    /// `commands` is being recorded, for a queue that computes, and has made
+    /// the images writable by compute shaders.
+    pub(crate) unsafe fn record_decode(
+        &self,
+        sdk: Handle,
+        decoder: Handle,
+        commands: vk::CommandBuffer,
+        views: &GpuBuffers,
+    ) -> c_int {
+        unsafe {
+            (self.set_command_buffer)(sdk, commands);
+            let status = (self.decode)(decoder, ptr::null(), ptr::null(), views);
+            (self.set_command_buffer)(sdk, vk::CommandBuffer::null());
+            status
+        }
     }
 }
 
@@ -154,13 +199,22 @@ struct Slot {
 
 /// How a decode into the ring went.
 pub(crate) enum GpuDecode {
-    Picture(DmabufPicture),
+    Picture(NativePicture),
     /// Every slot is still on screen: this picture is skipped.
     Busy,
     /// Nothing reached the GPU: the frame can still be decoded another way.
     Unusable(String),
     /// The GPU didn't finish. The slot, and the SDK, can't be used again.
     Fatal(String),
+}
+
+/// How to show a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Colour {
+    pub(crate) colorimetry: Colorimetry,
+    /// 10-bit video that isn't PQ.
+    pub(crate) sdr: bool,
+    pub(crate) metadata: Option<HdrStaticMetadata>,
 }
 
 /// The ring, on the SDK's device. [`Ring::destroy`] frees it.
@@ -189,8 +243,8 @@ pub(crate) struct SdkDevice<'a> {
 
 impl Ring {
     /// Checks that the GPU can decode into shared images and makes them all.
-    /// The error is why pictures have to be copied. `format` is `R8_UNORM`;
-    /// `R16_UNORM` works the same way, for 10-bit video.
+    /// The error is why it can't. `format` is `R8_UNORM`, or `R16_UNORM` for
+    /// 10-bit video.
     ///
     /// SAFETY: `sdk` holds live handles of one PyroWave device, used by
     /// nothing else during the call.
@@ -363,7 +417,7 @@ impl Ring {
     ///
     /// SAFETY: `decoder` is a live, compute-path decoder on this ring's
     /// device, of its size, used by nothing else during the call.
-    pub(crate) unsafe fn decode(&mut self, decoder: Handle, colorimetry: Colorimetry) -> GpuDecode {
+    pub(crate) unsafe fn decode(&mut self, decoder: Handle, colour: Colour) -> GpuDecode {
         let Some(slot) = free_slot(&mut self.slots, |slot| &mut slot.shared) else {
             return GpuDecode::Busy;
         };
@@ -418,11 +472,13 @@ impl Ring {
             planes,
             self.size,
             self.size,
-            colorimetry,
+            colour.colorimetry,
             shared.buffer_id,
         );
         picture.ten_bit = self.format == vk::Format::R16_UNORM;
-        GpuDecode::Picture(picture)
+        picture.sdr = colour.sdr;
+        picture.hdr_metadata = colour.metadata;
+        GpuDecode::Picture(NativePicture::Dmabuf(picture))
     }
 
     /// Frees the SDK's images and the semaphore. Pictures still on screen
@@ -468,7 +524,7 @@ fn plane_info((width, height): (u32, u32), format: vk::Format) -> vk::ImageCreat
 }
 
 /// GPU memory when the image can live there, any memory it can otherwise.
-fn memory_type(memory: &vk::PhysicalDeviceMemoryProperties, allowed: u32) -> Option<u32> {
+pub(crate) fn memory_type(memory: &vk::PhysicalDeviceMemoryProperties, allowed: u32) -> Option<u32> {
     let types = memory.memory_types_as_slice();
     let usable = |i: &usize| allowed & (1 << i) != 0;
     (0..types.len())
@@ -570,5 +626,14 @@ mod tests {
         assert_eq!(memory_type(&memory, 0b111), Some(1));
         assert_eq!(memory_type(&memory, 0b101), Some(0));
         assert_eq!(memory_type(&memory, 0), None);
+    }
+
+    #[test]
+    fn ten_bit_planes_are_16_bit_storage_images() {
+        let info = plane_info((960, 540), vk::Format::R16_UNORM);
+        assert!(info.format == vk::Format::R16_UNORM);
+        assert_eq!((info.extent.width, info.extent.height), (960, 540));
+        assert!(info.usage == vk::ImageUsageFlags::STORAGE);
+        assert!(info.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT);
     }
 }

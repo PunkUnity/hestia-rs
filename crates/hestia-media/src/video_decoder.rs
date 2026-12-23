@@ -39,6 +39,30 @@ pub fn pyrowave_decoder(
     }
 }
 
+/// [`pyrowave_decoder`] for an HDR launch: it offers PyroWave in 10 bits
+/// only. The error says what this client is missing for it; the stream can
+/// still be SDR then. `strict_gpu_only`: pictures must stay in GPU memory.
+#[cfg(target_os = "linux")]
+pub fn pyrowave_ten_bit_decoder(
+    width: u32,
+    height: u32,
+    hardware: bool,
+    gpu: Option<Arc<GpuOutput>>,
+    strict_gpu_only: bool,
+) -> Result<DecoderChoice, String> {
+    if !hardware {
+        return Err("Enable hardware decoding to use PyroWave".into());
+    }
+    crate::pyrowave::open_ten_bit(width, height, gpu, strict_gpu_only)
+}
+
+/// The last HDR launch's answer from [`pyrowave_ten_bit_decoder`], for the
+/// stream report.
+#[cfg(target_os = "linux")]
+pub fn pyrowave_ten_bit_offer() -> Option<String> {
+    crate::pyrowave::ten_bit_offer()
+}
+
 /// Select hardware for this session when requested. The platform supplies its
 /// probe, so asking for software never queries the native decoder APIs.
 pub fn select_decoder(

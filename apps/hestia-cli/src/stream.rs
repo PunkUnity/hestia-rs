@@ -77,6 +77,16 @@ fn all_formats() -> Vec<VideoFormat> {
     .collect()
 }
 
+/// HDR is asked for, but the host and `formats` have no 10-bit mode in common.
+fn lacks_hdr(
+    settings: &hestia_core::StreamSettings,
+    formats: &[VideoFormat],
+    host: &hestia_core::nvhttp::ServerInfo,
+) -> bool {
+    settings.video_range.is_hdr()
+        && !hestia_core::stream::sdp::can_negotiate_hdr(formats, host.codec_mode_support, host.pyrowave_hdr10)
+}
+
 /// Saves one decoded picture as a binary PPM (any image viewer opens it).
 fn write_ppm(path: &Path, frame: &DecodedFrame) -> std::io::Result<()> {
     let pixels = frame
@@ -170,10 +180,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
         client
             .launch_with_video(host_id, app.id, &DeviceInfo::default(), |info| {
                 let mut settings = settings.clone();
-                if settings.video_range.is_hdr()
-                    && settings.codec != hestia_core::CodecPreference::PyroWave
-                    && !hestia_core::stream::sdp::can_negotiate_hdr(&formats, info.codec_mode_support)
-                {
+                if lacks_hdr(&settings, &formats, info) {
                     eprintln!("The host and client have no compatible HDR codec. Streaming in SDR.");
                     settings.video_range = hestia_core::VideoRange::Sdr;
                 }
@@ -507,5 +514,30 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
             Ok(())
         }
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pyrowave_streams_in_sdr_whatever_the_host_offers() {
+        let mut settings = hestia_core::StreamSettings {
+            codec: hestia_core::CodecPreference::PyroWave,
+            video_range: hestia_core::VideoRange::Hdr,
+            ..Default::default()
+        };
+        for pyrowave_hdr10 in [false, true] {
+            let host = hestia_core::nvhttp::ServerInfo {
+                codec_mode_support: u32::MAX,
+                pyrowave_hdr10,
+                ..Default::default()
+            };
+            settings.video_range = hestia_core::VideoRange::Hdr;
+            assert!(lacks_hdr(&settings, &all_formats(), &host));
+            settings.video_range = hestia_core::VideoRange::Sdr;
+            assert!(!lacks_hdr(&settings, &all_formats(), &host));
+        }
     }
 }

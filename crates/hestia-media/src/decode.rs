@@ -16,6 +16,8 @@ use hestia_stream::sink::HdrMetadataSource;
 use hestia_stream::{EncodedFrame, KeyframeRequester, SubmitResult, VideoFormat, VideoSink};
 use log::{info, warn};
 
+use crate::native_picture::NativePicture;
+
 /// Pixel storage owned by a decoded picture.
 pub enum FrameBuffer {
     /// RGBA8, row-major, without padding: the toolkit uploads it as an image.
@@ -60,11 +62,14 @@ impl Default for DecodedFrame {
 impl FrameBuffer {
     /// Whether the picture's pixels stayed in GPU memory from the decoder
     /// on: a hardware buffer, a DMA-BUF, or video the decoder sent to the
-    /// display itself. RGBA and 4:2:0 planes are a copy in CPU memory.
+    /// display itself. RGBA, 4:2:0 planes and P010 are a copy in CPU memory.
     pub fn in_gpu_memory(&self) -> bool {
         match self {
             FrameBuffer::Direct => true,
-            FrameBuffer::Native(picture) => !matches!(picture, crate::native_picture::NativePicture::Planar(_)),
+            FrameBuffer::Native(NativePicture::Planar(_)) => false,
+            #[cfg(target_os = "linux")]
+            FrameBuffer::Native(NativePicture::P010(_)) => false,
+            FrameBuffer::Native(_) => true,
             FrameBuffer::Rgba(_) => false,
         }
     }
@@ -817,6 +822,20 @@ mod tests {
     fn planes_and_rgba_are_cpu_copies_and_direct_video_stays_on_the_gpu() {
         assert!(FrameBuffer::Direct.in_gpu_memory());
         assert!(!FrameBuffer::Rgba(vec![0; 4]).in_gpu_memory());
+        #[cfg(target_os = "linux")]
+        {
+            use crate::color::Colorimetry;
+            use crate::native_picture::P010Picture;
+            let p010 = P010Picture::copy_from_p010(
+                &Arc::default(),
+                (&[0; 8], &[0; 4]),
+                (4, 4),
+                2,
+                2,
+                Colorimetry::Bt2020Limited,
+            );
+            assert!(!FrameBuffer::Native(NativePicture::P010(p010.unwrap())).in_gpu_memory());
+        }
     }
     use super::*;
     use hestia_stream::VideoCodec;

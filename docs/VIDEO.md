@@ -96,7 +96,8 @@ In **Settings → High Definition Media**, **HDR (beta)** asks the host for
 HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
 10-bit only when all of these hold when the stream starts:
 
-* the VA-API driver decodes the codec in 10 bits;
+* the VA-API driver decodes the codec in 10 bits (for PyroWave, see
+  "PyroWave in 10 bits");
 * the window's GPU renderer draws 10-bit pictures (16-bit textures);
 * the compositor has colour management (`wp_color_manager_v1`) that takes PQ
   BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
@@ -417,13 +418,15 @@ and the screen's own delay after the refresh.
 ### PyroWave with Hermes
 
 Enable PyroWave on the Hermes host, then select **PyroWave (SDR)** under the
-client's video codec settings. Enable hardware decoding and disable HDR. Start
-with 720p60 on a fast LAN. Auto continues to negotiate H.264, HEVC or AV1.
+client's video codec settings. Enable hardware decoding and disable HDR (the
+exception, for hosts that don't exist yet, is below). Start with 720p60 on a
+fast LAN. Auto continues to negotiate H.264, HEVC or AV1.
 
 Linux and the 64-bit Android APKs (arm64-v8a and x86_64) bundle the PyroWave
 0.5 runtime pinned to the Hermes encoder revision. The client opens the Vulkan
 decoder at the requested resolution before launch. A compatible GPU and driver
-are required. Video is 8-bit, limited-range BT.709, 4:2:0, with even dimensions.
+are required. SDR video is 8-bit, limited-range BT.709, 4:2:0, with even
+dimensions.
 
 On Linux the decoder writes Y, U and V into three linear DMA-BUF images that
 the window's renderer imports, so no picture passes through CPU memory. The
@@ -441,6 +444,36 @@ why (`PyroWave pictures are copied through CPU memory: ...`).
 If GPU presentation is disabled or unavailable, the worker converts to RGBA.
 Each frame is independent, so a damaged frame can be skipped and an older frame
 waiting to decode can be replaced by the newest one.
+
+#### PyroWave in 10 bits (Linux, beta)
+
+With **HDR (beta)** on, PyroWave carries HDR10 from a host that says it can.
+No Hermes release does yet, and this has not run against a host or on a GPU.
+Without it, the app refuses PyroWave with HDR on.
+
+* Before launch, the host's `/serverinfo` must have `HermesPyroWaveHdr10` set
+  to 1. `ServerCodecModeSupport` has no part in it: other hosts give its
+  PyroWave bits other meanings.
+* The host's DESCRIBE must have `a=x-hermes-video[0].pyrowave10:1`. The client
+  repeats it in ANNOUNCE, with `dynamicRangeMode` 1.
+* An HDR launch offers PyroWave in 10 bits only, because an 8-bit stream of a
+  screen in HDR mode has wrong colours. If the host then lacks the second line,
+  the stream ends with an error.
+* The window and screen must show HDR, as under "HDR on Linux" above. If they
+  don't, or this GPU can't decode 10 bits, HDR is turned off before launch and
+  PyroWave streams in 8-bit SDR, with a notice. `hestia stream` always does
+  that. The stream report's "PyroWave HDR10 offer" row says what was missing.
+
+Byte 7 of each frame, part of PyroWave's start-of-frame header, names its
+colours: `0x78` is BT.2020 PQ, `0x40` is BT.709 SDR (the host's screen isn't in
+HDR mode), both limited range. Any other value ends the stream.
+
+The decoder writes three linear `R16` images. The window imports them when its
+EGL lists linear `R16` for ordinary textures, which is checked apart from the
+8-bit `R8` images. Otherwise, or when another GPU decodes, the GPU copies its
+images into memory the CPU reads, as 16-bit samples
+(**PyroWave (Vulkan, 16-bit readback)**); the runtime's own read-back has only
+8 bits. Under **Strict GPU-only**, 10 bits are offered only without that copy.
 
 For a local Linux build, run `scripts/build-pyrowave.sh linux target/debug/lib`
 (use `target/release/lib` for a release build). The client looks first in

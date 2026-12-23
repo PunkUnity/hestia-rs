@@ -25,6 +25,8 @@ pub struct ServerInfo {
     pub hevc_hdr10plus_status: Option<String>,
     /// Hermes AV1 HDR10+ preflight status. Absent on older hosts.
     pub av1_hdr10plus_status: Option<String>,
+    /// Hermes encodes PyroWave in 10 bits (HDR10). Absent on older hosts.
+    pub pyrowave_hdr10: bool,
     pub max_luma_pixels_hevc: u64,
     /// Only meaningful when fetched over HTTPS with our client certificate.
     pub paired: bool,
@@ -83,6 +85,7 @@ impl ServerInfo {
             codec_mode_support: num("ServerCodecModeSupport").map(|v| v as u32).unwrap_or(0),
             hevc_hdr10plus_status: opt(root, "HermesHevcHdr10Plus"),
             av1_hdr10plus_status: opt(root, "HermesAv1Hdr10Plus"),
+            pyrowave_hdr10: flag(root, "HermesPyroWaveHdr10"),
             max_luma_pixels_hevc: num("MaxLumaPixelsHEVC").map(|v| v.max(0) as u64).unwrap_or(0),
             paired: root.child_text("PairStatus") == Some("1"),
             current_game: if busy {
@@ -141,6 +144,23 @@ mod tests {
         let older = crate::xml::parse("<root/>").unwrap();
         assert_eq!(ServerInfo::from_xml(&older).hevc_hdr10plus_status, None);
         assert_eq!(ServerInfo::from_xml(&older).av1_hdr10plus_status, None);
+    }
+
+    #[test]
+    fn ten_bit_pyrowave_needs_the_hosts_word() {
+        for (xml, supported) in [
+            ("<root><HermesPyroWaveHdr10>1</HermesPyroWaveHdr10></root>", true),
+            ("<root><HermesPyroWaveHdr10>0</HermesPyroWaveHdr10></root>", false),
+            // Codec bits other hosts use for PyroWave say nothing.
+            (
+                "<root><ServerCodecModeSupport>1610612736</ServerCodecModeSupport></root>",
+                false,
+            ),
+            ("<root/>", false),
+        ] {
+            let info = ServerInfo::from_xml(&crate::xml::parse(xml).unwrap());
+            assert_eq!(info.pyrowave_hdr10, supported, "{xml}");
+        }
     }
 
     #[test]
