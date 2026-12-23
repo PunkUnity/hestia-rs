@@ -32,11 +32,62 @@ fn native_display_hint() -> Option<DisplayHint> {
     })
 }
 
-/// Largest connected screen, from the kernel's DRM connectors: the EDID's
-/// preferred mode, or the first listed mode at 60 Hz without one.
-#[cfg(not(target_os = "android"))]
+/// The largest connected screen's native size, at the refresh rate the
+/// compositor runs it at when that is known.
+#[cfg(target_os = "linux")]
 fn detect_display() -> Option<DisplayHint> {
-    let mut best: Option<DisplayHint> = None;
+    let outputs = hestia_media::wayland_output::current_modes().unwrap_or_else(|e| {
+        log::info!("screen modes: {e}");
+        Vec::new()
+    });
+    with_current_refresh(drm_display(), &outputs)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn detect_display() -> Option<DisplayHint> {
+    None
+}
+
+/// `drm` (from [`drm_display`]) at its current refresh rate. The size stays:
+/// a desktop run below the panel's size says nothing about the rate at that
+/// size, so only a screen in that very mode counts. Without a DRM connector,
+/// the largest of the compositor's screens.
+#[cfg(target_os = "linux")]
+fn with_current_refresh(
+    drm: Option<(DisplayHint, String)>,
+    outputs: &[hestia_media::wayland_output::OutputMode],
+) -> Option<DisplayHint> {
+    let current = |w, h, hz| DisplayHint {
+        mode: (w, h, hz),
+        source: "Compositor's current mode",
+    };
+    let known = || outputs.iter().filter(|o| o.refresh > 0);
+    let Some((hint, connector)) = drm else {
+        return known()
+            .max_by_key(|o| u64::from(o.width) * u64::from(o.height))
+            .map(|o| current(o.width, o.height, o.refresh));
+    };
+    let (w, h, _) = hint.mode;
+    // GNOME calls the kernel's "HDMI-A-1" "HDMI-1".
+    let plain = |name: &str| name.replacen("HDMI-A-", "HDMI-", 1);
+    let is_connector = |o: &hestia_media::wayland_output::OutputMode| plain(&o.name) == plain(&connector);
+    let named = outputs.iter().any(is_connector);
+    let refresh = known()
+        .filter(|o| !named || is_connector(o))
+        // Some compositors turn the mode with the screen.
+        .filter(|o| (o.width, o.height) == (w, h) || (o.height, o.width) == (w, h))
+        .map(|o| o.refresh)
+        // Can't tell which of several is meant: one they can all show.
+        .min();
+    Some(refresh.map_or(hint, |hz| current(w, h, hz)))
+}
+
+/// Largest connected screen and its connector's name, from the kernel's DRM
+/// connectors: the EDID's preferred mode, or the first listed mode at 60 Hz
+/// without one.
+#[cfg(target_os = "linux")]
+fn drm_display() -> Option<(DisplayHint, String)> {
+    let mut best: Option<(DisplayHint, String)> = None;
     for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
         let dir = entry.path();
         let connected = std::fs::read_to_string(dir.join("status")).is_ok_and(|s| s.trim() == "connected");
@@ -60,8 +111,15 @@ fn detect_display() -> Option<DisplayHint> {
         });
         if let Some(hint) = mode {
             let (w, h, _) = hint.mode;
-            if best.is_none_or(|b| u64::from(w) * u64::from(h) > u64::from(b.mode.0) * u64::from(b.mode.1)) {
-                best = Some(hint);
+            if best
+                .as_ref()
+                .is_none_or(|(b, _)| u64::from(w) * u64::from(h) > u64::from(b.mode.0) * u64::from(b.mode.1))
+            {
+                // "card0-DSI-1" is the compositor's "DSI-1".
+                let entry = entry.file_name();
+                let entry = entry.to_string_lossy();
+                let connector = entry.split_once('-').map_or("", |(_, name)| name).to_owned();
+                best = Some((hint, connector));
             }
         }
     }
@@ -325,4 +383,83 @@ pub(crate) fn set_direct_video_scale(scale: hestia_core::VideoScale) {
     }
     #[cfg(not(target_os = "android"))]
     let _ = scale;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use hestia_media::wayland_output::OutputMode;
+
+    use super::*;
+
+    const ASSUMED: &str = "DRM connector mode list, assumed 60 Hz";
+
+    fn drm(w: u32, h: u32, hz: u32, connector: &str) -> Option<(DisplayHint, String)> {
+        let hint = DisplayHint {
+            mode: (w, h, hz),
+            source: ASSUMED,
+        };
+        Some((hint, connector.into()))
+    }
+
+    fn output(name: &str, width: u32, height: u32, refresh: u32) -> OutputMode {
+        OutputMode {
+            name: name.into(),
+            width,
+            height,
+            refresh,
+        }
+    }
+
+    fn mode(drm: Option<(DisplayHint, String)>, outputs: &[OutputMode]) -> Option<(u32, u32, u32)> {
+        with_current_refresh(drm, outputs).map(|hint| hint.mode)
+    }
+
+    #[test]
+    fn a_120_hz_panel_is_not_taken_for_60() {
+        let panel = || drm(1752, 2800, 60, "DSI-1");
+        let hint = with_current_refresh(panel(), &[output("DSI-1", 1752, 2800, 120)]).unwrap();
+        assert_eq!(hint.mode, (1752, 2800, 120));
+        assert!(!hint.source.contains("assumed"));
+        // Reported the way it is turned.
+        assert_eq!(
+            mode(panel(), &[output("DSI-1", 2800, 1752, 120)]),
+            Some((1752, 2800, 120))
+        );
+    }
+
+    #[test]
+    fn the_drm_hint_stays_without_a_known_rate_at_its_size() {
+        for outputs in [
+            vec![],
+            vec![output("DSI-1", 1752, 2800, 0)],
+            // A TV at 1080p120 may not do its own 4K at 120.
+            vec![output("DSI-1", 1920, 1080, 120)],
+            // Another screen of that size says nothing about this one.
+            vec![output("DSI-1", 1920, 1080, 120), output("DP-1", 1752, 2800, 144)],
+        ] {
+            let hint = with_current_refresh(drm(1752, 2800, 60, "DSI-1"), &outputs).unwrap();
+            assert_eq!((hint.mode, hint.source), ((1752, 2800, 60), ASSUMED), "{outputs:?}");
+        }
+    }
+
+    #[test]
+    fn the_rate_is_the_chosen_screens() {
+        let outputs = [
+            output("HDMI-A-1", 2560, 1440, 60),
+            output("DP-1", 2560, 1440, 144),
+            output("eDP-1", 1920, 1200, 165),
+        ];
+        assert_eq!(mode(drm(2560, 1440, 60, "DP-1"), &outputs), Some((2560, 1440, 144)));
+        // GNOME's name for "HDMI-A-1".
+        let gnome = [output("HDMI-1", 2560, 1440, 144), output("DP-1", 2560, 1440, 60)];
+        assert_eq!(mode(drm(2560, 1440, 60, "HDMI-A-1"), &gnome), Some((2560, 1440, 144)));
+        // Names that don't match (or none): a rate both screens can show.
+        assert_eq!(mode(drm(2560, 1440, 75, "DP-9"), &outputs), Some((2560, 1440, 60)));
+        // No DRM: the largest.
+        assert_eq!(
+            mode(None, &[output("a", 1280, 720, 60), output("b", 1920, 1080, 75)]),
+            Some((1920, 1080, 75))
+        );
+        assert_eq!(mode(None, &[]), None);
+    }
 }

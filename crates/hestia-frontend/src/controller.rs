@@ -331,6 +331,10 @@ impl Controller {
                     return;
                 }
             };
+            // The screens use this on the UI thread. Look it up here first:
+            // the compositor may take its time to answer.
+            #[cfg(target_os = "linux")]
+            platform::native_display();
             let _ = c.core.set(core.clone());
             // Keep the log on disk too, so a killed app leaves it behind.
             if let Err(e) = hestia_core::logcapture::persist(&platform::reports_dir(core.data_dir())) {

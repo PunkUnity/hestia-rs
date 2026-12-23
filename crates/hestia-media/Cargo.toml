@@ -33,12 +33,13 @@ cpal = { workspace = true, optional = true }
 alsa = { version = "0.10", optional = true }
 cros-codecs = { workspace = true, optional = true }
 hestia-ffmpeg-sys = { path = "../hestia-ffmpeg-sys", optional = true }
-# Asks the compositor what it offers for HDR video (wayland_colour).
+# Asks the compositor what it offers for HDR video (wayland_colour) and
+# which modes the screens are in (wayland_output).
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# An in-process compositor for wayland_colour's tests.
+# An in-process compositor for the wayland_* tests.
 wayland-server = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "server", "staging"] }
 # To build cros-codecs' errors in tests (it already depends on anyhow).
