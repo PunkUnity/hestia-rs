@@ -38,6 +38,13 @@ pub fn pyrowave_device_support() -> Result<(), String> {
     }
 }
 
+/// Whether this build tries GStreamer's decoders: Linux on ARM boards, which
+/// rarely have VA-API.
+pub(crate) const USES_GSTREAMER: bool = cfg!(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm")
+));
+
 /// The decoder and the formats it can announce to the host.
 pub type DecoderChoice = (Box<dyn FrameDecoder>, Vec<VideoFormat>);
 
@@ -201,7 +208,7 @@ pub fn probe_linux_decoders(
     if let Some(choice) = crate::vaapi::probe(colorimetry, output.clone()) {
         return Some(choice);
     }
-    if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    if USES_GSTREAMER {
         return crate::gst_decoder::probe(colorimetry, output);
     }
     let _ = (hdr, strict_gpu_only);

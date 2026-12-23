@@ -281,8 +281,9 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   in Settings. [Theme packs and builder](docs/THEME-PACKS.md)
 - **Presets**: Fast (≤1080p60), Balanced (native, ≤60 fps), Quality (native
   resolution and refresh, more bitrate) and Battery saver (720p30), computed
-  from this device's display (EDID on Linux, `Display.Mode` on Android) with
-  the bitrate table of [Hestia](https://github.com/MrOz59/Hestia), the
+  from this device's display (its DRM connector and the compositor's current
+  refresh rate on Linux, `Display.Mode` on Android) with the bitrate table of
+  [Hestia](https://github.com/MrOz59/Hestia), the
   Moonlight-Qt-based desktop client. Editing resolution, frame rate or bitrate
   by hand switches to Custom; **custom resolution** takes any size (e.g.
   2560x1080).

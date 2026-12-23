@@ -21,6 +21,10 @@
 //! * `vaapi` (Linux, feature `vaapi`): hardware H.264/HEVC/AV1 through
 //!   VA-API, its NV12 pictures shared with the window's renderer as
 //!   DMA-BUFs, or read back.
+//! * `vulkan_video` (Linux, feature `vulkan-video`, beta): the same codecs
+//!   through Vulkan Video, when the setting asks for it.
+//! * `gst_decoder` (Linux on ARM): hardware H.264 through GStreamer's V4L2
+//!   and Rockchip MPP decoders.
 //!
 //! See `docs/VIDEO.md` in the repository for the whole video pipeline.
 
@@ -78,6 +82,8 @@ mod vk_gpu;
 pub mod vulkan_video;
 #[cfg(target_os = "linux")]
 pub mod wayland_colour;
+#[cfg(target_os = "linux")]
+pub mod wayland_output;
 
 pub use audio_stats::AudioStats;
 pub use color::Colorimetry;
@@ -100,9 +106,19 @@ pub struct BackendInfo {
     pub available: bool,
 }
 
-/// Backends compiled into this build, best first.
+/// Backends compiled into this build, best first. Nothing is probed: a
+/// backend listed here may still find no driver, plugin or device.
 pub fn video_backends() -> Vec<BackendInfo> {
+    backends(video_decoder::USES_GSTREAMER)
+}
+
+fn backends(gstreamer: bool) -> Vec<BackendInfo> {
     vec![
+        BackendInfo {
+            name: "Vulkan Video (beta, when turned on)",
+            hardware: true,
+            available: cfg!(all(feature = "vulkan-video", target_os = "linux")),
+        },
         BackendInfo {
             name: if cfg!(target_os = "android") {
                 "MediaCodec"
@@ -111,6 +127,11 @@ pub fn video_backends() -> Vec<BackendInfo> {
             },
             hardware: true,
             available: cfg!(any(target_os = "android", all(feature = "vaapi", target_os = "linux"))),
+        },
+        BackendInfo {
+            name: "V4L2 or Rockchip MPP (H.264, GStreamer)",
+            hardware: true,
+            available: gstreamer,
         },
         BackendInfo {
             name: "OpenH264 (software H.264)",
@@ -168,4 +189,43 @@ pub enum DirectPacing {
     /// Like Balanced, with a queue of up to about 50 ms, so a burst after a
     /// network stall is shown instead of dropped.
     Smoothest,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_decoder_list_names_what_the_build_can_use() {
+        let names = |gstreamer| -> Vec<&str> {
+            backends(gstreamer)
+                .into_iter()
+                .filter(|b| b.available)
+                .map(|b| b.name)
+                .collect()
+        };
+        let has = |names: &[&str], what: &str| names.iter().any(|n| n.contains(what));
+        // An ARM Linux build, then any other.
+        let arm = names(true);
+        assert!(has(&arm, "V4L2") && has(&arm, "MPP"), "{arm:?}");
+        assert!(!has(&names(false), "GStreamer"));
+        assert_eq!(
+            has(&arm, "Vulkan Video"),
+            cfg!(all(feature = "vulkan-video", target_os = "linux"))
+        );
+        assert_eq!(
+            has(
+                &video_backends()
+                    .iter()
+                    .filter(|b| b.available)
+                    .map(|b| b.name)
+                    .collect::<Vec<_>>(),
+                "GStreamer"
+            ),
+            cfg!(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "arm")
+            ))
+        );
+    }
 }
