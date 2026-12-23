@@ -21,6 +21,10 @@ pub enum Colorimetry {
     Bt601Full,
     Bt709Limited,
     Bt709Full,
+    /// BT.2020 non-constant luminance (HDR10 video, whose samples stay
+    /// PQ-encoded: the matrix gives R'G'B', not light).
+    Bt2020Limited,
+    Bt2020Full,
 }
 
 impl Colorimetry {
@@ -42,6 +46,8 @@ impl Colorimetry {
             Self::Bt601Full => [0, 256, 359, -88, -183, 454],
             Self::Bt709Limited => [16, 298, 459, -55, -136, 541],
             Self::Bt709Full => [0, 256, 403, -48, -120, 475],
+            Self::Bt2020Limited => [16, 298, 430, -48, -167, 548],
+            Self::Bt2020Full => [0, 256, 377, -42, -146, 482],
         }
     }
 
@@ -49,15 +55,30 @@ impl Colorimetry {
     /// `rgb = matrix * (yuv - offset)`, `matrix` column-major (Y, U, V
     /// columns), as `glUniformMatrix3fv` takes it.
     pub fn gpu_conversion(self) -> ([f32; 9], [f32; 3]) {
+        self.gpu_conversion_at(8)
+    }
+
+    /// [`Self::gpu_conversion`] for samples of `bits` bits (8 or 10),
+    /// normalised by their own maximum (255 or 1023): limited range is
+    /// 16–235 at 8 bits and 64–940 at 10, chroma centred on 128 or 512.
+    pub fn gpu_conversion_at(self, bits: u32) -> ([f32; 9], [f32; 3]) {
         let (kr, kb) = match self {
             Self::Bt601Limited | Self::Bt601Full => (0.299f32, 0.114f32),
             Self::Bt709Limited | Self::Bt709Full => (0.2126, 0.0722),
+            Self::Bt2020Limited | Self::Bt2020Full => (0.2627, 0.0593),
         };
-        let full = matches!(self, Self::Bt601Full | Self::Bt709Full);
+        let full = matches!(self, Self::Bt601Full | Self::Bt709Full | Self::Bt2020Full);
+        let shift = bits.saturating_sub(8);
+        let max = ((1u32 << bits) - 1) as f32;
+        let level = |eight_bit: u32| (eight_bit << shift) as f32;
         let (y_scale, c_scale, y_offset) = if full {
             (1.0, 1.0, 0.0)
         } else {
-            (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0)
+            (
+                max / (level(235) - level(16)),
+                max / (level(240) - level(16)),
+                level(16) / max,
+            )
         };
         let kg = 1.0 - kr - kb;
         let r_v = 2.0 * (1.0 - kr);
@@ -76,7 +97,7 @@ impl Colorimetry {
                 g_v * c_scale,
                 0.0,
             ],
-            [y_offset, 128.0 / 255.0, 128.0 / 255.0],
+            [y_offset, level(128) / max, level(128) / max],
         )
     }
 }
@@ -561,11 +582,13 @@ mod tests {
         ]
     }
 
-    const ALL: [Colorimetry; 4] = [
+    const ALL: [Colorimetry; 6] = [
         Colorimetry::Bt601Limited,
         Colorimetry::Bt601Full,
         Colorimetry::Bt709Limited,
         Colorimetry::Bt709Full,
+        Colorimetry::Bt2020Limited,
+        Colorimetry::Bt2020Full,
     ];
 
     #[test]
@@ -705,6 +728,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ten_bit_conversion_maps_the_ten_bit_ranges() {
+        let apply = |c: Colorimetry, y: f32, u: f32, v: f32| {
+            let (m, o) = c.gpu_conversion_at(10);
+            let yuv = [y / 1023.0 - o[0], u / 1023.0 - o[1], v / 1023.0 - o[2]];
+            [0, 1, 2].map(|ch| m[ch] * yuv[0] + m[3 + ch] * yuv[1] + m[6 + ch] * yuv[2])
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        // Limited range: 64 is black, 940 white, 512 no colour.
+        assert!(near(apply(Colorimetry::Bt2020Limited, 64.0, 512.0, 512.0), [0.0; 3]));
+        assert!(near(apply(Colorimetry::Bt2020Limited, 940.0, 512.0, 512.0), [1.0; 3]));
+        // Full range: 0 and 1023.
+        assert!(near(apply(Colorimetry::Bt2020Full, 1023.0, 512.0, 512.0), [1.0; 3]));
+        // BT.2020's luma weights: pure red (R'=1) has Y' = Kr.
+        let (kr, kb) = (0.2627f32, 0.0593f32);
+        let red = |c: Colorimetry| {
+            let (cb, cr) = (-kr / (2.0 * (1.0 - kb)), 0.5);
+            let (y, u, v) = if c == Colorimetry::Bt2020Limited {
+                (64.0 + 876.0 * kr, 512.0 + 896.0 * cb, 512.0 + 896.0 * cr)
+            } else {
+                (1023.0 * kr, 512.0 + 1023.0 * cb, 512.0 + 1023.0 * cr)
+            };
+            apply(c, y, u, v)
+        };
+        for c in [Colorimetry::Bt2020Limited, Colorimetry::Bt2020Full] {
+            let rgb = red(c);
+            assert!(
+                (rgb[0] - 1.0).abs() < 2e-3 && rgb[1].abs() < 2e-3 && rgb[2].abs() < 2e-3,
+                "{c:?}: {rgb:?}"
+            );
+        }
+        // Eight bits is what `gpu_conversion` has always given.
+        for c in ALL {
+            assert_eq!(c.gpu_conversion(), c.gpu_conversion_at(8));
         }
     }
 

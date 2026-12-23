@@ -325,9 +325,13 @@ use still need validation.
 Use a paired Hestia data directory, a host ID from `hestia list`, and an app ID
 from `hestia apps HOST_ID`. Enable the optional media mirror on the Hermes
 build and set `hestia_webtransport_port`. The probe launches or resumes the
-selected app at 1920×1080, 60 fps, H.264 SDR, and stereo. The final argument
-selects the observation length after GameStream connects and defaults to
-five seconds.
+selected app at 1920×1080, 60 fps, H.264 SDR, and stereo. The optional number
+after the app ID sets the observation length after GameStream connects. It
+defaults to five seconds. Append `--bitrate-kbps 6000` to request 6 Mbps for a constrained
+link. With no override, the probe uses the saved Hestia bitrate. The probe
+reports `requested_bitrate_kbps` and `stream_bitrate_kbps`. The latter is the
+GameStream configuration selected by the client. Use the sender and receiver
+reports to measure the actual rate.
 
 ~~~sh
 cargo run --locked --manifest-path tools/webtransport-control-spike/Cargo.toml \
@@ -348,12 +352,34 @@ presentation. The mirror adds a second sender to this run, so its result
 describes parallel delivery.
 
 The `steady_window_ms` sample begins when GameStream connects. The four
-media tracks report units and receive gaps over that same interval.
+media tracks report units, payload bytes, and receive gaps over that same
+interval. The native mirror counts video from a complete keyframe and
+retries a keyframe request while recovery is pending. It reorders Opus
+with the shared live buffer and counts missing intervals reported by
+that buffer.
 `sample_start_to_first_ms` and `sample_last_to_end_ms` show the edges of
 the sample. Gap percentiles round up to 1 ms and use a final bucket for
 1,000 ms and longer. The maximum and counts of gaps at least 50 and 100 ms
 come from the measured intervals. A track with no received units has no
 edge or gap times. These metrics describe delivery cadence before decode.
+
+### Verify native H.264 and Opus decode
+
+Use the optional software-decode feature to decode the same live sample from
+both native transports. Hestia's OpenH264 worker handles video and libopus
+decodes audio. Build in release mode for timing measurements.
+
+~~~sh
+cargo run --release --locked --manifest-path tools/webtransport-control-spike/Cargo.toml \
+  --features software-decode --bin paired-media -- "$HESTIA_DATA_DIR" HOST_ID APP_ID 5
+~~~
+
+The report includes decoded pictures, video decoder drops, decoded Opus
+packets, PCM frames and errors for each path. It counts an Opus packet as
+nonquiet when at least one decoded sample reaches -80 dBFS. The sample includes
+startup and uses a headless presenter. It never saves or plays the decoded
+audio. Run a separate count-only sample to measure transport cadence with the
+decoder work disabled.
 
 ## Receive a browser-owned media offer
 
@@ -377,6 +403,9 @@ timestamp. Callers can use that jump to rebase their audio schedule. Decoder
 configuration and audio and video playout belong to the caller.
 
 ## Sample a paired launch from Chromium
+
+Pass `--bitrate-kbps` to the browser runner to forward the same bitrate
+override to the paired probe.
 
 From this tool's directory, build the paired media probe and generate the WASM
 bindings as in the Chromium status check.

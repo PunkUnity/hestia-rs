@@ -87,6 +87,202 @@ fell back to GameStream.
 | Chromium, Firefox, and Safari | Pairing, certificate rotation, successful media playback through WebCodecs, and fallback behavior |
 | Android on battery | APK size, thread count, CPU and power during matched sustained streams |
 
+### Matched native GameStream and WebTransport receives
+
+A paired native Hestia probe launched through a simulated host and ran the
+GameStream and WebTransport receive paths concurrently. Both senders used the
+same prerecorded 320×180 H.264 clip at 60 fps and the same 5 ms stereo Opus
+packets. The GameStream fixture used protected video and control and plain RTP
+audio. Both senders shared a capture start time and source cadence. The probe
+observed a four-second window containing the two-second clip.
+
+Each profile ran three times over a Linux TUN link with symmetric delay. RTT is
+the median of each run's mean unloaded ping. First picture is measured from the
+probe's pre-launch clock to receipt of an assembled access unit. The gap
+columns give the median of each run's p95 inter-arrival time.
+
+| Profile | RTT | Receiver | Video / Opus per run | First picture | p95 video gap | p95 Opus gap |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| LAN delay | 2.8 ms | GameStream | 120 / 400 | 211 ms | 28 ms | 11 ms |
+| LAN delay | 2.8 ms | WebTransport | 120 / 400 | 234 ms | 30 ms | 12 ms |
+| WAN delay | 101.8 ms | GameStream | 120 / 400 | 2397 ms | 25 ms | 9 ms |
+| WAN delay | 101.8 ms | WebTransport | 120 / 400 | 2395 ms | 22 ms | 10 ms |
+| WAN delay, endpoint unreachable | 101.4 ms | GameStream | 120 / 400 | 2361 ms | 30 ms | 10 ms |
+
+WebTransport attached in every paired run with an available endpoint. With the
+endpoint unreachable, the optional attachment timed out in all three runs and
+the concurrent GameStream path received every unit. On the WAN profile,
+median launch readiness was 655 ms, WebTransport attachment was 1153 ms, and
+RTSP readiness was 2222 ms. These are timestamps on the same pre-launch clock.
+The shared fixture starts capture after both receivers are armed, so the two
+first-picture values describe delivery from a shared start. Independent
+startup measurements, deployed Hermes capture, and playback on real LAN and
+internet paths remain open.
+
+#### Native software decode
+
+A follow-up sent the same clip into Hestia's decode worker and OpenH264
+decoder on each receive path. Each of the six paired runs produced 120
+320×180 CPU pictures per transport with zero decoder errors or drops.
+The ordered RGBA pixel digests matched across transports and runs. With
+the WebTransport endpoint unreachable, GameStream produced the same
+120 pictures in all three runs. It also received all 400 coded Opus
+packets in every run.
+
+| Profile | Measured RTT | GameStream submit-to-picture p95 | WebTransport submit-to-picture p95 | GameStream / WebTransport picture gap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| LAN delay | 3.5 ms | 4.8 ms | 4.6 ms | 22 / 23 ms |
+| WAN delay | 101.2 ms | 5.1 ms | 4.9 ms | 27 / 25 ms |
+| WAN delay, endpoint unreachable | 105.3 ms | 2.9 ms | Unavailable | 24 ms / unavailable |
+
+The timings are medians of three runs' p95 values. Both receivers stamp
+a complete access unit just before it enters the decode queue. The
+measurement ends after software decoding and RGBA conversion. The test
+used compiler optimization for the decode path and built OpenH264
+without x86 SIMD. An earlier unoptimized smoke run recorded queue
+drops on both receivers while the host, link relay and decoders shared
+the same machine. GPU presentation, sound playback and live capture
+remain outside these measurements.
+
+#### Optional paired probe decode
+
+The paired-media tool can feed both native video paths into Hestia's OpenH264
+workers with the `software-decode` feature. The verification run optimized the
+decoder and colour-conversion packages. It reports codec and colour-conversion
+timings separately and uses a headless presenter. Opus results still measure
+packet delivery.
+
+| Sample | Mean RTT | GameStream decoded | Native WebTransport decoded |
+| --- | ---: | ---: | ---: |
+| Prerecorded 320×180, LAN-like delay | 5.0 ms | 120 / 120 | 120 / 120 |
+| Prerecorded 320×180, WAN-like delay | 101.0 ms | 120 / 120 | 120 / 120 |
+| Prerecorded 320×180, UDP unavailable | 113.1 ms | 120 / 120 | no attachment |
+| Live 1080p X11, packaged Hermes with mirror disabled | local | 131 / 131 received | no offer |
+
+Neither decoder reported an error or a backlog drop in those samples. The
+live fallback observed eight seconds of the headless app. Its GameStream
+codec latency was 19.25 ms at p50 and 61.75 ms at p95. These runs verify
+live decoding on the fallback and decoding over both transports on the
+simulated link. Sustained gameplay, audible playback, and physical presentation require
+separate measurements.
+[Paired native probe](https://github.com/PunkUnity/hestia-rs/pull/7) ·
+[Hermes live fixture](https://github.com/Open-Pantheon/Hermes/pull/278)
+
+#### Verify that live Opus carries a tone
+
+The optional paired decoder probe also checks 48 kHz stereo PCM through
+libopus. It records counts and a nonquiet packet threshold of -80 dBFS.
+The probe never writes or plays the decoded audio.
+
+| Sample | GameStream nonquiet / decoded packets | Native WebTransport nonquiet / decoded packets |
+| --- | ---: | ---: |
+| Prerecorded tone, 101.1 ms simulated RTT | 400 / 400 | 400 / 400 |
+| Packaged Hermes, quiet private PulseAudio sink | 0 / 1,262 | no offer |
+| Packaged Hermes, same sink with a 997 Hz tone | 1,517 / 1,517 | no offer |
+
+Both decoders reported zero Opus errors. The paired simulated sample
+produced 96,000 PCM frames per path. The packaged Hermes runs check
+live host capture over GameStream. The comparison used a disposable
+host and a headless client, so audible playback on an output device
+still needs its own measurement.
+[Native decoder probe](https://github.com/PunkUnity/hestia-rs/pull/7)
+
+The full Hermes Arch fixture subsequently passed live H.264 decoding and
+nonquiet Opus verification on both native paths with WebTransport enabled.
+With it disabled, GameStream decoded both tracks. The same host run also
+passed paired Chromium decoding over QUIC and WSS after the video sender
+began keeping its timestamps strictly increasing.
+[Full-host acceptance run](https://github.com/Open-Pantheon/Hermes/actions/runs/50625618650/job/156212835945)
+
+#### Interruption after both native transports attach
+
+The paired probe decoded the same prerecorded 320×180 H.264 and five-millisecond
+Opus on both paths. A two-namespace link dropped packets to and from the
+fixture's WebTransport UDP port starting 500 ms after the first GameStream
+media traffic. The other ports stayed available. Each row is three runs over
+the shaped link, with a two-second clip and a shared four-second observation
+window.
+
+| WebTransport route | Median RTT | WebTransport decoded pictures / Opus packets | Median largest WebTransport receive gap, video / Opus |
+| --- | ---: | ---: | ---: |
+| No interruption | 101.4 ms | 120 / 400 | 63 / 63 ms |
+| 350 ms interruption | 101.7 ms | 89–90 / 366–381 | 834 / 579 ms |
+| 350 ms interruption | 3.6 ms | 67–90 / 365–378 | 529 / 375 ms |
+| Interruption through the end of the clip | 100.9 ms | 30–31 / 88–101 | Terminal gap |
+
+GameStream decoded all 120 pictures and 400 Opus packets in all 12 runs.
+During the sustained interruption, WebTransport continued to report an
+attached session. Its last video and audio arrived a median of 1.52 s and
+1.61 s before the corresponding GameStream tracks ended. This case needs the
+tail measurement because intervals between consecutive arrivals cover only
+the part before the route was cut. The probe kept both receivers active
+throughout the launch. Switching a single presentation pipeline and timing
+recovery on a physical device remain separate validation steps.
+
+[Native paired probe](https://github.com/PunkUnity/hestia-rs/pull/7)
+
+### Browser delivery on a shaped 1080p60 link
+
+A paired Chromium fixture compared Quinn's default CUBIC controller and
+BBR with WebSocket fallback. The same 120 H.264 access units and 100 Opus
+packets went through the Hermes C++ submission path to each sender. The
+two-second H.264 clip averaged 17.61 Mbps and opened with a 615,178-byte
+IDR. One direction of the isolated link was shaped to the listed capacity
+with a 40 ms queue and roughly 100 ms unloaded round-trip time. UDP was
+filtered for the WebSocket trials.
+
+| Downlink | Transport | H.264 units delivered | Opus packets delivered | Median trial p95 video / audio arrival gap |
+| ---: | --- | --- | --- | --- |
+| 24 Mbps | QUIC CUBIC | 54, 52 | 87, 94 | 43 / 62 ms |
+| 24 Mbps | QUIC BBR | 87, 34 | 82, 94 | 76 / 110 ms |
+| 24 Mbps | WebSocket | 91, 91 | 95, 97 | 63 / 83 ms |
+| 10 Mbps | QUIC CUBIC | 0, 0 | 63, 54 | unavailable / 54 ms |
+| 10 Mbps | QUIC BBR | 0, 0 | 56, 80 | unavailable / 96 ms |
+| 10 Mbps | WebSocket | 50, 64 | 96, 93 | 137 / 140 ms |
+
+The table counts units delivered by the browser receiver before decode.
+At 10 Mbps, CUBIC expired 31 and 38 video units at the sender. BBR expired
+none, while the constrained relay dropped 1,950 and 1,888 packets during
+its two runs. Neither controller delivered a complete video frame through
+the browser receiver on that profile. WebSocket kept delivering video and
+most Opus packets, with longer gaps between arrivals. These two repeats
+per profile leave the congestion controller choice open.
+
+Separate runs used headless software decode. One unshaped LAN trial delivered
+119 video units but decoded 41 pictures on the test machine. The live
+GameStream comparison still needs matched encodes and physical presentation
+timing.
+
+#### A lower encoder rate and smaller keyframe bursts
+
+A second receive-only comparison used the same motion source and a video
+buffering verifier (VBV) to vary the encoded rate and the first IDR's size.
+The simulated link again used roughly 100 ms RTT and a 40 ms downlink queue.
+The columns count video units delivered by the browser receiver in each
+two-second trial.
+
+| Downlink | Encoder buffer | Measured video rate | First IDR | QUIC CUBIC | QUIC BBR | WebSocket |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 Mbps | wide | 6.07 Mbps | 104,686 B | 82, 85 | 33, 120, 90 | 120, 120 |
+| 10 Mbps | tight | 5.90 Mbps | 20,543 B | 90, 87 | 109, 120, 120 | 120, 120 |
+| 24 Mbps | tight | 15.75 Mbps | 50,277 B | 91, 87 | 119, 89 | 100, 104 |
+
+The 6 Mbps encodes restored delivery on the 10 Mbps profile. WebSocket
+delivered all video and Opus in both repeats for each encoder buffer. The
+tighter buffer reduced the first IDR from 104,686 to 20,543 bytes. Opus
+delivery with the tight buffer was 98 and 99 packets for CUBIC and 99,
+100, and 99 for BBR. Pre-run RTT averaged 101–106 ms in 19 trials and
+156 ms in one tight-buffer BBR trial. The wide- and tight-buffer BBR
+groups each include a third run at roughly 101 ms. The 24 Mbps comparison
+reduced both the opening IDR and the measured average rate compared with
+the earlier encode.
+
+The paired probe can request a bitrate for a matched live run and records
+both the requested value and the client's GameStream configuration.
+These tests still use prerecorded media and headless reception. Live
+capture, input-to-present latency, and a congestion-controller choice
+remain open.
+
 ### Paired browser status over WSS
 
 The fallback fixture reused Hestia's QUIC browser challenge and status
