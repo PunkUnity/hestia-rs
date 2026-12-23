@@ -47,6 +47,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use cros_codecs::backend::vaapi::decoder::{VaapiBackend, VaapiDecodedHandle};
+use cros_codecs::codec::{av1::parser as av1, h265::parser as h265};
 use cros_codecs::decoder::stateless::av1::Av1;
 use cros_codecs::decoder::stateless::h264::H264;
 use cros_codecs::decoder::stateless::h265::H265;
@@ -1243,6 +1244,47 @@ pub struct VaapiDecoder {
     stats: Option<Arc<DecodeStats>>,
     /// The host's HDR10 static metadata (10-bit streams).
     hdr_metadata: Option<HdrMetadataSource>,
+    /// The transfer function of the last keyframe (10-bit streams), and so
+    /// of the pictures up to the next one.
+    transfer: u32,
+}
+
+/// H.273 transfer_characteristics when the stream doesn't say.
+const TRANSFER_UNSPECIFIED: u32 = 2;
+
+/// The H.273 transfer_characteristics code in the stream headers of a
+/// keyframe; `None` without headers that can be read.
+fn header_transfer(codec: VideoCodec, data: &[u8]) -> Option<u32> {
+    match codec {
+        VideoCodec::Hevc => {
+            let mut cursor = std::io::Cursor::new(data);
+            loop {
+                let nalu = h265::Nalu::next(&mut cursor).ok()?;
+                if nalu.header.type_ == h265::NaluType::SpsNut {
+                    let mut parser = h265::Parser::default();
+                    let sps = parser.parse_sps(&nalu).ok()?;
+                    return Some(sps.vui_parameters.transfer_characteristics);
+                }
+            }
+        }
+        VideoCodec::Av1 => {
+            let mut parser = av1::Parser::default();
+            let mut rest = data;
+            loop {
+                let used = match parser.read_obu(rest).ok()? {
+                    av1::ObuAction::Drop(n) => n as usize,
+                    av1::ObuAction::Process(obu) if obu.header.obu_type == av1::ObuType::SequenceHeader => {
+                        parser.parse_obu(obu).ok()?;
+                        let header = parser.sequence_header.as_ref()?;
+                        return Some(header.color_config.transfer_characteristics as u32);
+                    }
+                    av1::ObuAction::Process(obu) => obu.bytes_used,
+                };
+                rest = rest.get(used..)?;
+            }
+        }
+        VideoCodec::H264 | VideoCodec::PyroWave => None,
+    }
 }
 
 /// Longest time pictures may go uncopied because newer frames are waiting:
@@ -1310,6 +1352,7 @@ impl VaapiDecoder {
             last_copy: None,
             stats: None,
             hdr_metadata: None,
+            transfer: TRANSFER_UNSPECIFIED,
             node,
             vendor: caps.vendor,
             codecs: caps.codecs,
@@ -1449,6 +1492,19 @@ impl VaapiDecoder {
             .unwrap_or_default()
     }
 
+    /// Reads the transfer function from a 10-bit keyframe's headers. A new
+    /// encode session, which a switch to or from HDR takes, starts with one.
+    fn note_transfer(&mut self, frame: &EncodedFrame) {
+        let Some(format) = self.format.filter(|format| format.ten_bit && frame.keyframe) else {
+            return;
+        };
+        // The parsers can panic on malformed input. Without readable headers
+        // the previous ones still apply.
+        if let Ok(Some(transfer)) = catch_unwind(|| header_transfer(format.codec, &frame.data)) {
+            self.transfer = transfer;
+        }
+    }
+
     /// Hands `output` on the way the renderer can take it.
     fn present(&mut self, output: Output, out: &mut DecodedFrame) -> Result<(), String> {
         let frame = output.frame.clone();
@@ -1459,7 +1515,7 @@ impl VaapiDecoder {
         let gpu = self.output.as_ref();
         let session = self.session.as_mut().ok_or("no VA-API session")?;
         if frame.memory.depth == Depth::Ten {
-            let sdr = !host.pq();
+            let sdr = !host.pq_for(self.transfer);
             let colorimetry = colorimetry.for_ten_bit(sdr);
             if self.copy_only.is_none() && gpu.is_some_and(|gpu| gpu.ten_bit_dmabuf()) {
                 let mut picture = frame.dmabuf(colorimetry);
@@ -1616,6 +1672,7 @@ impl FrameDecoder for VaapiDecoder {
         .map_err(|p| format!("VA-API setup: {}", panic_message(p.as_ref())))??;
         info!("VA-API: {format:?} {width}x{height}@{fps} on {}", self.node.display());
         self.format = Some(format);
+        self.transfer = TRANSFER_UNSPECIFIED;
         Ok(())
     }
 
@@ -1675,6 +1732,8 @@ impl FrameDecoder for VaapiDecoder {
         out: &mut DecodedFrame,
         mut timing: FrameTiming,
     ) -> Result<Option<FrameTiming>, String> {
+        // Before decoding: a picture comes out of the call that fed it.
+        self.note_transfer(frame);
         let Some(session) = self.session_on_this_thread() else {
             return Ok(None);
         };
@@ -1925,6 +1984,62 @@ mod tests {
             ten_bit: false,
             yuv444: false,
         }));
+    }
+
+    /// The keyframe with BT.2020 PQ colours (9, 16, 9) signalled as
+    /// `transfer` instead.
+    fn with_transfer(keyframe: &[u8], transfer: u8) -> Vec<u8> {
+        let mut data = keyframe.to_vec();
+        let bit = |data: &[u8], at: usize| u32::from(data[at / 8] >> (7 - at % 8) & 1);
+        let at = (0..8 * 256)
+            .find(|&at| (at..at + 24).fold(0, |code, i| code << 1 | bit(&data, i)) == 0x09_10_09)
+            .expect("the clip signals BT.2020 PQ");
+        for i in 0..8 {
+            let (byte, shift) = ((at + 8 + i) / 8, 7 - (at + 8 + i) % 8);
+            data[byte] = data[byte] & !(1 << shift) | (transfer >> (7 - i) & 1) << shift;
+        }
+        data
+    }
+
+    #[test]
+    fn keyframes_say_whether_their_pictures_are_pq() {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            let pq = crate::benchmark::ten_bit_reference_access_units(codec).unwrap()[0];
+            assert_eq!(header_transfer(codec, pq), Some(16), "{codec:?}");
+            assert_eq!(header_transfer(codec, &[]), None);
+            // Cut short anywhere in the headers, it never gives a wrong code.
+            for len in 0..pq.len().min(200) {
+                let cut = catch_unwind(|| header_transfer(codec, &pq[..len])).unwrap_or(None);
+                assert!(matches!(cut, None | Some(16)), "{codec:?} {len}: {cut:?}");
+            }
+
+            let mut decoder = decoder(vec![codec]);
+            decoder.format = Some(VideoFormat {
+                codec,
+                ten_bit: true,
+                yuv444: false,
+            });
+            assert_eq!(decoder.transfer, TRANSFER_UNSPECIFIED);
+            let mut note = |data: Vec<u8>, keyframe| {
+                decoder.note_transfer(&EncodedFrame {
+                    frame_number: 1,
+                    keyframe,
+                    data: data.into(),
+                    received_at: Instant::now(),
+                    idr_requested_at: None,
+                    loss_detected_at: None,
+                    host_latency: None,
+                });
+                decoder.transfer
+            };
+            assert_eq!(note(pq.to_vec(), true), 16);
+            // Only a keyframe with headers changes it.
+            assert_eq!(note(with_transfer(pq, 1), false), 16);
+            assert_eq!(note(Vec::new(), true), 16);
+            assert_eq!(note(with_transfer(pq, 1), true), 1);
+            // Unspecified again: the host's message decides.
+            assert_eq!(note(with_transfer(pq, 2), true), TRANSFER_UNSPECIFIED);
+        }
     }
 
     #[test]
