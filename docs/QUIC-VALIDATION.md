@@ -336,6 +336,30 @@ A packaged Hermes host with its listener disabled also completed the
 ordinary CLI launch. The paired session reported no WebTransport offer and
 counted 39 GameStream video frames.
 
+#### Opt-in stereo audio in the native CLI
+
+The `--webtransport-media` option requests H.264 SDR video and 5 ms stereo
+Opus. The existing audio output receives packets from one route at a time.
+When audio switches to the active GameStream session, the decoder resets
+Opus history with the same PCM output and queued samples.
+
+In the software replay through a paced PulseAudio sink, a 700 ms QUIC cut
+at 101.1 ms mean RTT yielded 30 WebTransport and 60 GameStream picture
+inputs. The CLI also submitted 95 WebTransport and 258 GameStream Opus
+packets. It decoded all 90 pictures and 353 Opus packets, with zero
+decode errors and zero output reopens. The Opus submission gap was 264 ms.
+GameStream Opus began reaching its decoder 653 ms before the first
+GameStream video keyframe submission.
+
+The direct loopback replay with no injected loss also switched routes.
+It decoded 109 pictures and 382 Opus packets with zero decode errors and
+zero output reopens. The paced output reported 440 ms of buffer skips in
+that run and 1,705 ms in the cut run. Those playback counters and the
+early Opus lead leave audible continuity and A/V sync for physical
+playback validation. The original video-only option also completed a
+direct loopback run, with 94 WebTransport pictures decoded and all 400
+Opus packets decoded through the direct GameStream audio path.
+
 ### Browser delivery on a shaped 1080p60 link
 
 A paired Chromium fixture compared Quinn's default CUBIC controller and

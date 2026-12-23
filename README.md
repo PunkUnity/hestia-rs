@@ -522,6 +522,20 @@ video sink and the number submitted from each route. The transport time
 series describes GameStream. The experimental session receives both video
 paths until fallback.
 
+To route stereo Opus with the mirrored video, use `--webtransport-media`.
+Add `--audio` and the `audio` build feature for desktop playback.
+
+~~~sh
+cargo run -p hestia-cli --no-default-features --features openh264,audio,webtransport-media -- \
+  stream mypc Desktop --webtransport-media --audio --seconds 10
+~~~
+
+This mode requests stereo audio. During video recovery, healthy mirror
+Opus can continue while the decoder waits for a keyframe. Stale mirror
+audio can switch early to GameStream. The Opus decoder resets at the
+audio handoff and playback keeps the same PCM device. The video-only
+option carries audio and control through GameStream.
+
 Overrides given to `launch`/`stream` (`--width`, `--height`, `--fps`, and
 `--bitrate` for `stream`) apply to that session only; the saved settings are
 not changed.

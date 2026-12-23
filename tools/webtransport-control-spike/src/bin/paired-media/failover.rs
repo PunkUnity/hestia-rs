@@ -4,12 +4,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(super) use hestia_core::stream::media_route::Route;
-use hestia_core::stream::media_route::{VideoAction as FrameAction, VideoRoute as Selection};
+use hestia_core::stream::media_route::{AudioHandoff, VideoAction as FrameAction, VideoRoute as Selection};
 use hestia_core::stream::{AudioFormat, EncodedFrame, KeyframeRequester, SubmitResult, VideoSink};
 
 use super::{FORMAT, FPS, HEIGHT, WIDTH, elapsed_ms, opus_probe::OpusProbe};
-
-const OPUS_STALL_TIMEOUT: Duration = Duration::from_millis(120);
 
 #[derive(Clone)]
 pub(super) struct Playback {
@@ -30,43 +28,6 @@ struct Media {
     fallback_started: Option<Instant>,
     video_handoff: Option<VideoHandoff>,
     audio_handoff: AudioHandoff,
-}
-
-#[derive(Default)]
-struct AudioHandoff {
-    last_mirror_packet: Option<Instant>,
-    first_game_packet: Option<Instant>,
-    gap: Option<Duration>,
-}
-
-impl AudioHandoff {
-    fn accepts(&self, video: Selection, had_mirror_picture: bool, route: Route, now: Instant) -> bool {
-        if self.first_game_packet.is_some() {
-            return route == Route::GameStream;
-        }
-        match video {
-            Selection::WebTransport(_) => route == Route::WebTransport,
-            Selection::GameStream => route == Route::GameStream,
-            Selection::FallbackPending | Selection::WaitingForGameStreamKeyframe if had_mirror_picture => {
-                // Keep mirror Opus while it is healthy, even when video needs a keyframe.
-                route == Route::WebTransport
-                    || self
-                        .last_mirror_packet
-                        .is_none_or(|last| now.duration_since(last) >= OPUS_STALL_TIMEOUT)
-            }
-            _ => false,
-        }
-    }
-
-    /// Returns true when Opus decoder state must be reset for the new route.
-    fn start_game_stream(&mut self, now: Instant) -> bool {
-        self.first_game_packet.get_or_insert(now);
-        let Some(last_mirror) = self.last_mirror_packet.take() else {
-            return false;
-        };
-        self.gap = Some(now - last_mirror);
-        true
-    }
 }
 
 struct VideoHandoff {
@@ -221,7 +182,7 @@ impl Playback {
                     let _ = self.mirror_ready.set(now);
                 }
                 media.mirror_opus_units += 1;
-                media.audio_handoff.last_mirror_packet = Some(now);
+                media.audio_handoff.note_mirror_packet(now);
             }
             Route::GameStream => {
                 if media.audio_handoff.start_game_stream(now) {
@@ -247,11 +208,11 @@ impl Playback {
             media.opus_units - media.mirror_opus_units
         );
         VideoHandoff::print(media.video_handoff.as_ref());
-        println!("playback_opus_switch_gap_ms={}", elapsed_ms(media.audio_handoff.gap));
+        println!("playback_opus_switch_gap_ms={}", elapsed_ms(media.audio_handoff.gap()));
         let game_opus_before_video = media.video_handoff.as_ref().and_then(|video| {
             media
                 .audio_handoff
-                .first_game_packet
+                .first_game_packet()
                 .and_then(|audio| video.submitted_at.checked_duration_since(audio))
         });
         println!(
@@ -298,39 +259,5 @@ mod tests {
         let timing = VideoHandoff::observe(last, at(250), at(315), &frame);
         assert_eq!(timing.fallback_to_request, Some(Duration::from_millis(62)));
         assert_eq!(timing.request_to_packet, None);
-    }
-
-    #[test]
-    fn healthy_mirror_audio_keeps_playing_while_video_waits_for_a_keyframe() {
-        let start = Instant::now();
-        let audio = AudioHandoff {
-            last_mirror_packet: Some(start),
-            ..AudioHandoff::default()
-        };
-        let video = Selection::WaitingForGameStreamKeyframe;
-        let now = start + Duration::from_millis(40);
-        assert!(audio.accepts(video, true, Route::WebTransport, now));
-        assert!(!audio.accepts(video, true, Route::GameStream, now));
-        assert!(!audio.accepts(video, false, Route::WebTransport, now));
-        assert!(!audio.accepts(video, false, Route::GameStream, now));
-        assert!(audio.accepts(Selection::GameStream, true, Route::GameStream, now));
-    }
-
-    #[test]
-    fn stale_mirror_audio_switches_once_before_the_game_stream_keyframe() {
-        let start = Instant::now();
-        let mut audio = AudioHandoff {
-            last_mirror_packet: Some(start),
-            ..AudioHandoff::default()
-        };
-        let video = Selection::WaitingForGameStreamKeyframe;
-        let now = start + OPUS_STALL_TIMEOUT;
-        assert!(!audio.accepts(Selection::WebTransport(start), true, Route::GameStream, now));
-        assert!(audio.accepts(video, true, Route::GameStream, now));
-        assert!(audio.start_game_stream(now));
-        assert_eq!(audio.gap, Some(OPUS_STALL_TIMEOUT));
-        assert!(!audio.accepts(video, true, Route::WebTransport, now));
-        assert!(!audio.start_game_stream(now + Duration::from_millis(5)));
-        assert_eq!(audio.first_game_packet, Some(now));
     }
 }

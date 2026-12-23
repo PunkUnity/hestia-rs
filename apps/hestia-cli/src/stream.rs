@@ -20,8 +20,8 @@ use hestia_media::{Colorimetry, DecodeStats, DecodedFrame, DecodingSink, dump::D
 use crate::Result;
 
 #[cfg(feature = "webtransport-video")]
-#[path = "webtransport_video.rs"]
-mod webtransport_video;
+#[path = "webtransport_media.rs"]
+mod webtransport_media;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoMode {
@@ -42,6 +42,8 @@ pub struct Options {
     pub play_audio: bool,
     #[cfg(feature = "webtransport-video")]
     pub webtransport_video: bool,
+    #[cfg(feature = "webtransport-video")]
+    pub webtransport_media: bool,
 }
 
 enum Msg {
@@ -108,10 +110,17 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
 
     let settings = opts.settings;
     #[cfg(feature = "webtransport-video")]
-    let settings = if opts.webtransport_video {
+    let use_mirror = opts.webtransport_video || opts.webtransport_media;
+    #[cfg(feature = "webtransport-video")]
+    let settings = if use_mirror {
         hestia_core::StreamSettings {
             codec: hestia_core::CodecPreference::H264,
             video_range: hestia_core::VideoRange::Sdr,
+            audio: if opts.webtransport_media {
+                hestia_core::AudioLayout::Stereo
+            } else {
+                settings.audio
+            },
             ..settings
         }
     } else {
@@ -173,8 +182,8 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
             .map(|(launched, ())| launched)
     };
     #[cfg(feature = "webtransport-video")]
-    let (launched, formats) = if opts.webtransport_video {
-        use webtransport_video::MIRROR_FORMAT;
+    let (launched, formats) = if use_mirror {
+        use webtransport_media::MIRROR_FORMAT;
 
         if !formats.contains(&MIRROR_FORMAT) {
             return Err("the WebTransport video option requires an H.264-capable decoder".into());
@@ -234,23 +243,34 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
         )
     };
     #[cfg(feature = "webtransport-video")]
-    let (video_sink, mut mirror) = if opts.webtransport_video {
+    let (video_sink, audio_sink, mut mirror) = if use_mirror {
         if let Some(offer) = launched.response.webtransport_media.clone() {
             let first = tx.clone();
-            let (sink, mirror) =
-                webtransport_video::MirrorVideo::start(client.nvhttp(&launched.host), offer, video_sink, move |at| {
+            let (sink, audio, mirror) = webtransport_media::MirrorPlayback::start(
+                client.nvhttp(&launched.host),
+                offer,
+                video_sink,
+                audio_sink,
+                opts.webtransport_media,
+                move |at| {
                     let _ = first.send(Msg::RoutedFirstFrame(at));
-                });
-            report.field("Media route", "mirror offer", "WebTransport video");
+                },
+            );
+            let offer = if opts.webtransport_media {
+                "WebTransport video and audio"
+            } else {
+                "WebTransport video"
+            };
+            report.field("Media route", "mirror offer", offer);
             report.field("Media route", "transport samples", "GameStream");
-            (sink, Some(mirror))
+            (sink, audio, Some(mirror))
         } else {
-            eprintln!("Host did not offer WebTransport video. Using GameStream.");
+            eprintln!("Host did not offer WebTransport media. Using GameStream.");
             report.field("Media route", "mirror offer", "GameStream");
-            (video_sink, None)
+            (video_sink, audio_sink, None)
         }
     } else {
-        (video_sink, None)
+        (video_sink, audio_sink, None)
     };
     #[cfg(feature = "webtransport-video")]
     let has_mirror = mirror.is_some();
