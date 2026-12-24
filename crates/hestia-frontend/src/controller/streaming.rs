@@ -1760,22 +1760,31 @@ impl Controller {
                     let refresh = if refresh_ns > 0 {
                         format!("{:.2} ms ({:.1} Hz)", refresh_ns as f64 / 1e6, 1e9 / refresh_ns as f64)
                     } else {
-                        "interval unavailable in latest Wayland feedback".to_owned()
+                        "no fixed interval in the latest Wayland feedback".to_owned()
                     };
                     r.field("GPU video", "display refresh (as the compositor reports it)", refresh);
-                    for (label, slots) in [
-                        ("refreshes between new pictures (1 / 2 / 3+)", &glass.refreshes_between),
-                        (
+                    let [one, two, more] = glass.refreshes_between.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    if one + two + more > 0 {
+                        r.field(
+                            "GPU video",
+                            "refreshes between new pictures (1 / 2 / 3+)",
+                            format!("{one} / {two} / {more}"),
+                        );
+                    }
+                    if let Some(estimated) = glass.estimated_refreshes_text() {
+                        r.field(
+                            "GPU video",
                             "refreshes between new pictures, estimated from timing (1 / 2 / 3+)",
-                            &glass.refreshes_between_estimated,
-                        ),
-                    ] {
-                        let [one, two, more] = slots.each_ref().map(|n| n.load(Ordering::Relaxed));
-                        if one + two + more > 0 {
-                            r.field("GPU video", label, format!("{one} / {two} / {more}"));
-                        }
+                            estimated,
+                        );
                     }
                 }
+                #[cfg(not(target_os = "android"))]
+                r.field(
+                    "GPU video",
+                    "variable refresh (as the compositor reports it)",
+                    glass.variable_refresh_text(gpu.ten_bit.count(TenBitShown::Hdr)),
+                );
                 for (stage, histogram) in [
                     ("GPU picture ready to draw submission", &gpu.ready_to_draw),
                     ("copied picture upload (render thread)", &gpu.planar_upload),

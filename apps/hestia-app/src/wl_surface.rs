@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use hestia_frontend::presentation::{OnScreen, Presentation, PresentationOutput};
@@ -250,7 +251,10 @@ impl Dispatch<WlRegistry, ()> for State {
                 version,
             } => {
                 if interface == WpPresentation::interface().name && state.presentation.is_none() {
-                    state.presentation = Some(registry.bind(name, version.min(1), handle, ()));
+                    // Not version 2: with variable refresh it reports a rate
+                    // the compositor picks (usually the highest) and no flag,
+                    // where version 1 must report 0.
+                    state.presentation = Some(registry.bind(name, 1, handle, ()));
                 } else if interface == WpTearingControlManagerV1::interface().name && state.tearing_manager.is_none() {
                     state.tearing_manager = Some(registry.bind(name, version.min(1), handle, ()));
                 } else if interface == WlOutput::interface().name {
@@ -350,6 +354,9 @@ impl Dispatch<WpPresentationFeedback, Watched> for State {
                 // KWin can omit sync_output. An unchanged, single-output
                 // registry still gives these pictures a common output.
                 let output = state.presentation_output(reported_output, watched.sole_output_at_commit);
+                glass
+                    .always_fixed_refresh
+                    .store(crate::desktop_input::game_mode::active(), Ordering::Relaxed);
                 glass.record_presented(
                     watched.received_at,
                     watched.drawn_at,
@@ -580,7 +587,7 @@ mod tests {
         glass.set_tearing(false);
         let stream = Arc::new(Presentation::default());
         let glass_stats = &stream.gpu.glass;
-        let count = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+        let count = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
 
         // A new picture in every frame the compositor asks for, as a stream draws them.
         let deadline = Instant::now() + Duration::from_secs(5);

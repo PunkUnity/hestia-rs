@@ -10,7 +10,7 @@
 //! while the window renders. [`GpuWindow`] tells that renderer which stream
 //! is active.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -130,6 +130,13 @@ pub struct GlassStats {
     /// The output's refresh interval in nanoseconds, as the compositor last
     /// reported it (0: unknown or variable).
     pub refresh_ns: AtomicU64,
+    /// Of the presented frames, those the compositor reported no constant
+    /// refresh rate for (`refresh_ns` 0). It says so while variable refresh
+    /// is on, whether or not the panel's rate then changed.
+    pub variable_refresh: AtomicU64,
+    /// The compositor sends a fixed refresh interval even with variable
+    /// refresh on (gamescope), so a fixed one says nothing.
+    pub always_fixed_refresh: AtomicBool,
     /// How many refreshes passed between consecutive new pictures on the same
     /// output, by the output's refresh counter: one, two, and three or more.
     /// Two or more at a stream rate that matches the display means a refresh
@@ -178,6 +185,9 @@ impl GlassStats {
         let on_glass = screen.at;
         self.presented.fetch_add(1, Ordering::Relaxed);
         self.refresh_ns.store(u64::from(screen.refresh_ns), Ordering::Relaxed);
+        if screen.refresh_ns == 0 {
+            self.variable_refresh.fetch_add(1, Ordering::Relaxed);
+        }
         let previous = self.previous.lock().unwrap_or_else(|p| p.into_inner()).replace(screen);
         if let Some(previous) = previous {
             let between = on_glass.saturating_duration_since(previous.at);
@@ -216,6 +226,57 @@ impl GlassStats {
 
     pub fn record_discarded(&self) {
         self.discarded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// For the report: whether the compositor reported variable refresh.
+    /// `hdr_pictures` were shown on the HDR layer, which gets no feedback.
+    #[cfg(any(not(target_os = "android"), test))]
+    pub(crate) fn variable_refresh_text(&self, hdr_pictures: u64) -> String {
+        let presented = self.presented.load(Ordering::Relaxed);
+        let refresh_ns = self.refresh_ns.load(Ordering::Relaxed);
+        // The window may still be recording a picture while the report is
+        // written: never take its 0 for a fixed rate.
+        let variable = self
+            .variable_refresh
+            .load(Ordering::Relaxed)
+            .max(u64::from(refresh_ns == 0));
+        let text = if presented == 0 {
+            if hdr_pictures > 0 {
+                return "cannot tell (HDR pictures have no compositor feedback)".to_owned();
+            }
+            return "cannot tell (no compositor feedback)".to_owned();
+        } else if variable > 0 {
+            format!("reported for {variable} of {presented} pictures")
+        } else if self.always_fixed_refresh.load(Ordering::Relaxed) {
+            "cannot tell (gamescope always reports a fixed refresh)".to_owned()
+        } else {
+            format!("not reported (fixed {:.1} Hz)", 1e9 / refresh_ns as f64)
+        };
+        if hdr_pictures > 0 {
+            format!("{text}; cannot tell for {hdr_pictures} HDR pictures (no compositor feedback)")
+        } else {
+            text
+        }
+    }
+
+    /// For the report: `refreshes_between_estimated`, which leaves out
+    /// pictures without a fixed refresh.
+    pub(crate) fn estimated_refreshes_text(&self) -> Option<String> {
+        let [one, two, more] = self
+            .refreshes_between_estimated
+            .each_ref()
+            .map(|n| n.load(Ordering::Relaxed));
+        if one + two + more == 0 {
+            return None;
+        }
+        let presented = self.presented.load(Ordering::Relaxed);
+        let variable = self.variable_refresh.load(Ordering::Relaxed);
+        Some(if variable > 0 {
+            let fixed = presented.saturating_sub(variable);
+            format!("{one} / {two} / {more}, only among the {fixed} of {presented} pictures with a fixed refresh")
+        } else {
+            format!("{one} / {two} / {more}")
+        })
     }
 }
 
@@ -641,6 +702,61 @@ mod tests {
         present(50, 3);
         present(58, 3);
         assert_eq!(counts(&glass.refreshes_between_estimated), [2, 1, 0]);
+    }
+
+    /// Shows a picture every 16 ms on one output without a refresh counter.
+    fn glass_with_refreshes(refreshes: &[u32]) -> GlassStats {
+        let glass = GlassStats::default();
+        let start = Instant::now();
+        for (n, &refresh_ns) in (0..).zip(refreshes) {
+            glass.record_presented(start, start, screen(start, n * 16, Some(1), None, refresh_ns));
+        }
+        glass
+    }
+
+    #[test]
+    fn the_report_says_whether_variable_refresh_was_reported() {
+        const FIXED: u32 = 16_666_667;
+        for (refreshes, expected, estimated) in [
+            (&[][..], "cannot tell (no compositor feedback)", None),
+            (&[FIXED; 3], "not reported (fixed 60.0 Hz)", Some("2 / 0 / 0")),
+            (&[0; 3], "reported for 3 of 3 pictures", None),
+            (
+                &[FIXED, FIXED, 0, 0, FIXED],
+                "reported for 2 of 5 pictures",
+                Some("1 / 0 / 0, only among the 3 of 5 pictures with a fixed refresh"),
+            ),
+        ] {
+            let glass = glass_with_refreshes(refreshes);
+            assert_eq!(glass.variable_refresh_text(0), expected);
+            assert_eq!(glass.estimated_refreshes_text().as_deref(), estimated);
+        }
+        // Discarded frames were never shown, so they say nothing.
+        let glass = GlassStats::default();
+        glass.record_discarded();
+        assert_eq!(glass.variable_refresh_text(0), "cannot tell (no compositor feedback)");
+    }
+
+    #[test]
+    fn a_compositor_that_always_reports_a_fixed_refresh_cannot_tell() {
+        let glass = glass_with_refreshes(&[16_666_667; 3]);
+        glass.always_fixed_refresh.store(true, Ordering::Relaxed);
+        assert_eq!(
+            glass.variable_refresh_text(0),
+            "cannot tell (gamescope always reports a fixed refresh)"
+        );
+    }
+
+    #[test]
+    fn variable_refresh_is_not_guessed_for_hdr_pictures() {
+        assert_eq!(
+            GlassStats::default().variable_refresh_text(300),
+            "cannot tell (HDR pictures have no compositor feedback)"
+        );
+        assert_eq!(
+            glass_with_refreshes(&[0, 0, 16_666_667]).variable_refresh_text(300),
+            "reported for 2 of 3 pictures; cannot tell for 300 HDR pictures (no compositor feedback)"
+        );
     }
 
     #[test]

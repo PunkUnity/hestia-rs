@@ -440,6 +440,14 @@ The report's video sections, from the network to the screen:
   new picture the compositor showed, discarded (a newer one replaced them),
   showed without a copy, or showed without waiting for a refresh (tearing).
   *Replaced before draw* includes the pictures dropped to catch up.
+  *Variable refresh* is what the compositor reported, not proof that the
+  panel's rate changed: *reported for 1180 of 1200 pictures* counts the ones
+  shown without a constant refresh rate, *not reported (fixed 60.0 Hz)* means
+  every one had a constant rate (the latest is shown), and *cannot tell* means
+  there was no feedback, or gamescope, which always reports a fixed rate.
+  Pictures on the HDR surface have no feedback and are named separately.
+  *Refreshes between new pictures, estimated from timing* leaves out pictures
+  without a constant rate, and says so when there were any.
 * **Direct video** (Android): releases to the surface and the system's
   render callbacks (Android 13+). *Visible buffer release to render (system
   clock)* is the time from a picture's release to the refresh that showed
