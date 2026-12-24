@@ -9,6 +9,8 @@
 
 #[cfg(target_os = "android")]
 mod android_pip;
+#[cfg(target_os = "linux")]
+mod app_menu;
 mod appearance;
 #[cfg(not(target_os = "android"))]
 mod desktop_input;
@@ -95,6 +97,8 @@ fn run_window(
     let _pip = android_pip::install(app, &ui, &controller);
     #[cfg(not(target_os = "android"))]
     desktop_input::connect(&controller);
+    #[cfg(target_os = "linux")]
+    app_menu::register(data_dir.clone());
     controller.start(data_dir);
     let result = ui.run();
     #[cfg(target_os = "linux")]

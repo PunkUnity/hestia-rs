@@ -15,7 +15,7 @@ mod stream;
 mod transport_status;
 
 #[derive(Parser)]
-#[command(name = "hestia", version, about = "Hestia RS command-line client for Hermes hosts")]
+#[command(name = "hestia", version, about = "Hestia command-line client for Hermes hosts")]
 struct Cli {
     /// Data directory (identity, hosts, settings). Defaults to the app's.
     #[arg(long, global = true, env = "HESTIA_DATA_DIR")]

@@ -199,7 +199,7 @@ impl Controller {
         let now = std::time::SystemTime::now();
         let lines = logcapture::lines_since(0);
         let mut text = format!(
-            "Hestia RS app log — {}\n{}\nThis device: {}\nThis display: {:?}\n",
+            "Hestia app log — {}\n{}\nThis device: {}\nThis display: {:?}\n",
             report::utc(now),
             view::version_text(),
             platform::device_summary().unwrap_or_else(|| std::env::consts::OS.to_owned()),
@@ -334,7 +334,7 @@ impl Controller {
             let guard = self.last_report();
             let Some(last) = guard.as_ref() else { return };
             (
-                format!("Hestia RS stream report — {}", last.title),
+                format!("Hestia stream report — {}", last.title),
                 report::clip_middle(&last.text, SHARE_MAX_BYTES),
                 last.path.clone(),
             )

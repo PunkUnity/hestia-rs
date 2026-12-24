@@ -19,7 +19,7 @@ impl Picker {
             let result = (|| {
                 let path = rfd::FileDialog::new()
                     .set_title("Load Theme Pack from File")
-                    .add_filter("Hestia RS theme pack", &["zip"])
+                    .add_filter("Hestia theme pack", &["zip"])
                     .pick_file();
                 let Some(path) = path else { return Ok(None) };
                 let file = std::fs::File::open(path).map_err(|err| format!("Could not open the theme pack. {err}"))?;

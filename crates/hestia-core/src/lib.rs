@@ -1847,7 +1847,7 @@ impl HestiaClient {
         let hdr = settings.video_range.is_hdr() && features.hdr_mode_control;
         let request = SessionPrepareRequest {
             client: ClientDescription {
-                name: "Hestia RS".into(),
+                name: "Hestia".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 platform: hermes_platform(device.platform).into(),
                 display_width: device.display_width,

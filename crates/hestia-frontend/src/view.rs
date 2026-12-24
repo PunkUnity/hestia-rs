@@ -417,12 +417,12 @@ pub fn read_settings_from(ui: &dyn View, base: &StreamSettings) -> StreamSetting
     settings_from_form(&ui.settings_form(), base)
 }
 
-/// "Hestia RS 0.1.0 (abc1234)"; CI sets HESTIA_BUILD_ID to the commit.
+/// "Hestia 0.1.0 (abc1234)"; CI sets HESTIA_BUILD_ID to the commit.
 pub fn version_text() -> String {
     let build = option_env!("HESTIA_BUILD_ID")
         .filter(|id| !id.is_empty())
         .map_or_else(|| "local build".to_owned(), |id| id.chars().take(7).collect());
-    format!("Hestia RS {} ({build})", env!("CARGO_PKG_VERSION"))
+    format!("Hestia {} ({build})", env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]

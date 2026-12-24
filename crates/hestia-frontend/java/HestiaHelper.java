@@ -1211,7 +1211,7 @@ public final class HestiaHelper {
         if (cm == null) {
             return;
         }
-        ClipData clip = ClipData.newPlainText("Hestia RS", text);
+        ClipData clip = ClipData.newPlainText("Hestia", text);
         PersistableBundle extras = new PersistableBundle();
         // ClipDescription.EXTRA_IS_REMOTE_DEVICE (API 33), by value.
         extras.putBoolean("android.content.extra.IS_REMOTE_DEVICE", true);

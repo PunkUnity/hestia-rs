@@ -114,7 +114,7 @@ fn fill_sample_data(ui: &AppWindow) {
     ui.set_cfg_host_name("cachy-desktop".into());
     ui.set_client_id("6F3A9C21D4E0B7F1".into());
     ui.set_data_dir("/data/user/0/com.mroz59.hestia.rs/files".into());
-    ui.set_version_text("Hestia RS 0.1.0 (preview)".into());
+    ui.set_version_text("Hestia 0.1.0 (preview)".into());
     ui.set_session_title("Cyberpunk 2077".into());
     ui.set_session_subtitle("cachy-desktop".into());
     ui.set_session_lines(strings(&["Connecting to the stream…"]));

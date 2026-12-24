@@ -1,4 +1,4 @@
-# Hestia RS
+# Hestia
 
 A game-streaming client for [Hermes](https://github.com/Open-Pantheon/Hermes), written
 in Rust: a modular core with the whole protocol stack in pure Rust, a UI in
@@ -6,13 +6,13 @@ in Rust: a modular core with the whole protocol stack in pure Rust, a UI in
 replaced), and Linux on Wayland and Android (phones, tablets, Android TV) as
 the first targets.
 
-Hestia RS is made for Hermes. It speaks GameStream because that is what
+Hestia is made for Hermes. It speaks GameStream because that is what
 Hermes speaks today, and uses Hermes' **Hestia protocol v1** extensions on
 top of it: capabilities, session preparation, virtual displays, diagnostics,
 clipboard and server commands. A protocol of its own, sturdier and faster
 over WAN, is a goal for the distant future; until then, GameStream it is.
 
-Sunshine and Apollo speak GameStream too, so Hestia RS may connect to them,
+Sunshine and Apollo speak GameStream too, so Hestia may connect to them,
 but only as a side effect: they aren't a target, nothing is tested against
 them, and features are designed around what Hermes offers. Likewise on the
 desktop, the target is **Wayland**; X11 isn't one.
@@ -31,7 +31,7 @@ Every push to `main` that passes CI replaces the **`nightly`** pre-release
 | --- | --- |
 | `hestia-rs-android-universal.apk` | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
 | `hestia-rs-android-<abi>.apk` | a smaller APK for one ABI (most phones: `arm64-v8a`) |
-| `Hestia-RS-x86_64.AppImage`, `Hestia-RS-aarch64.AppImage` | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
+| `Hestia-x86_64.AppImage`, `Hestia-aarch64.AppImage` | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
 | `hestia-rs-linux-x86_64.tar.gz`, `hestia-rs-linux-aarch64.tar.gz` | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
 | `ui-screenshots.zip` | the screens, rendered headless (phone and desktop) |
 | `SHA256SUMS` | checksums |
@@ -39,14 +39,20 @@ Every push to `main` that passes CI replaces the **`nightly`** pre-release
 [Download theme packs](docs/THEME-DOWNLOADS.md)
 
 On Linux, choose the download matching `uname -m` (`x86_64` or `aarch64` for ARM64).
-To launch the AppImage:
+To install the AppImage:
 
-```sh
-chmod +x "Hestia-RS-$(uname -m).AppImage"
-./Hestia-RS-$(uname -m).AppImage
-```
+1. Put it where it can stay, such as `~/Applications`.
+2. Allow it to run: in the file manager, open its Properties and turn on
+   **Executable** (or run `chmod +x Hestia-*.AppImage`).
+3. Open it once. From then on **Hestia** is in the app menu.
 
-If FUSE is unavailable, add `--appimage-extract-and-run` to the launch command.
+After an update or a move, open the new file once and the menu entry follows
+it. To remove Hestia, delete the AppImage; its menu entry goes away with it
+(after the next login at the latest). To remove only the entry, delete
+`~/.local/share/applications/hestia-rs.desktop`; Hestia does not add it again.
+
+If FUSE is unavailable, start it once from a terminal with
+`--appimage-extract-and-run`; the menu entry then does the same.
 
 Everything else is optional and only enables a feature when present: VA-API
 (libva) and, on ARM boards, GStreamer for hardware decoding; EGL/OpenGL for

@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Hestia RS
+Name=Hestia
 Comment=Stream games from a Hermes host
 Exec=hestia-app
 Icon=hestia-rs
 Categories=Game;
 Terminal=false
+StartupWMClass=hestia-rs

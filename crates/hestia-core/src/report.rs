@@ -588,7 +588,7 @@ impl StreamReport {
     /// [`crate::logcapture::lines_since`] this report's mark).
     pub fn render_with_logs(&self, logs: &[String]) -> String {
         let mut t = String::new();
-        let _ = writeln!(t, "Hestia RS stream report — {}", self.title);
+        let _ = writeln!(t, "Hestia stream report — {}", self.title);
         let _ = writeln!(t, "Started {}", utc(self.started));
         let _ = writeln!(t);
         let _ = writeln!(t, "== Summary");
@@ -839,7 +839,7 @@ mod tests {
         r.finish("ignored: first outcome wins");
         let text = r.render_with_logs(&["05:24:10.000 INFO  hestia_stream: hello".into()]);
         for needle in [
-            "Hestia RS stream report — Desktop on cachy",
+            "Hestia stream report — Desktop on cachy",
             "== Host",
             "  name     cachy",
             "  video  H264 1920x1080@60",
@@ -978,7 +978,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
-                .contains("Hestia RS stream report — now")
+                .contains("Hestia stream report — now")
         );
         let count = std::fs::read_dir(&dir).unwrap().count();
         // 20 stream reports + the Hermes one (pruned separately).

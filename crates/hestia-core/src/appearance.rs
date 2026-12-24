@@ -117,7 +117,7 @@ pub fn read_theme_pack(bytes: &[u8]) -> Result<ThemePack, String> {
     if bytes.len() > MAX_PACK_SIZE {
         return Err("Theme pack is larger than 256 KB.".into());
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Choose a valid Hestia RS theme ZIP.")?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Choose a valid Hestia theme ZIP.")?;
     if zip.len() != 1 {
         return Err("The ZIP must contain only manifest.json at its root.".into());
     }
@@ -143,7 +143,7 @@ pub fn read_theme_pack(bytes: &[u8]) -> Result<ThemePack, String> {
 impl ThemePack {
     pub fn validate(&self) -> Result<(), String> {
         if self.format_version != 1 {
-            return Err("This version of Hestia RS supports theme format 1.".into());
+            return Err("This version of Hestia supports theme format 1.".into());
         }
         let segment =
             |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());

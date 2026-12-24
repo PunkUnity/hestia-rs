@@ -69,3 +69,27 @@ touch no-egl/libEGL.so.1 no-egl/libEGL.so
 export LD_LIBRARY_PATH="$work/no-egl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 launch fallback
 [[ $(grep -c 'Retrying with the software renderer' fallback.log) == 1 ]]
+
+# The AppImage itself adds its app menu entry, in a home of its own. CI has no
+# FUSE, so the entry must unpack as well; the unpacked app above adds nothing.
+export HOME="$work/home" XDG_DATA_HOME="$work/home/share" XDG_DATA_DIRS="$work/none"
+entry="$XDG_DATA_HOME/applications/hestia-rs.desktop"
+mkdir "$HOME" unpacked
+[[ ! -e data/app-menu-added ]]
+# Its own process group: the runtime waits for the app as a separate process.
+TMPDIR="$work/unpacked" RUST_LOG=hestia=info setsid "$image" --appimage-extract-and-run >menu.log 2>&1 &
+app=$!
+for _ in {1..200}; do
+    [[ -e data/app-menu-added ]] && break
+    kill -0 "$app" 2>/dev/null || break
+    sleep .1
+done
+kill -- "-$app" 2>/dev/null || true
+wait "$app" || true
+app=
+[[ -f $entry ]] || { tail -80 menu.log >&2; exit 1; }
+cat "$entry"
+grep -Fxq 'Name=Hestia' "$entry"
+grep -Fxq "Exec=\"$image\" --appimage-extract-and-run" "$entry"
+grep -Fxq "TryExec=$image" "$entry"
+cmp "$(sed -n 's/^Icon=//p' "$entry")" squashfs-root/hestia-rs.png
