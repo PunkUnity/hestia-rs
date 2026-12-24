@@ -513,6 +513,12 @@ impl EnetClient {
         }
     }
 
+    /// Sending to a broadcast address is refused unless a socket asks for it.
+    #[cfg(test)]
+    pub(crate) fn block_socket(&mut self) {
+        self.remote = "127.255.255.255:9".parse().unwrap();
+    }
+
     /// Receives everything pending, sends acks, retransmits, pings. Never blocks.
     pub fn poll(&mut self) -> io::Result<Vec<Event>> {
         for _ in 0..MAX_DATAGRAMS_PER_POLL {

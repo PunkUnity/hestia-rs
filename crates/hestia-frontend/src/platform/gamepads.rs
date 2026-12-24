@@ -504,10 +504,16 @@ pub(super) fn android_axes(motion: &android_activity::input::MotionEvent<'_>) ->
     }
 }
 
+/// The controllers and their tester are global. Tests that stream hold this
+/// for reading, tests that need those untouched hold it for writing.
+#[cfg(test)]
+pub(crate) static TEST_STREAMS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[test]
 fn recording_is_one_shot_and_keeps_the_stream_slots_free() {
     use hestia_core::stream::input::buttons;
 
+    let _no_streams = TEST_STREAMS.write().unwrap_or_else(|p| p.into_inner());
     let (tx, rx) = std::sync::mpsc::channel();
     record_gamepad(Some(Box::new(move |mask| tx.send(mask).unwrap())));
     let update = |buttons| gamepad_state(12, buttons, (0, 0), (0, 0), (0, 0));

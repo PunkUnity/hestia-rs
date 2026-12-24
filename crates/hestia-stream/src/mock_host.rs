@@ -25,6 +25,7 @@ pub struct MockHost {
     pub host_headers: Arc<Mutex<Vec<String>>>,
     /// Offered with protected media only.
     pub microphone: UdpSocket,
+    hang_up: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -39,6 +40,11 @@ fn be16(b: &[u8], at: usize) -> u16 {
 }
 
 impl MockHost {
+    /// Closes the control connection without saying the stream is over.
+    pub fn hang_up(&self) {
+        self.hang_up.store(true, Ordering::Relaxed);
+    }
+
     /// Stops sending video after the given frames while audio and ENet continue.
     pub fn stall_video(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
         Self::spawn(Ipv4Addr::LOCALHOST.into(), key, frames, packet_size, false, None, false)
@@ -78,6 +84,7 @@ impl MockHost {
         protected_media: bool,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let hang_up = Arc::new(AtomicBool::new(false));
         let announce = Arc::new(Mutex::new(None));
         let control_messages = Arc::new(Mutex::new(Vec::new()));
         let host_headers = Arc::new(Mutex::new(Vec::new()));
@@ -185,6 +192,7 @@ impl MockHost {
         {
             let msgs = control_messages.clone();
             let stop = stop.clone();
+            let hang_up = hang_up.clone();
             std::thread::spawn(move || {
                 ctl.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
                 let mut client: Option<SocketAddr> = None;
@@ -211,6 +219,14 @@ impl MockHost {
                     let _ = ctl.send_to(&datagram, peer);
                 };
                 while !stop.load(Ordering::Relaxed) {
+                    if let Some(c) = client
+                        && hang_up.swap(false, Ordering::Relaxed)
+                    {
+                        // DISCONNECT, without asking for an acknowledgement.
+                        let mut datagram = header(true);
+                        datagram.extend_from_slice(&[4, 0xff, 0, 1, 0, 0, 0, 0]);
+                        let _ = ctl.send_to(&datagram, c);
+                    }
                     if frames_done_rx.try_recv().is_ok()
                         && let Some(c) = client
                     {
@@ -322,6 +338,9 @@ impl MockHost {
                 let mut seq = 0u16;
                 let mut nonce = 0u64;
                 for (i, frame) in frames.iter().enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let packets = crate::video::packetize(i as u32 + 1, frame, packet_size, 20, seq, i == 0);
                     seq = seq.wrapping_add(packets.len() as u16);
                     for (n, p) in packets.iter().enumerate() {
@@ -367,6 +386,7 @@ impl MockHost {
             control_messages,
             host_headers,
             microphone,
+            hang_up,
             stop,
         }
     }

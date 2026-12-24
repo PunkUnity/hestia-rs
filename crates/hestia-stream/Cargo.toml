@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# The fake host used by tests, for other crates' tests too.
+mock-host = []
+
 [dependencies]
 hestia-crypto.workspace = true
 log.workspace = true

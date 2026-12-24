@@ -117,7 +117,9 @@ Pure-Rust data plane, following moonlight-common-c's Sunshine path:
   rather than dropped, and loss signalled to the sink.
 - `input`: event model → input packets on per-class channels.
 - `session`: `StreamSession` brings it all up in order and reports
-  `StreamEvent`s (stages, first frame, stats, termination).
+  `StreamEvent`s (stages, first frame, stats, termination). A termination is
+  marked `dropped` when the video stopped or the control connection was lost,
+  not when the host said goodbye or something failed on this device.
 
 ### hestia-media
 Backends for the sink traits. `DecodingSink` runs a `FrameDecoder` on its own
@@ -197,6 +199,21 @@ NV12 pictures held in EGL images, which `gl_dmabuf.rs` makes from
 run time). The decoder
 receives renderer availability explicitly at construction by
 `video_backend.rs`.
+
+A stream that dropped after its first picture was shown starts again by
+itself, once per launch (`Resume` in `controller/launch.rs`). The old session
+stops and saves its report first. Then the launch page asks the host again, but
+only resumes: if the app is gone or another one runs, it stops there. Network
+errors and the host's codes 409 and 503 are tried again after 0.5, 1 and then
+every 2 s, with no new attempt later than 30 s after the drop. The host has
+15 s to answer a resume, not the 120 s of a launch by the user. Back,
+Disconnect, Quit and closing picture-in-picture cancel it; the app can be
+started again once the request in progress has ended. A failure while the
+stream itself connects, after the host accepted the resume, is final.
+
+In picture-in-picture the small window stays open meanwhile and shows only the
+text of the launch page. If the resume fails there, the Activity finishes, as
+after any stream that ends there, and only the saved report has the reason.
 
 `stream_input.rs` owns the per-session touch and controller gesture state and
 converts input into protocol events. System services are grouped under

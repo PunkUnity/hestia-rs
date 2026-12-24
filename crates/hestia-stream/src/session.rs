@@ -256,6 +256,11 @@ impl StreamSession {
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
+                        let dropped = matches!(
+                            event,
+                            Ok(SessionFeedback::Video(VideoFeedback::VideoStalled)
+                                | SessionFeedback::Control(ControlEvent::ConnectionLost))
+                        );
                         let (reason, graceful) = match event {
                             // The video loop keeps one IDR request in flight.
                             Ok(SessionFeedback::Video(VideoFeedback::NeedIdr { loss_detected_at })) => {
@@ -315,6 +320,9 @@ impl StreamSession {
                             Ok(SessionFeedback::Control(ControlEvent::ConnectionLost)) => {
                                 (Some("lost the connection to the host".into()), false)
                             }
+                            Ok(SessionFeedback::Control(ControlEvent::SocketFailed(e))) => {
+                                (Some(format!("control socket failed: {e}")), false)
+                            }
                             Ok(SessionFeedback::Control(ControlEvent::Rumble { controller, low, high })) => {
                                 listener.on_event(StreamEvent::Rumble {
                                     gamepad: controller as u8,
@@ -362,7 +370,11 @@ impl StreamSession {
                             Ok(SessionFeedback::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                         };
                         if let Some(reason) = reason {
-                            listener.on_event(StreamEvent::Terminated { reason, graceful });
+                            listener.on_event(StreamEvent::Terminated {
+                                reason,
+                                graceful,
+                                dropped,
+                            });
                             return;
                         }
                         if last_stats.elapsed() >= STATS_INTERVAL {
@@ -718,8 +730,14 @@ mod tests {
         assert!(evs.contains(&StreamEvent::Connected), "{evs:?}");
         assert!(evs.contains(&StreamEvent::FirstFrame), "{evs:?}");
         assert!(
-            evs.iter()
-                .any(|e| matches!(e, StreamEvent::Terminated { graceful: true, .. })),
+            evs.iter().any(|e| matches!(
+                e,
+                StreamEvent::Terminated {
+                    graceful: true,
+                    dropped: false,
+                    ..
+                }
+            )),
             "{evs:?}"
         );
         let received = got.lock().unwrap();
@@ -826,6 +844,49 @@ mod tests {
         }
     }
 
+    /// Starts a session, does `end` to it and returns the reason it ended
+    /// with, and whether it counts as dropped.
+    fn ended_after(end: impl FnOnce(&MockHost, &StreamSession)) -> (String, bool) {
+        let key = [0x21; 16];
+        let host = MockHost::stall_video(key, vec![frame(0, 3000)], 1392);
+        let events = Arc::new(Events(Mutex::default()));
+        let session = StreamSession::start(
+            test_config(&host, key),
+            Box::new(Collect(Arc::default())),
+            Box::new(NoAudio),
+            events.clone(),
+        )
+        .expect("session starts");
+        end(&host, &session);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ended = loop {
+            let ended = events.0.lock().unwrap().iter().find_map(|event| match event {
+                StreamEvent::Terminated { reason, dropped, .. } => Some((reason.clone(), *dropped)),
+                _ => None,
+            });
+            if let Some(ended) = ended {
+                break ended;
+            }
+            assert!(Instant::now() < deadline, "the session should have ended");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        session.stop();
+        ended
+    }
+
+    #[test]
+    fn a_lost_control_connection_drops_the_session() {
+        let ended = ended_after(|host, _| host.hang_up());
+        assert_eq!(ended, ("lost the connection to the host".to_owned(), true));
+    }
+
+    #[test]
+    fn a_control_socket_that_fails_here_is_not_a_drop() {
+        let (reason, dropped) = ended_after(|_, session| session.control.block_socket());
+        assert!(reason.starts_with("control socket failed: "), "{reason}");
+        assert!(!dropped);
+    }
+
     #[test]
     fn video_stall_ends_session_while_audio_and_control_continue() {
         struct CountAudio(Arc<AtomicUsize>);
@@ -869,8 +930,13 @@ mod tests {
                 .expect("session should report a stall");
             match event {
                 StreamEvent::FirstFrame => audio_at_first_frame = Some(audio_packets.load(Ordering::Relaxed)),
-                StreamEvent::Terminated { reason, graceful } => {
+                StreamEvent::Terminated {
+                    reason,
+                    graceful,
+                    dropped,
+                } => {
                     assert!(!graceful);
+                    assert!(dropped);
                     assert_eq!(reason, "video stopped arriving from the host");
                     break;
                 }

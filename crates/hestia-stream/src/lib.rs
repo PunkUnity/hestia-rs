@@ -29,8 +29,10 @@ pub mod input;
 pub mod media_probe;
 pub mod media_route;
 pub mod microphone;
-#[cfg(test)]
-mod mock_host;
+/// A fake host, for tests here and in crates built on this one.
+#[cfg(any(test, feature = "mock-host"))]
+#[doc(hidden)]
+pub mod mock_host;
 pub mod pool;
 pub mod qos;
 pub mod rtsp;
@@ -204,6 +206,9 @@ pub enum StreamEvent {
     Terminated {
         reason: String,
         graceful: bool,
+        /// Nobody ended it: the video went silent or the control connection
+        /// was lost. The app may still run on the host.
+        dropped: bool,
     },
 }
 

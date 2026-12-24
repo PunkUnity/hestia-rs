@@ -1,0 +1,707 @@
+//! Drops a stream and resumes it, against a fake host: HTTP and HTTPS here,
+//! the stream itself from `hestia-stream`'s mock host with real H.264.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use hestia_core::stream::mock_host::MockHost;
+use hestia_core::{CodecPreference, HestiaClient, HostRecord, Store, StreamSettings};
+use hestia_crypto::ClientIdentity;
+
+use super::launch::{RESUME_STATUS, Resume};
+use super::{Controller, Shared};
+use crate::presentation::GpuWindow;
+use crate::ui::*;
+use hestia_media::DecodedFrame;
+
+const CLIP: &[u8] = include_bytes!("../../../hestia-media/tests/data/red-blue-64x36-high.h264");
+const APP: u32 = 7;
+const STARTED_AGAIN: &str = "The connection was lost. The stream started again.";
+
+// ----------------------------------------------------------------------
+// The window
+// ----------------------------------------------------------------------
+
+#[derive(Default)]
+struct Shown {
+    screen: Screen,
+    screens: Vec<Screen>,
+    lines: Vec<String>,
+    busy: bool,
+    toasts: Vec<String>,
+    fullscreen: bool,
+}
+
+struct Window(Arc<Mutex<Shown>>);
+
+impl Window {
+    fn shown(&self) -> MutexGuard<'_, Shown> {
+        self.0.lock().unwrap()
+    }
+}
+
+/// Setters the tests don't look at, by the types they take.
+macro_rules! ignored {
+    ($($types:tt $($name:ident)+;)+) => { $(ignored!(@row $types $($name)+);)+ };
+    (@row $types:tt $($name:ident)+) => { $(ignored!(@one $name $types);)+ };
+    (@one $name:ident ()) => { fn $name(&self) {} };
+    (@one $name:ident ($a:ty)) => { fn $name(&self, _: $a) {} };
+    (@one $name:ident ($a:ty, $b:ty)) => { fn $name(&self, _: $a, _: $b) {} };
+    (@one $name:ident ($a:ty, $b:ty, $c:ty)) => { fn $name(&self, _: $a, _: $b, _: $c) {} };
+}
+
+impl View for Window {
+    fn set_screen(&self, screen: Screen) {
+        let mut shown = self.shown();
+        shown.screen = screen;
+        shown.screens.push(screen);
+    }
+    fn screen(&self) -> Screen {
+        self.shown().screen
+    }
+    fn window_size(&self) -> (u32, u32) {
+        (1280, 720)
+    }
+    fn set_toast(&self, text: String) {
+        self.shown().toasts.push(text);
+    }
+    fn toast(&self) -> String {
+        self.shown().toasts.last().cloned().unwrap_or_default()
+    }
+    fn set_session_lines(&self, lines: Vec<String>) {
+        self.shown().lines = lines;
+    }
+    fn set_session_busy(&self, on: bool) {
+        self.shown().busy = on;
+    }
+    fn set_stream_fullscreen(&self, on: bool) {
+        self.shown().fullscreen = on;
+    }
+    fn stream_fullscreen(&self) -> bool {
+        self.shown().fullscreen
+    }
+    fn stream_show_stats(&self) -> bool {
+        false
+    }
+    fn stream_keyboard_open(&self) -> bool {
+        false
+    }
+    fn stream_banner(&self) -> String {
+        String::new()
+    }
+    fn set_pointer_capture(&self, _: bool) -> bool {
+        false
+    }
+    fn finish_gamepad_recording(&self, _: i32) -> bool {
+        false
+    }
+    fn settings_form(&self) -> SettingsForm {
+        SettingsForm::default()
+    }
+
+    ignored! {
+        (bool) set_window_fullscreen set_starting set_debug_options set_debug_verbose_log set_scanning set_add_visible set_add_busy set_pair_visible set_pair_busy set_pair_failed set_pair_otp_mode set_host_edit_visible set_host_hermes set_apps_loading set_app_running set_report_can_send set_report_busy set_tools_loading set_tools_busy set_tools_display_allowed set_tools_commands_allowed set_tools_clipboard_allowed set_stream_show_stats set_stream_menu_open set_has_touch_input set_stream_pad_visible set_stream_clipboard set_stream_zoom_mode set_stream_keyboard_open set_stream_show_menu_button set_stream_soft_keyboard set_stream_mouse_capture set_stream_pointer_capture_available set_physical_keyboard;
+        (String) set_starting_text set_version_text set_client_id set_data_dir set_debug_info set_add_error set_add_address set_pair_host_name set_pair_pin set_pair_status set_otp_pin set_otp_passphrase set_host_name show_shared_band_warning set_host_edit_name set_host_edit_address set_host_edit_connection_name set_host_edit_error set_host_detail set_session_title set_session_subtitle set_report_title set_report_path set_report_export_label set_tools_message set_tools_display_status set_tools_clipboard_text set_tools_permissions set_stream_stats set_stream_status set_stream_banner set_settings_host_name;
+        (Vec<HostCard>) set_hosts;
+        (Vec<String>) set_host_edit_connections set_host_chips set_apps_profile_options set_report_summary set_report_log_tail set_tools_diagnostics set_tools_status_lines;
+        (Vec<AppCard>) set_apps;
+        (usize, i32, Art) set_app_art;
+        (u32) set_running_app;
+        (i32) set_apps_profile_index set_stream_stats_position set_stream_touch_mode set_stream_video_scale set_cfg_video_scale;
+        (Vec<CommandRow>) set_tools_commands;
+        (Vec<PreflightRow>) set_tools_preflight;
+        (&DecodedFrame) show_video_frame;
+        () clear_video request_redraw;
+        (u32, bool) press_stream_menu;
+        (Vec<PadControl>) set_stream_pad_controls;
+        (f32) set_stream_zoom set_stream_pan_x set_stream_pan_y;
+        (Option<bool>) set_stream_microphone;
+        ([String; 4]) set_shortcut_labels;
+        ([String; 5]) set_gamepad_shortcut_labels;
+        (SettingsForm) show_settings;
+    }
+}
+
+/// Runs the tasks on one thread, as a toolkit does.
+struct Tasks(Sender<(Instant, UiTask)>);
+
+impl Tasks {
+    fn start(shown: Arc<Mutex<Shown>>) -> Self {
+        let (tx, rx) = channel::<(Instant, UiTask)>();
+        std::thread::spawn(move || {
+            let window = Window(shown);
+            let mut waiting: Vec<(Instant, UiTask)> = Vec::new();
+            loop {
+                let now = Instant::now();
+                let next = waiting.iter().map(|(due, _)| *due).min();
+                let wait = next.map_or(Duration::from_secs(60), |due| due.saturating_duration_since(now));
+                match rx.recv_timeout(wait) {
+                    Ok(task) => waiting.push(task),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                waiting.extend(rx.try_iter());
+                let now = Instant::now();
+                let (mut due, later): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|(due, _)| *due <= now);
+                waiting = later;
+                // Stable: tasks for the same moment keep their order.
+                due.sort_by_key(|(due, _)| *due);
+                for (_, task) in due {
+                    task(&window);
+                }
+            }
+        });
+        Self(tx)
+    }
+}
+
+impl UiHandle for Tasks {
+    fn run(&self, task: UiTask) {
+        self.run_after(Duration::ZERO, task);
+    }
+    fn run_after(&self, delay: Duration, task: UiTask) {
+        let _ = self.0.send((Instant::now() + delay, task));
+    }
+}
+
+// ----------------------------------------------------------------------
+// The host
+// ----------------------------------------------------------------------
+
+#[derive(Default)]
+struct HostState {
+    running: u32,
+    /// The next HTTPS connections closed without an answer.
+    https_down: u32,
+    /// Codes for the next `/resume` requests, before one succeeds.
+    refusals: Vec<u32>,
+    /// The next `/resume` requests that get no answer for a while.
+    stuck: u32,
+    /// The next stream ends with a termination message, or its video stops
+    /// after a few pictures. Otherwise the pictures go on.
+    ends: bool,
+    stalls: bool,
+    /// The `/launch`, `/resume` and `/cancel` requests, with the reports saved by then.
+    requests: Vec<(String, usize)>,
+    https_dropped: u32,
+    stream: Option<MockHost>,
+}
+
+struct FakeHost {
+    http: u16,
+    https: u16,
+    state: Arc<Mutex<HostState>>,
+}
+
+/// One key pair for all tests: making one is slow in a debug build.
+fn identity() -> &'static ClientIdentity {
+    static IDENTITY: OnceLock<ClientIdentity> = OnceLock::new();
+    IDENTITY.get_or_init(|| ClientIdentity::generate().unwrap())
+}
+
+/// The clip's pictures (one slice each), in Annex B.
+fn pictures() -> Vec<Vec<u8>> {
+    let starts: Vec<usize> = (0..CLIP.len() - 3)
+        .filter(|&i| CLIP[i..i + 3] == [0, 0, 1])
+        .map(|i| if i > 0 && CLIP[i - 1] == 0 { i - 1 } else { i })
+        .collect();
+    let mut pictures = vec![Vec::new()];
+    for (n, &start) in starts.iter().enumerate() {
+        let nal = &CLIP[start..starts.get(n + 1).copied().unwrap_or(CLIP.len())];
+        let header = nal[nal.iter().position(|&b| b == 1).unwrap() + 1];
+        pictures.last_mut().unwrap().extend_from_slice(nal);
+        if matches!(header & 0x1f, 1 | 5) {
+            pictures.push(Vec::new());
+        }
+    }
+    pictures.pop();
+    pictures
+}
+
+fn parameter<'a>(target: &'a str, name: &str) -> &'a str {
+    target
+        .split(['?', '&'])
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_default()
+}
+
+/// Reads a request; answers it with what `answer` makes of its target.
+fn serve(mut socket: impl Read + Write, answer: impl FnOnce(&str) -> String) -> std::io::Result<()> {
+    let mut reader = BufReader::new(&mut socket);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+    }
+    let body = answer(first.split(' ').nth(1).unwrap_or_default());
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    socket.flush()
+}
+
+fn server_info(state: &HostState, https: u16, paired: bool) -> String {
+    let busy = if state.running == 0 { "FREE" } else { "BUSY" };
+    format!(
+        "<root status_code=\"200\"><hostname>fake</hostname><appversion>7.1.431.-1</appversion>\
+         <uniqueid>FAKE</uniqueid><HttpsPort>{https}</HttpsPort><ServerCodecModeSupport>1</ServerCodecModeSupport>\
+         <PairStatus>{}</PairStatus><currentgame>{}</currentgame><state>SUNSHINE_SERVER_{busy}</state></root>",
+        u8::from(paired),
+        state.running
+    )
+}
+
+impl FakeHost {
+    fn start(reports: PathBuf) -> Self {
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let https = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let state = Arc::new(Mutex::new(HostState::default()));
+        let host = Self {
+            http: http.local_addr().unwrap().port(),
+            https: https.local_addr().unwrap().port(),
+            state: state.clone(),
+        };
+        let https_port = host.https;
+        let plain = state.clone();
+        std::thread::spawn(move || {
+            for socket in http.incoming().flatten() {
+                let _ = serve(socket, |_| server_info(&plain.lock().unwrap(), https_port, false));
+            }
+        });
+        let provider = hestia_core::nvhttp::tls::client_config(identity(), identity().cert_der())
+            .unwrap()
+            .crypto_provider()
+            .clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity().key_der().to_vec());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![identity().cert_der().to_vec().into()], key.into())
+            .unwrap();
+        let config = Arc::new(config);
+        std::thread::spawn(move || {
+            for socket in https.incoming().flatten() {
+                {
+                    let mut state = state.lock().unwrap();
+                    if state.https_down > 0 {
+                        state.https_down -= 1;
+                        state.https_dropped += 1;
+                        continue;
+                    }
+                }
+                let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+                let (state, reports) = (state.clone(), reports.clone());
+                std::thread::spawn(move || {
+                    let _ = serve(rustls::StreamOwned::new(tls, socket), |target| {
+                        if target.starts_with("/resume") {
+                            let mut state = state.lock().unwrap();
+                            if state.stuck > 0 {
+                                state.stuck -= 1;
+                                state.requests.push(("resume".into(), 0));
+                                drop(state);
+                                std::thread::sleep(Duration::from_secs(10));
+                                return String::new();
+                            }
+                        }
+                        answer(&mut state.lock().unwrap(), https_port, &reports, target)
+                    });
+                });
+            }
+        });
+        host
+    }
+
+    fn state(&self) -> MutexGuard<'_, HostState> {
+        self.state.lock().unwrap()
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state().requests.iter().map(|(verb, _)| verb.clone()).collect()
+    }
+
+    /// Loses the control connection of the stream running now.
+    fn drop_stream(&self) {
+        self.state().stream.as_ref().unwrap().hang_up();
+    }
+}
+
+fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: &str) -> String {
+    let verb = target.trim_start_matches('/').split('?').next().unwrap();
+    if verb == "serverinfo" {
+        return server_info(state, https, true);
+    }
+    let saved = std::fs::read_dir(reports).map_or(0, |files| files.count());
+    state.requests.push((verb.to_owned(), saved));
+    match verb {
+        "cancel" => {
+            state.running = 0;
+            return "<root status_code=\"200\"><cancel>1</cancel></root>".into();
+        }
+        "resume" if !state.refusals.is_empty() => {
+            let code = state.refusals.remove(0);
+            return format!("<root status_code=\"{code}\" status_message=\"not now\"/>");
+        }
+        "launch" | "resume" => {}
+        _ => return "<root status_code=\"404\"/>".into(),
+    }
+    state.running = parameter(target, "appid").parse().unwrap();
+    let key = hestia_crypto::hex::decode(parameter(target, "rikey")).unwrap();
+    let key: [u8; 16] = key.try_into().unwrap();
+    let packet_size = hestia_core::stream::StreamConfig::LAN_PACKET_SIZE as usize;
+    // About 200 pictures a second.
+    let frames = |count| pictures().into_iter().cycle().take(count).collect();
+    let stream = if std::mem::take(&mut state.ends) {
+        // Long enough to be shown before it ends.
+        MockHost::start_on(Ipv4Addr::LOCALHOST.into(), key, frames(900), packet_size)
+    } else {
+        let count = if std::mem::take(&mut state.stalls) { 6 } else { 12_000 };
+        MockHost::stall_video(key, frames(count), packet_size)
+    };
+    let url = format!("rtsp://{}", stream.rtsp_addr);
+    state.stream = Some(stream);
+    format!(
+        "<root status_code=\"200\"><sessionUrl0>{url}</sessionUrl0><gamesession>1</gamesession>\
+         <resume>1</resume></root>"
+    )
+}
+
+// ----------------------------------------------------------------------
+// The app
+// ----------------------------------------------------------------------
+
+/// What cancels a resume, and the requests the host gets then.
+type Cancel = (fn(&Shared), &'static [&'static str]);
+
+struct App {
+    controller: Shared,
+    host: FakeHost,
+    shown: Arc<Mutex<Shown>>,
+    dir: PathBuf,
+    _streams: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Waits for the stream's worker threads.
+        self.controller.shutdown_desktop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl App {
+    fn open() -> Self {
+        let streams = crate::platform::TEST_STREAMS.read().unwrap_or_else(|p| p.into_inner());
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hestia-resume-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = FakeHost::start(dir.join("reports"));
+        let store = Store::open(&dir).unwrap();
+        store
+            .save_identity(&hestia_core::store::StoredIdentity {
+                unique_id: identity().unique_id().to_owned(),
+                certificate_pem: identity().cert_pem(),
+                private_key_pem: identity().key_pem(),
+            })
+            .unwrap();
+        store
+            .save_hosts(&[HostRecord {
+                id: "FAKE".into(),
+                name: "fake".into(),
+                address: "127.0.0.1".into(),
+                http_port: host.http,
+                https_port: host.https,
+                server_cert_pem: Some(identity().cert_pem()),
+                ..Default::default()
+            }])
+            .unwrap();
+        store
+            .save_settings(&StreamSettings {
+                codec: CodecPreference::H264,
+                hardware_decoding: false,
+                gpu_video: false,
+                show_stream_report: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let shown = Arc::new(Mutex::new(Shown::default()));
+        let controller = Controller::new(Arc::new(Tasks::start(shown.clone())), Arc::new(GpuWindow::default()));
+        let _ = controller.core.set(Arc::new(HestiaClient::open(&dir).unwrap()));
+        controller.state().current_host = Some("FAKE".into());
+        Self {
+            controller,
+            host,
+            shown,
+            dir,
+            _streams: streams,
+        }
+    }
+
+    /// Starts the app and waits for its first picture.
+    fn streaming() -> Self {
+        let app = Self::open();
+        app.controller.launch(APP);
+        app.wait("the first stream", |shown| shown.screen == Screen::Stream);
+        assert_eq!(app.host.requests(), ["launch"]);
+        app
+    }
+
+    fn shown(&self) -> MutexGuard<'_, Shown> {
+        self.shown.lock().unwrap()
+    }
+
+    fn wait(&self, what: &str, done: impl Fn(&Shown) -> bool) {
+        self.until(what, || done(&self.shown()));
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            if Instant::now() > deadline {
+                let shown = self.shown();
+                panic!(
+                    "no {what}: screens {:?}, lines {:?}, toasts {:?}, requests {:?}",
+                    shown.screens,
+                    shown.lines,
+                    shown.toasts,
+                    self.host.requests()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_reconnecting(&self) {
+        self.wait("reconnecting page", |shown| {
+            shown.screen == Screen::Launching && shown.busy && shown.lines == [RESUME_STATUS]
+        });
+    }
+
+    /// Long enough for a resume that should not happen.
+    fn settle(&self) {
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+
+    fn reports(&self) -> Vec<String> {
+        let mut paths: Vec<_> = std::fs::read_dir(self.dir.join("reports"))
+            .map(|files| files.map(|f| f.unwrap().path()).collect())
+            .unwrap_or_default();
+        paths.sort();
+        paths.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect()
+    }
+}
+
+// ----------------------------------------------------------------------
+// The tests
+// ----------------------------------------------------------------------
+
+#[test]
+fn a_dropped_stream_resumes_once() {
+    let app = App::streaming();
+    app.shown().fullscreen = true;
+    app.host.drop_stream();
+    app.wait_reconnecting();
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["launch", "resume"]);
+    assert_eq!(
+        app.host.state().requests[1].1,
+        1,
+        "the first stream's report is saved before the host is asked again"
+    );
+    assert!(app.shown().fullscreen);
+    app.wait("toast", |shown| shown.toasts.iter().any(|t| t.contains(STARTED_AGAIN)));
+
+    // The second drop is final, and says so.
+    app.host.drop_stream();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    app.wait("reason", |shown| {
+        shown.toasts.iter().any(|t| t == "lost the connection to the host")
+    });
+    app.settle();
+    assert_eq!(app.shown().screen, Screen::Report);
+    assert!(!app.shown().fullscreen);
+    assert_eq!(app.host.requests(), ["launch", "resume"]);
+    let reports = app.reports();
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].contains("ended: lost the connection to the host"));
+    assert!(!reports[0].contains("started again after"));
+    assert!(reports[1].contains("started again after"));
+    assert!(reports[1].contains("report of the dropped stream"));
+}
+
+#[test]
+fn video_that_stops_arriving_resumes_too() {
+    let app = App::open();
+    app.host.state().stalls = true;
+    app.controller.launch(APP);
+    app.wait("the first stream", |shown| shown.screen == Screen::Stream);
+    app.wait_reconnecting();
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["launch", "resume"]);
+    assert!(app.reports()[0].contains("ended: video stopped arriving from the host"));
+}
+
+#[test]
+fn resuming_retries_network_errors_and_a_busy_host() {
+    let app = App::streaming();
+    {
+        let mut host = app.host.state();
+        host.https_down = 3;
+        host.refusals = vec![503, 409];
+    }
+    app.host.drop_stream();
+    app.wait_reconnecting();
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["launch", "resume", "resume", "resume"]);
+    assert_eq!(app.host.state().https_down, 0);
+}
+
+#[test]
+fn a_resume_without_an_answer_is_tried_again() {
+    let app = App::streaming();
+    app.host.state().stuck = 1;
+    app.host.drop_stream();
+    app.wait_reconnecting();
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["launch", "resume", "resume"]);
+}
+
+#[test]
+fn a_launch_after_a_cancelled_resume_says_why_it_waits() {
+    let app = App::streaming();
+    app.host.state().stuck = 1;
+    app.host.drop_stream();
+    app.until("stuck resume", || app.host.requests().len() == 2);
+    app.controller.back_to_apps();
+    app.controller.launch(APP);
+    app.wait("toast", |shown| {
+        shown.toasts.iter().any(|t| t.contains("Still cancelling"))
+    });
+    // Soon it works again.
+    app.until("free launch", || app.controller.state().launching.is_none());
+    assert_eq!(app.host.requests(), ["launch", "resume"]);
+    app.controller.launch(APP);
+    app.wait("the stream", |shown| shown.screen == Screen::Stream);
+}
+
+#[test]
+fn nothing_is_asked_of_the_host_too_long_after_the_drop() {
+    let app = App::open();
+    app.host.state().running = APP;
+    let seq = app.controller.reserve_launch("FAKE").unwrap();
+    let resume = Resume {
+        seq,
+        host_id: "FAKE".into(),
+        app_id: APP,
+        dropped_at: Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
+        reason: "lost".into(),
+        report: None,
+    };
+    app.controller.launch_after_checks(APP, false, Some(resume));
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    assert!(app.shown().lines[0].contains("ending the old stream took too long"));
+    assert!(app.host.requests().is_empty());
+}
+
+#[test]
+fn an_app_that_is_gone_or_another_one_is_not_started() {
+    for (running, reason) in [(0, "no longer running"), (9, "another app is running")] {
+        let app = App::streaming();
+        app.host.state().running = running;
+        app.host.drop_stream();
+        app.wait("report", |shown| shown.screen == Screen::Report);
+        app.settle();
+        assert_eq!(app.host.requests(), ["launch"]);
+        assert!(app.shown().lines[0].contains(reason), "{:?}", app.shown().lines);
+        let reports = app.reports();
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0].contains("ended: lost the connection to the host"));
+        assert!(reports[1].contains(reason));
+    }
+}
+
+#[test]
+fn a_refused_resume_is_not_retried() {
+    let app = App::streaming();
+    app.host.state().refusals = vec![403, 503];
+    app.host.drop_stream();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    app.settle();
+    assert_eq!(app.host.requests(), ["launch", "resume"]);
+    assert!(app.shown().lines[0].contains("host returned 403"));
+}
+
+#[test]
+fn back_disconnect_and_quit_cancel_the_wait() {
+    let ways: [Cancel; 3] = [
+        (Controller::back_to_apps, &["launch"]),
+        (Controller::stream_disconnect, &["launch"]),
+        (Controller::stream_quit, &["launch", "cancel"]),
+    ];
+    for (cancel, requests) in ways {
+        let app = App::streaming();
+        app.host.state().https_down = u32::MAX;
+        app.host.drop_stream();
+        app.wait_reconnecting();
+        app.until("attempt", || app.host.state().https_dropped >= 2);
+        app.host.state().https_down = 0;
+        cancel(&app.controller);
+        app.wait("apps page", |shown| shown.screen == Screen::Apps);
+        app.until("free launch", || app.controller.state().launching.is_none());
+        app.settle();
+        assert_eq!(app.shown().screen, Screen::Apps);
+        assert_eq!(app.host.requests(), requests);
+        // The last report is still the dropped stream's.
+        assert_eq!(app.reports().len(), 1);
+        let last = app.controller.last_report_path().unwrap();
+        assert!(
+            std::fs::read_to_string(last)
+                .unwrap()
+                .contains("ended: lost the connection")
+        );
+    }
+}
+
+#[test]
+fn a_cancel_right_after_the_drop_wins() {
+    let app = App::streaming();
+    app.host.drop_stream();
+    app.until("reserved resume", || app.controller.state().launching.is_some());
+    app.controller.stream_disconnect();
+    app.until("free launch", || app.controller.state().launching.is_none());
+    app.settle();
+    assert_eq!(app.shown().screen, Screen::Apps);
+    assert_eq!(app.host.requests(), ["launch"]);
+}
+
+#[test]
+fn an_ended_stream_is_not_resumed() {
+    // By the user.
+    let app = App::streaming();
+    app.controller.stream_disconnect();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    app.settle();
+    assert_eq!(app.host.requests(), ["launch"]);
+    drop(app);
+
+    // By the host, with a termination message.
+    let app = App::open();
+    app.host.state().ends = true;
+    app.controller.launch(APP);
+    app.wait("the stream", |shown| shown.screen == Screen::Stream);
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    app.settle();
+    assert_eq!(app.host.requests(), ["launch"]);
+    assert!(app.reports()[0].contains("ended: the app was closed on the host"));
+}

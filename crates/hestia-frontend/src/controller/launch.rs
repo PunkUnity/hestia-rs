@@ -1,12 +1,13 @@
 //! Timing starts with the launch page. The first-picture deadline starts
 //! separately, after the host has accepted the stream connection.
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use hestia_core::nvhttp::ServerInfo;
+use hestia_core::nvhttp::{NvHttpError, ServerInfo};
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
-use hestia_core::{StreamSettings, VideoRange};
+use hestia_core::{CoreError, StreamSettings, VideoRange};
 use hestia_media::{AudioFormat, AudioSink, VideoFormat};
 
 const MINIMUM_DISPLAY: Duration = Duration::from_secs(2);
@@ -17,6 +18,62 @@ pub(super) struct Launch {
     pub seq: u64,
     pub shown_at: Instant,
     pub hdr_fallback: bool,
+    /// Started by itself after a drop; such a stream is not resumed again.
+    pub resumed: bool,
+}
+
+pub(super) const RESUME_STATUS: &str = "The connection to the host was lost. Reconnecting…";
+/// How long after the drop another attempt may still start.
+const RESUME_WINDOW: Duration = Duration::from_secs(30);
+/// How long the host may take to answer a resume. Hermes drops a session that
+/// nobody connects to after 10 s, so a later answer is no use.
+pub(super) const RESUME_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+
+/// The one automatic restart of an app whose stream dropped.
+pub(super) struct Resume {
+    /// The launch reserved when the stream dropped, so Back cancels at once.
+    pub seq: u64,
+    pub host_id: String,
+    pub app_id: u32,
+    pub dropped_at: Instant,
+    /// Why the stream dropped, and where its report was saved.
+    pub reason: String,
+    pub report: Option<PathBuf>,
+}
+
+impl Resume {
+    /// Whether to resume a stream that ended: only one the user was watching,
+    /// that nobody ended, and that is not itself a resumed one.
+    pub fn wanted(dropped: bool, watching: bool, launch: &Launch) -> bool {
+        dropped && watching && !launch.resumed
+    }
+
+    /// The wait before trying again after `error`, `None` to give up: only
+    /// failures that waiting can change, and only inside the window.
+    pub fn retry_after(&self, error: &CoreError, attempt: u32, now: Instant) -> Option<Duration> {
+        let passing = match error {
+            CoreError::Host(NvHttpError::Io(_)) => true,
+            // Still ending the old session, or finishing another handshake.
+            CoreError::Host(NvHttpError::Host { code: 409 | 503, .. } | NvHttpError::HttpStatus(409 | 503)) => true,
+            _ => false,
+        };
+        let delay = Duration::from_millis(500 << attempt.min(2));
+        (passing && !self.is_late(now + delay)).then_some(delay)
+    }
+
+    /// Too long after the drop to start another attempt.
+    pub fn is_late(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.dropped_at) >= RESUME_WINDOW
+    }
+
+    /// Why no other attempt may start now: what the last one ended with, or
+    /// that the old stream left no time for a first one.
+    pub fn late_error(&self, now: Instant, last: &mut Option<CoreError>) -> Option<CoreError> {
+        self.is_late(now).then(|| {
+            last.take()
+                .unwrap_or_else(|| CoreError::Invalid("ending the old stream took too long".into()))
+        })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -88,6 +145,7 @@ mod tests {
             seq: 1,
             shown_at: start,
             hdr_fallback: false,
+            resumed: false,
         };
         let early = start + Duration::from_millis(450);
         assert_eq!(
@@ -108,6 +166,61 @@ mod tests {
     }
 
     #[test]
+    fn resumes_once_and_only_after_a_drop() {
+        let now = Instant::now();
+        let first = Launch {
+            seq: 1,
+            shown_at: now,
+            hdr_fallback: false,
+            resumed: false,
+        };
+        assert!(Resume::wanted(true, true, &first));
+        assert!(!Resume::wanted(false, true, &first), "the user or the host ended it");
+        assert!(!Resume::wanted(true, false, &first), "no picture yet");
+        assert!(!Resume::wanted(true, true, &Launch { resumed: true, ..first }));
+
+        let resume = Resume {
+            seq: 2,
+            host_id: "host".into(),
+            app_id: 1,
+            dropped_at: now,
+            reason: "lost".into(),
+            report: None,
+        };
+        assert!(!resume.is_late(now + RESUME_WINDOW - Duration::from_millis(1)));
+        assert!(resume.is_late(now + RESUME_WINDOW));
+        let mut last = Some(CoreError::Invalid("the real reason".into()));
+        assert!(resume.late_error(now, &mut last).is_none());
+        let late = |last: &mut _| resume.late_error(now + RESUME_WINDOW, last).unwrap().to_string();
+        assert_eq!(late(&mut last), "the real reason");
+        assert_eq!(late(&mut None), "ending the old stream took too long");
+        let host = |code| {
+            CoreError::Host(NvHttpError::Host {
+                code,
+                message: String::new(),
+            })
+        };
+        let lost = CoreError::Host(NvHttpError::Io(std::io::ErrorKind::TimedOut.into()));
+        assert_eq!(resume.retry_after(&lost, 0, now), Some(Duration::from_millis(500)));
+        assert_eq!(resume.retry_after(&lost, 1, now), Some(Duration::from_secs(1)));
+        assert_eq!(resume.retry_after(&lost, 2, now), Some(Duration::from_secs(2)));
+        assert_eq!(resume.retry_after(&host(503), 9, now), Some(Duration::from_secs(2)));
+        assert!(resume.retry_after(&host(409), 0, now).is_some());
+        assert_eq!(resume.retry_after(&lost, 0, now + RESUME_WINDOW), None);
+        for error in [
+            host(401),
+            host(403),
+            CoreError::Host(NvHttpError::HttpStatus(401)),
+            CoreError::Host(NvHttpError::TlsHandshake("refused".into())),
+            CoreError::Host(NvHttpError::NotPaired),
+            CoreError::Host(NvHttpError::CertificateMismatch),
+            CoreError::Invalid("the app is no longer running on the host".into()),
+        ] {
+            assert_eq!(resume.retry_after(&error, 0, now), None, "{error}");
+        }
+    }
+
+    #[test]
     fn only_request_hdr_from_the_host_when_both_offer_the_same_ten_bit_mode() {
         use hestia_core::nvhttp::codecs::{SCM_AV1_MAIN10, SCM_HEVC_MAIN10};
         const SDR: VideoFormat = VideoFormat {
@@ -124,6 +237,7 @@ mod tests {
             seq: 1,
             shown_at: Instant::now(),
             hdr_fallback: false,
+            resumed: false,
         };
 
         let host = |codec_mode_support| ServerInfo {

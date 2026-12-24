@@ -147,6 +147,11 @@ impl Controller {
         core.is_some_and(|core| core.settings().show_stream_report)
     }
 
+    /// Where the last report was saved.
+    pub(super) fn last_report_path(&self) -> Option<PathBuf> {
+        self.last_report().as_ref().and_then(|last| last.path.clone())
+    }
+
     fn push_report(self: &Shared, last: &LastReport, summary: Option<Vec<String>>) {
         let summary = summary.unwrap_or_else(|| summary_from_text(&last.text));
         let tail: Vec<String> = {

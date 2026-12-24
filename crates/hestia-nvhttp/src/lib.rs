@@ -19,7 +19,7 @@ pub mod url;
 pub mod xml;
 
 pub use apps::AppInfo;
-pub use client::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, NvHttpClient};
+pub use client::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LAUNCH_TIMEOUT, NvHttpClient};
 pub use launch::{AudioConfig, LaunchRequest, LaunchResponse};
 pub use pairing::{PairingOutcome, PairingPin};
 pub use serverinfo::{DisplayMode, ServerInfo};

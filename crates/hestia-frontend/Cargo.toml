@@ -45,6 +45,12 @@ jni = "0.21"
 # same crate, so the same `AndroidApp` type.
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 
+[dev-dependencies]
+# The fake host of the tests that drop and resume a stream.
+hestia-crypto.workspace = true
+hestia-stream = { workspace = true, features = ["mock-host"] }
+rustls.workspace = true
+
 [build-dependencies]
 # Compiles java/HestiaHelper.java into a dex for Android builds.
 android-build = "0.1.2"

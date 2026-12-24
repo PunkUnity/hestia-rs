@@ -42,6 +42,11 @@ Each complete frame becomes an `EncodedFrame` (Annex B bytes, frame number,
 keyframe flag, when its first packet arrived, and when an IDR was requested
 for it) handed to the session's `VideoSink`.
 
+When no video arrives for 6 s, the session ends with "video stopped arriving
+from the host". That and a lost control connection are the two endings marked
+as dropped, and the only ones after which the app resumes the stream by itself
+(see [ARCHITECTURE.md](ARCHITECTURE.md), hestia-frontend).
+
 ## 2. Decoder thread (`hestia-media::decode`)
 
 `DecodingSink::submit` only queues the frame; a dedicated `hestia-decode`
@@ -261,18 +266,22 @@ its low-latency options disabled. Three input timeouts within ten seconds
 also trigger recovery on this path.
 
 The surface the decoder renders to is scaled by the picture scale against
-**the window**, not against the box the content view hands out. On the SHIELD
-at 4K that box is measured 1920x984 and placed 96 down, the top strip kept for
-the system bar, so fitting a 16:9 stream inside it leaves black along both
-sides and along the top, flush at the bottom, with nothing from the stream
-missing. So the view goes straight into the decor view, which is as big as the
-window, and is measured with the size Android gives it. Don't ask the decor
-view for its width while measuring: during a turn of the screen that is still
-the old one, and the picture stays small. The Slint path is not affected
-because the native window's surface is the window itself. What the surface
-ended up as is logged once a stream
-(`direct video surface 1920x1080 at 0,0 of a 1920x1080 window`), which is how
-a bar that is ours would be told apart from one the stream sent.
+**the window**, not against the box the content view hands out, which can be
+smaller. On the SHIELD at 4K that box was 1920x984 and 96 down: the strip above
+it was the action bar of Android's default theme, not a system bar. The app's
+theme no longer has one. Fitting a 16:9 stream into that box left black along
+both sides and along the top, with nothing from the stream missing. The view
+goes straight into the decor view, which is as big as the window, and is
+measured with the size Android gives it. Don't ask the decor view for its width
+while measuring: during a turn of the screen that is still the old one, and the
+picture stays small. The Slint path is not affected because the native window's
+surface is the window itself.
+
+Where the surface ended up is logged once when it is first laid out, and again
+each time its size changes: the screen turns, picture-in-picture opens or
+closes, or another picture scale is chosen
+(`direct video surface 1920x1080 at 0,0 of a 1920x1080 window`). That tells a
+bar that is ours apart from one the stream sent.
 
 ### OpenH264
 

@@ -36,6 +36,8 @@ mod microphone;
 mod notes;
 mod profiles;
 mod report;
+#[cfg(test)]
+mod resume_tests;
 mod streaming;
 mod tools;
 
@@ -954,7 +956,7 @@ impl Controller {
     /// Bluetooth on and the Wi-Fi on 2.4 GHz it asks first: the two share
     /// that band, and the stream stutters ([`platform::shared_band_warning`]).
     pub fn launch(self: &Shared, app_id: u32) {
-        self.launch_after_checks(app_id, false);
+        self.launch_after_checks(app_id, false, None);
     }
 
     /// "Stream anyway" in the shared-band warning: starts the app it held
@@ -967,7 +969,7 @@ impl Controller {
         };
         if let Some(app_id) = pending {
             info!("streaming despite Bluetooth on 2.4 GHz Wi-Fi");
-            self.launch_after_checks(app_id, true);
+            self.launch_after_checks(app_id, true, None);
         }
     }
 
@@ -978,10 +980,28 @@ impl Controller {
         }
     }
 
+    /// Reserves the next launch, unless one is in progress.
+    fn reserve_launch(&self, host_id: &str) -> Option<u64> {
+        let mut st = self.state();
+        if st.launching.is_some() {
+            return None;
+        }
+        st.launch_seq += 1;
+        st.launching = Some((st.launch_seq, host_id.to_owned()));
+        Some(st.launch_seq)
+    }
+
     /// `warned`: the user saw the shared-band warning for this launch.
-    fn launch_after_checks(self: &Shared, app_id: u32, warned: bool) {
-        let Some(id) = self.state().current_host.clone() else {
-            return;
+    /// `resume`: the app's stream dropped and starts again by itself.
+    fn launch_after_checks(self: &Shared, app_id: u32, warned: bool, resume: Option<launch::Resume>) {
+        let id = match &resume {
+            Some(resume) => resume.host_id.clone(),
+            None => {
+                let Some(id) = self.state().current_host.clone() else {
+                    return;
+                };
+                id
+            }
         };
         let (title, host_name, address, other_running) = {
             let st = self.state();
@@ -997,11 +1017,11 @@ impl Controller {
             let address = snapshot.map(|s| s.record.address.clone()).unwrap_or_default();
             (title, host_name, address, current != 0 && current != app_id)
         };
-        if other_running {
+        if other_running && resume.is_none() {
             self.toast("Another app is running on this host. Quit it first.");
             return;
         }
-        let acknowledged = warned || self.state().shared_band_acknowledged;
+        let acknowledged = warned || resume.is_some() || self.state().shared_band_acknowledged;
         if !acknowledged && let Some(text) = platform::shared_band_warning() {
             info!("Bluetooth is on and the Wi-Fi is on 2.4 GHz: asking before streaming");
             self.state().pending_launch = Some(app_id);
@@ -1009,33 +1029,42 @@ impl Controller {
             return;
         }
 
-        let seq = {
-            let mut st = self.state();
-            if let Some((seq, _)) = &st.launching {
-                // A second press on the same tile, or a cancelled launch that
-                // is still letting go of the host.
-                let cancelled = *seq != st.launch_seq;
-                drop(st);
-                if cancelled {
-                    self.toast("Still cancelling the last start. Try again in a moment.");
-                }
-                return;
-            }
-            st.launch_seq += 1;
-            st.launching = Some((st.launch_seq, id.clone()));
-            st.launch_seq
+        let reserved = match &resume {
+            Some(resume) => Some(resume.seq),
+            None => self.reserve_launch(&id),
         };
+        let Some(seq) = reserved else {
+            // A cancelled one holds the place until its request has ended:
+            // what it releases on the host then must not be the new session.
+            let cancelled = {
+                let st = self.state();
+                st.launching.as_ref().is_some_and(|(seq, _)| *seq != st.launch_seq)
+            };
+            if cancelled {
+                self.toast("Still cancelling the last start. Try again in a moment.");
+            }
+            return;
+        };
+        let first_line = resume
+            .as_ref()
+            .map_or("Starting on the host…", |_| launch::RESUME_STATUS);
         let c = self.clone();
         self.ui(move |ui| {
             ui.set_session_title(title.clone());
             ui.set_session_subtitle(host_name.clone());
-            ui.set_session_lines(lines(&["Starting on the host…"]));
+            // Back may have cancelled it before this ran.
+            if !c.launch_current(seq) {
+                c.finish_launch(seq);
+                return;
+            }
+            ui.set_session_lines(lines(&[first_line]));
             ui.set_session_busy(true);
             ui.set_screen(Screen::Launching);
             let mut launch = launch::Launch {
                 seq,
                 shown_at: std::time::Instant::now(),
                 hdr_fallback: false,
+                resumed: resume.is_some(),
             };
 
             // This display, landscape (streams are), else the window.
@@ -1056,6 +1085,13 @@ impl Controller {
                 let _pending = pending;
                 let Some(core) = c.core() else { return };
                 let session_report = report::begin(&title, &host_name, &device);
+                if let Some(resume) = &resume {
+                    let mut report = report::lock(&session_report);
+                    report.field("Launch", "started again after", &resume.reason);
+                    if let Some(path) = &resume.report {
+                        report.field("Launch", "report of the dropped stream", path.display());
+                    }
+                }
                 if warned {
                     report::lock(&session_report).field(
                         "Radio",
@@ -1069,13 +1105,19 @@ impl Controller {
                 // Apply this build's supported choices to imported profiles as well.
                 settings.codec = view::client_codec(settings.codec);
                 #[cfg(target_os = "android")]
-                if settings.metered_bitrate_kbps != 0 {
+                let configured = settings.clone();
+                #[cfg(target_os = "android")]
+                let network_metered = || {
                     if let Ok(host) = core.host(&id)
                         && let Ok(ip) = host.address.parse::<std::net::IpAddr>()
                     {
                         platform::route_for(&std::net::SocketAddr::new(ip, host.http_port));
                     }
-                    let metered = platform::stream_network_metered();
+                    platform::stream_network_metered()
+                };
+                #[cfg(target_os = "android")]
+                if settings.metered_bitrate_kbps != 0 {
+                    let metered = network_metered();
                     // Resolve this launch's cap once. Fixed mode bakes it into
                     // bitrate_kbps below; the adaptive controller clamps its
                     // start and ceiling to metered_cap_kbps via the stream
@@ -1127,7 +1169,8 @@ impl Controller {
                     report::lock(&session_report).field("Settings", "profile", name);
                 }
                 report::lock(&session_report).field("Launch", "requested video range", settings.video_range.label());
-                if settings.video_range.is_hdr() {
+                // A resume keeps its one line on the page until the picture is back.
+                if settings.video_range.is_hdr() && !launch.resumed {
                     let controller = c.clone();
                     c.ui(move |ui| {
                         if controller.launch_current(seq) && ui.screen() == Screen::Launching {
@@ -1135,35 +1178,83 @@ impl Controller {
                         }
                     });
                 }
-                let launched = core
-                    .launch_with_video(&id, app_id, &device, &|| c.launch_current(seq), |info| {
-                        use crate::video_backend::StreamVideo;
-                        use hestia_core::CoreError;
+                let mut attempt = 0;
+                let mut last_error = None;
+                let answer_within = match &resume {
+                    Some(_) => launch::RESUME_ANSWER,
+                    None => hestia_core::nvhttp::LAUNCH_TIMEOUT,
+                };
+                let launched = loop {
+                    if let Some(resume) = &resume
+                        && let Some(error) = resume.late_error(std::time::Instant::now(), &mut last_error)
+                    {
+                        break Err(error);
+                    }
+                    let launched = core.launch_with_video_within(
+                        &id,
+                        app_id,
+                        &device,
+                        &|| c.launch_current(seq),
+                        answer_within,
+                        |info| {
+                            use crate::video_backend::StreamVideo;
+                            use hestia_core::CoreError;
 
-                        let mut effective = settings.clone();
-                        let decoder =
-                            StreamVideo::for_launch(&mut effective, &c.gpu_window, info).map_err(CoreError::Invalid)?;
-                        launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
-                        if launch.hdr_fallback {
-                            report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
+                            // Only pick the running app up again, never start it anew.
+                            if resume.is_some() && info.current_game != app_id {
+                                return Err(CoreError::Invalid("the app is no longer running on the host".into()));
+                            }
+
+                            let mut effective = settings.clone();
+                            let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info)
+                                .map_err(CoreError::Invalid)?;
+                            launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
+                            if launch.hdr_fallback {
+                                report::lock(&session_report).field(
+                                    "Launch",
+                                    "HDR fallback",
+                                    launch::HDR_FALLBACK_NOTICE,
+                                );
+                            }
+                            if !c.launch_current(seq) {
+                                return Err(CoreError::Invalid("cancelled".into()));
+                            }
+                            let benchmark = decoder.benchmark(
+                                &effective,
+                                c.gpu_window.clone(),
+                                Some(info.codec_mode_support).filter(|&m| m != 0),
+                                launch.shown_at + hestia_media::benchmark::BUDGET,
+                            );
+                            Ok((effective, (decoder, benchmark)))
+                        },
+                    );
+                    if let (Err(e), Some(resume)) = (&launched, &resume)
+                        && let Some(delay) = resume.retry_after(e, attempt, std::time::Instant::now())
+                        && c.launch_current(seq)
+                    {
+                        warn!("could not resume the stream yet: {e}");
+                        report::lock(&session_report).event(format!("could not resume the stream yet: {e}"));
+                        attempt += 1;
+                        if c.launch_waits(seq, delay) {
+                            // The network may be another one now, or only now be back.
+                            #[cfg(target_os = "android")]
+                            if configured.metered_bitrate_kbps != 0 {
+                                let metered = network_metered() == Some(true);
+                                settings.metered_cap_kbps = if metered { configured.metered_bitrate_kbps } else { 0 };
+                                settings.bitrate_kbps = configured.bitrate_for_network(metered);
+                            }
+                            last_error = launched.err();
+                            continue;
                         }
-                        if !c.launch_current(seq) {
-                            return Err(CoreError::Invalid("cancelled".into()));
-                        }
-                        let benchmark = decoder.benchmark(
-                            &effective,
-                            c.gpu_window.clone(),
-                            Some(info.codec_mode_support).filter(|&m| m != 0),
-                            launch.shown_at + hestia_media::benchmark::BUDGET,
-                        );
-                        Ok((effective, (decoder, benchmark)))
-                    })
-                    .map(|(session, (decoder, benchmark))| (core.stream_host(&session), session, decoder, benchmark))
-                    .map_err(|error| error.to_string());
+                    }
+                    break launched;
+                }
+                .map(|(session, (decoder, benchmark))| (core.stream_host(&session), session, decoder, benchmark))
+                .map_err(|error| error.to_string());
                 if !c.launch_current(seq) {
                     // Release the preparation before another attempt can start.
                     drop(launched);
-                    c.launch_cancelled(seq, session_report, "cancelled while starting", &id);
+                    c.launch_cancelled(seq, session_report, "cancelled while starting", &id, launch.resumed);
                     return;
                 }
                 let text: Vec<String> = match launched {
@@ -1174,7 +1265,7 @@ impl Controller {
                         }
                         if !c.launch_current(seq) {
                             drop(host);
-                            c.launch_cancelled(seq, session_report, "cancelled while starting", &id);
+                            c.launch_cancelled(seq, session_report, "cancelled while starting", &id, launch.resumed);
                             return;
                         }
                         report::launched(&session_report, &session);
@@ -1183,14 +1274,22 @@ impl Controller {
                                 "Hermes declined to prepare this session ({why}); streaming in standard mode"
                             ));
                         }
-                        c.ui(|ui| ui.set_session_lines(lines(&["Connecting to the stream…"])));
+                        if !launch.resumed {
+                            c.ui(|ui| ui.set_session_lines(lines(&["Connecting to the stream…"])));
+                        }
                         match c.start_stream(id.clone(), &session, host, decoder, session_report.clone(), launch) {
                             Ok(()) => {
                                 c.refresh_current_running();
                                 return;
                             }
                             Err(_) if !c.launch_current(seq) => {
-                                c.launch_cancelled(seq, session_report, "cancelled while connecting", &id);
+                                c.launch_cancelled(
+                                    seq,
+                                    session_report,
+                                    "cancelled while connecting",
+                                    &id,
+                                    launch.resumed,
+                                );
                                 return;
                             }
                             Err(e) => {
@@ -1227,8 +1326,15 @@ impl Controller {
                         // What went wrong, then what to do about it.
                         let hint = crate::hostinfo::network_hint(&e).map(|hint| format!(". {hint}"));
                         let why = format!("{e}{}", hint.unwrap_or_default());
-                        failure = format!("could not start the app: {why}");
-                        vec![format!("Could not start the app: {why}")]
+                        if launch.resumed {
+                            failure = format!("the connection was lost, and the stream could not start again: {why}");
+                            vec![format!(
+                                "The connection was lost, and the stream could not start again: {why}"
+                            )]
+                        } else {
+                            failure = format!("could not start the app: {why}");
+                            vec![format!("Could not start the app: {why}")]
+                        }
                     }
                 };
                 let show_report = c.finish_report(session_report, &failure, Some(id.clone()));
@@ -1239,6 +1345,7 @@ impl Controller {
                     if !current || ui.screen() != Screen::Launching {
                         return;
                     }
+                    streaming::leave_fullscreen(ui);
                     ui.set_session_lines(text);
                     ui.set_session_busy(false);
                     ui.set_screen(if show_report { Screen::Report } else { Screen::Session });
@@ -1253,6 +1360,19 @@ impl Controller {
         state.launch_seq == seq && state.launching.as_ref().is_some_and(|(s, _)| *s == seq)
     }
 
+    /// Waits for `delay`; false as soon as launch `seq` is cancelled.
+    fn launch_waits(&self, seq: u64, delay: Duration) -> bool {
+        let until = std::time::Instant::now() + delay;
+        while self.launch_current(seq) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+        false
+    }
+
     fn finish_launch(&self, seq: u64) {
         let mut st = self.state();
         if st.launching.as_ref().is_some_and(|(s, _)| *s == seq) {
@@ -1262,9 +1382,22 @@ impl Controller {
 
     /// The end of a cancelled launch, once it let go of the host. The app may
     /// have started there before the cancel: the library shows it if so.
-    fn launch_cancelled(self: &Shared, seq: u64, report: report::SharedReport, outcome: &str, host_id: &str) {
+    /// A cancelled resume saves no report: the last one stays that of the
+    /// stream that dropped.
+    fn launch_cancelled(
+        self: &Shared,
+        seq: u64,
+        report: report::SharedReport,
+        outcome: &str,
+        host_id: &str,
+        resumed: bool,
+    ) {
         self.finish_launch(seq);
-        self.finish_report(report, outcome, Some(host_id.to_owned()));
+        if resumed {
+            info!("the stream was not resumed: {outcome}");
+        } else {
+            self.finish_report(report, outcome, Some(host_id.to_owned()));
+        }
         self.refresh_current_running();
     }
 
@@ -1287,6 +1420,7 @@ impl Controller {
         self.stop_launch_stream(seq);
         info!("launch cancelled by the user");
         self.ui(|ui| {
+            streaming::leave_fullscreen(ui);
             ui.set_session_busy(false);
             ui.set_screen(Screen::Apps);
         });

@@ -375,6 +375,7 @@ mod tests {
 
     #[test]
     fn idle_controller_is_visible_on_open_and_stream_start_clears_the_session() {
+        let _no_streams = crate::platform::TEST_STREAMS.write().unwrap_or_else(|p| p.into_inner());
         let mut pad = pad(1, "DualSense");
         pad.state.key(&pad.layout, BTN_SOUTH, true);
         controller_tester_active(true);

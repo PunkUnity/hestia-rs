@@ -112,6 +112,9 @@ pub enum ControlEvent {
     },
     /// The ENet connection dropped without a termination message.
     ConnectionLost,
+    /// The socket failed on this device, for example because Android blocks
+    /// the network of an app in the background.
+    SocketFailed(String),
 }
 
 struct Inner {
@@ -347,8 +350,8 @@ impl ControlStream {
                                 // A signal (e.g. Android freezing the app): try again.
                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                                 Err(e) => {
-                                    warn!("control stream receive failed: {e}");
-                                    emit(ControlEvent::ConnectionLost);
+                                    warn!("control socket failed: {e}");
+                                    emit(ControlEvent::SocketFailed(e.to_string()));
                                     break;
                                 }
                             }
@@ -399,6 +402,12 @@ impl ControlStream {
             );
         }
         Ok(())
+    }
+
+    /// Makes every send fail with "permission denied".
+    #[cfg(test)]
+    pub(crate) fn block_socket(&self) {
+        self.lock().enet.block_socket();
     }
 
     /// Disconnects gracefully and joins the threads.

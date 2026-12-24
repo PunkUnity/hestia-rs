@@ -233,6 +233,18 @@ export component AppWindow inherits Window {
     property <float> stream-picture-aspect: root.stream-frame.height > 0
         ? 1.0 * root.stream-frame.width / root.stream-frame.height : 0;
     callback stream-pip-config(bool, float);
+    // Turning it off closes the small window. A dropped stream that starts
+    // again keeps it open and shows a short text in it.
+    pure function pip-wanted() -> bool {
+        root.screen == 4 || (root.screen == 7 && root.stream-picture-in-picture)
+    }
+    // Such a stream is back: its toast is shown in the small window too.
+    private property <bool> resumed-in-picture;
+    changed toast => {
+        if root.toast == "" {
+            root.resumed-in-picture = false;
+        }
+    }
     // Keep the outgoing artwork just long enough to dissolve over live video.
     private property <bool> retain-launch;
     private property <duration> reveal-duration: 180ms;
@@ -242,6 +254,8 @@ export component AppWindow inherits Window {
         triggered => { root.retain-launch = false; }
     }
     changed screen => {
+        // Only a resume is on the launch page while in picture-in-picture.
+        root.resumed-in-picture = root.screen == 4 && root.retain-launch && root.stream-picture-in-picture;
         if root.screen != 4 {
             root.retain-launch = root.screen == 7;
         }
@@ -260,7 +274,14 @@ export component AppWindow inherits Window {
             root.discard-theme-preview();
         }
         if root.is-android {
-            root.stream-pip-config(root.screen == 4, root.stream-picture-aspect);
+            root.stream-pip-config(root.pip-wanted(), root.stream-picture-aspect);
+        }
+    }
+    // Expanded while the stream starts again: leaving the launch page must
+    // not open the small window.
+    changed stream-picture-in-picture => {
+        if root.is-android && root.screen == 7 {
+            root.stream-pip-config(root.pip-wanted(), root.stream-picture-aspect);
         }
     }
     changed stream-picture-aspect => {
@@ -598,6 +619,19 @@ export component AppWindow inherits Window {
     if Theme.frost-effects && root.effects-motion: FrostBackdrop {
         width: root.width;
         height: root.height;
+    }
+
+    // The launch page has no room in the small window: only what it says.
+    if root.stream-picture-in-picture && root.screen == 7: resume-text := Text {
+        x: 8px;
+        width: root.width - 16px;
+        height: root.height;
+        text: root.session-lines.length > 0 ? root.session-lines[0] : "";
+        color: #ffffff;
+        font-size: 13px;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     // Every screen lives inside this scope, so keys nobody else handled
@@ -1695,7 +1729,7 @@ export component AppWindow inherits Window {
         // The box slides up; the card inside it never moves relative to it,
         // so its shadow texture is drawn once. The text fades in under a veil
         // of the card's colour instead of an `opacity` layer.
-        if !root.stream-picture-in-picture && root.toast != "": toast-box := Rectangle {
+        if (!root.stream-picture-in-picture || root.resumed-in-picture) && root.toast != "": toast-box := Rectangle {
             property <bool> shown;
             property <length> inset-left: keys.full-bleed ? root.safe-area-insets.left : 0px;
             property <length> inset-right: keys.full-bleed ? root.safe-area-insets.right : 0px;

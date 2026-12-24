@@ -34,8 +34,8 @@ use hestia_api::{
 use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
-    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LaunchRequest, LaunchResponse, NvHttpClient,
-    PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
+    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LAUNCH_TIMEOUT, LaunchRequest, LaunchResponse,
+    NvHttpClient, PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -1613,6 +1613,30 @@ impl HestiaClient {
         self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Off, wanted, select)
     }
 
+    /// [`launch_with_video`](Self::launch_with_video) that waits only
+    /// `answer_within` for the host to start or resume the app. Below
+    /// [`LAUNCH_TIMEOUT`] the caller also asks again itself, so a host busy
+    /// with an earlier launch is an error right away.
+    pub fn launch_with_video_within<T>(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        wanted: &dyn Fn() -> bool,
+        answer_within: Duration,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+    ) -> Result<(LaunchedSession, T)> {
+        self.launch_within(
+            id,
+            app_id,
+            device,
+            MediaMirrorRequest::Off,
+            wanted,
+            answer_within,
+            select,
+        )
+    }
+
     /// Opt in to an experimental mirrored media offer for this launch only.
     /// The regular GameStream configuration is still returned.
     pub fn launch_with_media_mirror(
@@ -1677,11 +1701,25 @@ impl HestiaClient {
         wanted: &dyn Fn() -> bool,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
+        self.launch_within(id, app_id, device, media_mirror, wanted, LAUNCH_TIMEOUT, select)
+    }
+
+    fn launch_within<T>(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        media_mirror: MediaMirrorRequest,
+        wanted: &dyn Fn() -> bool,
+        answer_within: Duration,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+    ) -> Result<(LaunchedSession, T)> {
         let record = self.host(id)?;
         if !record.is_paired() {
             return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
         }
         let mut client = self.nvhttp(&record);
+        client.set_launch_timeout(answer_within);
         // The paired GameStream and Hestia API listeners are independent.
         // Start the read-only probe now, but validate server info and select
         // video settings before using it to prepare anything on the host.
@@ -1691,7 +1729,12 @@ impl HestiaClient {
             .spawn(move || HestiaApi::new(&probe_client).capabilities());
         let mut server_info = client.server_info()?;
         if !server_info.paired {
-            return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
+            return Err(CoreError::Host(match server_info.secure_error.take() {
+                // HTTPS did not answer, so the reply came over plain HTTP,
+                // which never says paired.
+                Some(why) => hestia_nvhttp::NvHttpError::Io(std::io::Error::other(why)),
+                None => hestia_nvhttp::NvHttpError::NotPaired,
+            }));
         }
         if server_info.is_busy() && server_info.current_game != app_id {
             return Err(CoreError::Invalid(
@@ -1743,7 +1786,12 @@ impl HestiaClient {
                 }
             };
 
-        let response = launch_when_free(wanted, LAUNCH_PENDING_WAIT, || {
+        let patience = if answer_within < LAUNCH_TIMEOUT {
+            Duration::ZERO
+        } else {
+            LAUNCH_PENDING_WAIT
+        };
+        let response = launch_when_free(wanted, patience, || {
             if server_info.is_busy() {
                 client.resume(&request)
             } else {
@@ -2416,6 +2464,50 @@ mod host_records {
             addresses: vec![HostAddress::new(address, DEFAULT_HTTP_PORT)],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_launch_reports_the_network_error_of_https_not_a_missing_pairing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = test_dir("launch-secure-error");
+        let http = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        // Closed again at once: nothing answers on the HTTPS port.
+        let https_port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut saved = host("A", "127.0.0.1");
+        saved.http_port = http.local_addr().unwrap().port();
+        saved.addresses = vec![HostAddress::new("127.0.0.1", saved.http_port)];
+        saved.https_port = https_port;
+        let core = HestiaClient::open(&dir).unwrap();
+        saved.server_cert_pem = Some(core.identity.cert_pem());
+        core.update_hosts(|hosts| hosts.push(saved)).unwrap();
+        std::thread::spawn(move || {
+            for mut socket in http.incoming().flatten() {
+                let _ = socket.read(&mut [0; 4096]);
+                let body = format!(
+                    "<root status_code=\"200\"><HttpsPort>{https_port}</HttpsPort><PairStatus>0</PairStatus></root>"
+                );
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let Err(error) = core.launch("A", 1, &DeviceInfo::default()) else {
+            panic!("there is nothing to launch on");
+        };
+        assert!(
+            matches!(&error, CoreError::Host(hestia_nvhttp::NvHttpError::Io(_))),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

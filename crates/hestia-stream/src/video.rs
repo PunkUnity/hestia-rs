@@ -1983,7 +1983,7 @@ impl IdrRequests {
 }
 
 /// Test helper: packetizes a frame the way Sunshine/Hermes do.
-#[cfg(test)]
+#[cfg(any(test, feature = "mock-host"))]
 pub(crate) fn packetize(
     frame: u32,
     data: &[u8],

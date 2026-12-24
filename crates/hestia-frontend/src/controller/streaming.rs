@@ -16,7 +16,7 @@ use hestia_core::{StatsLayout, TouchMode, VideoRange};
 use hestia_media::{DecodeStats, DecodingSink, VideoCodec, VideoFormat};
 use log::{info, warn};
 
-use super::launch::{Launch, LaunchAudio, LaunchStatus};
+use super::launch::{self, Launch, LaunchAudio, LaunchStatus, Resume};
 use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
 use super::{Controller, Shared, spawn};
@@ -57,8 +57,18 @@ fn types_ascii_as_keys(snapshot: &HostSnapshot) -> bool {
             .is_some_and(|info| info.hevc_hdr10plus_status.is_some() || info.av1_hdr10plus_status.is_some())
 }
 
+/// Ends the full screen the stream menu turned on.
+pub(super) fn leave_fullscreen(ui: &dyn View) {
+    if ui.stream_fullscreen() {
+        ui.set_window_fullscreen(false);
+        ui.set_stream_fullscreen(false);
+    }
+}
+
 pub(super) struct ActiveStream {
     launch: Launch,
+    /// The app streaming, to start it again after a drop.
+    app_id: u32,
     revealed: Arc<AtomicBool>,
     pub(super) generation: u64,
     out: Output,
@@ -900,10 +910,15 @@ impl SessionListener for Listener {
             StreamEvent::Connected => report::lock(&self.report).event("connected"),
             StreamEvent::Rumble { gamepad, low, high } => platform::rumble(gamepad, low, high),
             StreamEvent::MotionRate { gamepad, sensor, hz } => platform::set_motion_rate(gamepad, sensor, hz),
-            StreamEvent::Terminated { reason, graceful } => {
+            StreamEvent::Terminated {
+                reason,
+                graceful,
+                dropped,
+            } => {
                 info!("stream ended (graceful: {graceful}): {reason}");
                 *self.terminated.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
-                self.controller.end_stream(Some(self.generation), Some(reason), false);
+                self.controller
+                    .end_stream_as(Some(self.generation), Some(reason), false, dropped);
             }
         }
     }
@@ -1222,6 +1237,7 @@ impl Controller {
         }
         let previous = streams.replace(ActiveStream {
             launch,
+            app_id: launched.request.app_id,
             revealed,
             generation,
             out: Output {
@@ -1292,7 +1308,9 @@ impl Controller {
             ui.set_stream_mouse_capture(false);
             ui.set_stream_view_only(view_only);
             ui.set_pointer_capture(false);
-            ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
+            if !launch.resumed {
+                ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
+            }
             c.await_launch_picture(ui, generation, connected);
         });
         self.apply_stream_guard();
@@ -1365,7 +1383,11 @@ impl Controller {
                 };
                 // The host's notices (why HDR is 8-bit, for one) first, then the
                 // stream's own, in one toast that stays a little longer.
-                let mut lines = host_notices;
+                let mut lines = Vec::new();
+                if launch.resumed {
+                    lines.push("The connection was lost. The stream started again.".to_owned());
+                }
+                lines.extend(host_notices);
                 lines.extend(stream_notice.map(str::to_string));
                 if !lines.is_empty() {
                     let shown_for = if lines.len() > 1 {
@@ -1388,17 +1410,56 @@ impl Controller {
 
     /// Stops the stream (`generation`: only if it is still that stream).
     /// The app keeps running on the host unless `quit` is set.
-    pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) {
+    /// Returns whether there was a stream to stop.
+    pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) -> bool {
+        self.end_stream_as(generation, reason, quit, false)
+    }
+
+    /// [`end_stream`](Self::end_stream); a stream that `dropped` starts again
+    /// by itself, once (see [`Resume`]).
+    fn end_stream_as(
+        self: &Shared,
+        generation: Option<u64>,
+        reason: Option<String>,
+        quit: bool,
+        dropped: bool,
+    ) -> bool {
         // Register before removing the stream so shutdown sees either the
         // active session or its pending report, even on a remote disconnect.
         #[cfg(not(target_os = "android"))]
         let pending = self.track_report();
-        let active = {
+        let (mut active, mut resume) = {
             let mut guard = self.active_stream();
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
-            if stale { None } else { guard.take() }
+            let active = if stale { None } else { guard.take() };
+            let Some(active) = active else { return false };
+            // Reserved under the stream's lock: a disconnect finds either the
+            // stream or the resume that follows it, and stops that one.
+            let resume = Resume::wanted(dropped, active.revealed.load(Ordering::Relaxed), &active.launch)
+                .then(|| self.reserve_launch(&active.host_id))
+                .flatten()
+                .map(|seq| Resume {
+                    seq,
+                    host_id: active.host_id.clone(),
+                    app_id: active.app_id,
+                    dropped_at: Instant::now(),
+                    reason: reason.clone().unwrap_or_default(),
+                    report: None,
+                });
+            (active, resume)
         };
-        let Some(mut active) = active else { return };
+        let resume_seq = resume.as_ref().map(|r| r.seq);
+        if let Some(seq) = resume_seq {
+            // At once, while the old stream still stops: Back cancels it.
+            let c = self.clone();
+            self.ui(move |ui| {
+                if c.launch_current(seq) {
+                    ui.set_session_lines(vec![launch::RESUME_STATUS.into()]);
+                    ui.set_session_busy(true);
+                    ui.set_screen(Screen::Launching);
+                }
+            });
+        }
         // Cursor mode: the stream is over — clear the overlay and give the
         // platform's pointer back before the shared state goes with it.
         active.cursor.finish(self);
@@ -1723,6 +1784,9 @@ impl Controller {
                 (None, false) => "disconnected by the user".to_owned(),
             };
             let show_report = c.finish_report(session_report, &outcome, Some(host_id.clone()));
+            if let Some(resume) = &mut resume {
+                resume.report = c.last_report_path();
+            }
             platform::set_keyboard_visible(false);
             platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
             Self::stop_direct_video();
@@ -1733,9 +1797,9 @@ impl Controller {
                 let starting = controller.launch_current(launch.seq);
                 controller.finish_launch(launch.seq);
                 ui.set_stream_direct_video(false);
-                if ui.stream_fullscreen() {
-                    ui.set_window_fullscreen(false);
-                    ui.set_stream_fullscreen(false);
+                // A stream that starts again keeps the full screen.
+                if !resume_seq.is_some_and(|seq| controller.launch_current(seq)) {
+                    leave_fullscreen(ui);
                 }
                 if starting && ui.screen() == Screen::Launching {
                     ui.set_session_busy(false);
@@ -1754,7 +1818,15 @@ impl Controller {
             });
             c.apply_stream_guard();
             c.drop_ended_stream_notes();
-            if let Some(reason) = reason {
+            if let Some(resume) = resume {
+                if c.launch_current(resume.seq) {
+                    info!("resuming the stream after: {}", resume.reason);
+                    c.launch_after_checks(resume.app_id, false, Some(resume));
+                    return;
+                }
+                // Cancelled while the old stream was stopping.
+                c.finish_launch(resume.seq);
+            } else if let Some(reason) = reason {
                 c.toast(reason);
             }
             if quit && c.state().current_host.as_deref() == Some(host_id.as_str()) {
@@ -1763,16 +1835,24 @@ impl Controller {
                 c.refresh_current_running();
             }
         });
+        true
     }
 
     /// Stream menu → Disconnect: the app keeps running on the host.
     pub fn stream_disconnect(self: &Shared) {
-        self.end_stream(None, None, false);
+        // The stream may have dropped and be starting again, or drop between
+        // the first two of these.
+        if !self.cancel_launch() && !self.end_stream(None, None, false) {
+            self.cancel_launch();
+        }
     }
 
     /// Stream menu → Quit: ends the stream and quits the app on the host.
     pub fn stream_quit(self: &Shared) {
-        self.end_stream(None, None, true);
+        // Without a stream, it may have dropped and be starting again.
+        if !self.end_stream(None, None, true) && self.cancel_launch() {
+            self.quit_app();
+        }
     }
 
     /// Shows or hides the on-screen keyboard that types into the host.
@@ -1864,7 +1944,7 @@ impl Controller {
 
     fn run_shortcut(self: &Shared, action: ShortcutAction) {
         match action {
-            ShortcutAction::Disconnect => self.end_stream(None, None, false),
+            ShortcutAction::Disconnect => self.stream_disconnect(),
             ShortcutAction::Stats => self.ui(|ui| ui.set_stream_show_stats(!ui.stream_show_stats())),
             ShortcutAction::MouseCapture => self.toggle_mouse_capture(),
             // Escape closes it: once it is open, keys go to the menu.
