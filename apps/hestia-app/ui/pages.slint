@@ -1802,11 +1802,11 @@ export component SettingsPage inherits Page {
         if (((from == 3 && dir > 0) || (from == 4 && dir < 0))) { return 35; }
         if (from == 24) { return dir > 0 ? 5 : 4; }
         if (root.android && ((from == 4 && dir > 0) || (from == 5 && dir < 0))) { return 24; }
-        if (from == 6 && dir > 0) { return root.android ? root.hdr10plus-row : 15; }
+        if (from == 6 && dir > 0) { return root.android ? root.hdr10plus-row : root.hdr-game-mapping-row; }
         if (from == root.hdr10plus-row) { return dir > 0 ? root.dolby-vision-row : 6; }
         if (from == root.dolby-vision-row) { return dir > 0 ? root.hdr-game-mapping-row : root.hdr10plus-row; }
-        if (from == root.hdr-game-mapping-row) { return dir > 0 ? 15 : root.dolby-vision-row; }
-        if (from == 15) { return dir > 0 ? 7 : root.android ? root.hdr-game-mapping-row : 6; }
+        if (from == root.hdr-game-mapping-row) { return dir > 0 ? 15 : root.android ? root.dolby-vision-row : 6; }
+        if (from == 15) { return dir > 0 ? 7 : root.hdr-game-mapping-row; }
         if (from == 7 && dir < 0) { return 15; }
         if (from == 19) { return dir > 0 ? 8 : 7; }
         // The cursor row closes the Decoding group on both platforms.
@@ -2291,7 +2291,7 @@ export component SettingsPage inherits Page {
                             entered => { root.nav = root.dolby-vision-row; }
                             toggled(on) => { root.video-range = on ? 3 : 0; }
                         }
-                        if root.android: SwitchRow {
+                        SwitchRow {
                             label: "HDR10 game tone mapping";
                             hint: "Use standard HDR with HEVC and enable tone mapping for the app in Hermes.";
                             checked <=> root.hdr-game-mapping;

@@ -977,9 +977,12 @@ impl Controller {
                 video.hevc_dolby_vision,
             );
         }
-        #[cfg(target_os = "android")]
+        // Linux has no HDR10+ or Dolby Vision: those settings mean HDR10 there.
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let standard_hdr = requested == VideoRange::Hdr || (cfg!(target_os = "linux") && requested.is_hdr());
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         if launched.request.hdr && launched.settings.hdr_game_mapping {
-            let status = if requested == VideoRange::Hdr {
+            let status = if standard_hdr {
                 config.hdr_game_peak_nits = crate::platform::hdr_display_peak_nits();
                 match config.hdr_game_peak_nits {
                     Some(peak) => format!("{peak} nits available for the host"),
@@ -989,7 +992,7 @@ impl Controller {
                 "requires standard HDR".into()
             };
             report::lock(&session_report).field("Launch", "HDR10 game tone mapping", status);
-        } else if launched.request.hdr && requested == VideoRange::Hdr {
+        } else if launched.request.hdr && standard_hdr {
             report::lock(&session_report).field("Launch", "HDR10 game tone mapping", "off");
         }
         let hdr = Arc::new(Mutex::new(HdrStatus {

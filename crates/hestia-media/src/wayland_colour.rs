@@ -4,9 +4,8 @@
 //! compositor is told: `wp_color_management_v1` describes it as PQ-encoded
 //! BT.2020, and the compositor maps it to each output. This only asks: which
 //! transfer functions, primaries and description features the compositor
-//! takes, and what each output currently reports (an output with HDR on in
-//! the compositor's display settings reports PQ, or a peak brightness above
-//! SDR's). Nothing is shown and no surface is made, so it runs once, on any
+//! takes, and what each output currently reports (see [`OutputColour::hdr`]
+//! for how one with HDR on in the display settings is told). Nothing is shown and no surface is made, so it runs once, on any
 //! thread, on a connection of its own.
 
 use std::fmt::Write as _;
@@ -20,6 +19,13 @@ use wayland_protocols::wp::color_management::v1::client::{
     wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
     wp_image_description_v1::{self, WpImageDescriptionV1},
 };
+
+/// PQ video's reference white (cd/m²): the protocol's default, which the
+/// video's description leaves as it is.
+const PQ_REFERENCE_WHITE: u64 = 203;
+
+/// Where PQ ends (cd/m²). As an output's peak it says nothing about it.
+const PQ_LIMIT: u32 = 10_000;
 
 /// The compositor's answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,21 +45,132 @@ pub struct OutputColour {
     pub name: String,
     pub transfer_function: Option<TransferFunction>,
     pub primaries: Option<Primaries>,
+    /// Red, green, blue and white as x and y in millionths. KWin names no
+    /// primaries while Night Light moves the white point.
+    pub chromaticities: Option<[(i32, i32); 4]>,
     /// Minimum (0.0001 cd/m² units), maximum and reference luminance
     /// (cd/m²) of the description's transfer function.
     pub luminances: Option<(u32, u32, u32)>,
     /// The output's own minimum (0.0001 cd/m²) and maximum (cd/m²).
     pub target_luminance: Option<(u32, u32)>,
+    /// The maximum (cd/m²) in the monitor's EDID.
+    pub edid_peak: Option<u32>,
     /// Why the output gave no description.
     pub failed: Option<String>,
 }
 
 impl OutputColour {
-    /// The output's description is PQ: the compositor treats it as HDR now.
-    /// (Its peak brightness is reported beside this, not guessed from.)
+    /// The compositor treats the output as HDR now: its description is PQ,
+    /// or KWin's for an HDR output. Since Plasma 6.6 KWin describes outputs by
+    /// the space it blends in, which is Gamma 2.2 for HDR ones too; there HDR
+    /// shows as BT.2020 with a peak above SDR's. Neither is enough alone: SDR
+    /// monitors may announce 1000 cd/m², and one with only a wide gamut on is
+    /// BT.2020 too, at KWin's 200 cd/m².
     pub fn hdr(&self) -> bool {
-        self.transfer_function == Some(TransferFunction::St2084Pq)
+        match self.transfer_function {
+            Some(TransferFunction::St2084Pq) => true,
+            Some(TransferFunction::Gamma22) => {
+                self.bt2020()
+                    && self
+                        .target_luminance
+                        .is_some_and(|(_, peak)| f64::from(peak) * self.tint() > PQ_REFERENCE_WHITE as f64)
+            }
+            _ => false,
+        }
     }
+
+    /// BT.2020, whatever its white point.
+    fn bt2020(&self) -> bool {
+        const BT2020: [(i32, i32); 3] = [(708_000, 292_000), (170_000, 797_000), (131_000, 46_000)];
+        self.primaries == Some(Primaries::Bt2020)
+            || self.chromaticities.is_some_and(|given| {
+                given.iter().zip(&BT2020).all(|(a, b)| {
+                    // Room for rounding.
+                    a.0.abs_diff(b.0) <= 1000 && a.1.abs_diff(b.1) <= 1000
+                })
+            })
+    }
+
+    /// How much brighter the output is without Night Light. KWin tints white by
+    /// dimming sRGB's green and blue, and scales the peak by the luminance that
+    /// leaves: this is the red of a white as bright as before.
+    fn tint(&self) -> f64 {
+        let Some([.., (x, y)]) = self.chromaticities.filter(|_| self.bt2020()) else {
+            return 1.0;
+        };
+        if x <= 0 || y <= 0 {
+            return 1.0;
+        }
+        let (x, y) = (f64::from(x) / 1e6, f64::from(y) / 1e6);
+        let (x, z) = (x / y, (1.0 - x - y) / y);
+        let red = 3.240_970 * x - 1.537_383 - 0.498_611 * z;
+        let green = -0.969_244 * x + 1.875_968 + 0.041_555 * z;
+        let blue = 0.055_630 * x - 0.203_977 + 1.056_972 * z;
+        red.max(green).max(blue).max(1.0)
+    }
+
+    /// The output's peak (cd/m²): the compositor's figure, or the monitor's
+    /// own where that is only PQ's limit. GNOME gives every HDR output that.
+    fn peak(&self) -> Option<u32> {
+        match self.target_luminance {
+            Some((_, peak)) if peak < PQ_LIMIT => Some(peak),
+            Some(_) => self.edid_peak,
+            None => None,
+        }
+    }
+
+    /// The brightest a PQ video may get before this HDR output has to
+    /// compress it, in the video's own cd/m². This is not the output's peak:
+    /// the compositor shows the video's reference white as bright as the
+    /// output's (KDE's "SDR brightness"), and everything else in proportion.
+    fn video_peak(&self) -> Option<u16> {
+        if !self.hdr() {
+            return None;
+        }
+        let peak = self.peak()?;
+        let reference = self
+            .luminances
+            .map_or(PQ_REFERENCE_WHITE, |(_, _, reference)| reference.into());
+        let peak = (u64::from(peak) * PQ_REFERENCE_WHITE).checked_div(reference)?;
+        u16::try_from(peak.min(PQ_LIMIT.into())).ok().filter(|&peak| peak > 0)
+    }
+}
+
+/// The peak in the EDID of the monitor on connector `name` ("DP-1"). Two
+/// graphics cards may both have one of that name; the lower peak is safe.
+fn monitor_peak(name: &str) -> Option<u32> {
+    let connectors = std::fs::read_dir("/sys/class/drm").ok()?.flatten();
+    connectors
+        .filter(|c| {
+            let file = c.file_name();
+            // "card0-DP-1"
+            file.to_str()
+                .and_then(|f| f.split_once('-'))
+                .is_some_and(|(_, n)| n == name)
+        })
+        .filter_map(|c| edid_peak(&std::fs::read(c.path().join("edid")).ok()?))
+        .min()
+}
+
+/// The desired maximum luminance (cd/m²) of CTA-861's HDR static metadata
+/// data block, if the EDID has it.
+fn edid_peak(edid: &[u8]) -> Option<u32> {
+    // Extension blocks follow the base one; 2 is CTA-861's tag.
+    for block in edid.as_chunks::<128>().0.iter().skip(1).filter(|b| b[0] == 2) {
+        // Data blocks lie between byte 4 and the first detailed timing.
+        let mut rest = block.get(4..usize::from(block[2]))?;
+        while let [header, tail @ ..] = rest {
+            let (data, next) = tail.split_at_checked(usize::from(header & 0x1f))?;
+            // Extended tag 6: EOTFs, descriptor types, then the luminances.
+            if let (7, [6, _, _, code, ..]) = (header >> 5, data)
+                && *code > 0
+            {
+                return Some((50.0 * (f64::from(*code) / 32.0).exp2()).round() as u32);
+            }
+            rest = next;
+        }
+    }
+    None
 }
 
 impl ColourManagement {
@@ -61,7 +178,11 @@ impl ColourManagement {
     /// Wayland session or the connection fails.
     pub fn query() -> Result<Self, String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland session ({e})"))?;
-        Self::query_on(&conn)
+        let mut answer = Self::query_on(&conn)?;
+        for output in &mut answer.outputs {
+            output.edid_peak = monitor_peak(&output.name);
+        }
+        Ok(answer)
     }
 
     fn query_on(conn: &Connection) -> Result<Self, String> {
@@ -159,8 +280,20 @@ impl ColourManagement {
                 o.transfer_function,
                 o.primaries
             );
+            if o.primaries.is_none() && o.bt2020() {
+                s.push_str(", BT.2020 with a tinted white");
+            }
             if let Some((_, max)) = o.target_luminance {
                 let _ = write!(s, ", peak {max} cd/m²");
+            }
+            if let Some(peak) = o.edid_peak {
+                let _ = write!(s, ", monitor's EDID {peak} cd/m²");
+            }
+            if let Some((_, _, reference)) = o.luminances {
+                let _ = write!(s, ", reference white {reference} cd/m²");
+            }
+            if let Some(peak) = o.video_peak() {
+                let _ = write!(s, ", video up to {peak} cd/m²");
             }
             s.push(')');
         }
@@ -192,6 +325,19 @@ impl ColourManagement {
         }
         Ok(())
     }
+
+    /// How bright HDR video may get, for the host to fit a game to. With
+    /// several HDR outputs it is the dimmest one's: which of them shows the
+    /// window isn't known here, and it may move.
+    pub fn video_peak(&self) -> Option<u16> {
+        self.outputs.iter().filter_map(OutputColour::video_peak).min()
+    }
+}
+
+/// See [`ColourManagement::video_peak`]. Asks the compositor anew, as the
+/// brightness and HDR mode can change between streams.
+pub fn video_peak_nits() -> Option<u16> {
+    ColourManagement::query().ok()?.video_peak()
 }
 
 static CHECKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -337,6 +483,16 @@ impl Dispatch<WpImageDescriptionInfoV1, usize> for Query {
         match event {
             wp_image_description_info_v1::Event::TfNamed { tf } => o.transfer_function = known(tf),
             wp_image_description_info_v1::Event::PrimariesNamed { primaries } => o.primaries = known(primaries),
+            wp_image_description_info_v1::Event::Primaries {
+                r_x,
+                r_y,
+                g_x,
+                g_y,
+                b_x,
+                b_y,
+                w_x,
+                w_y,
+            } => o.chromaticities = Some([(r_x, r_y), (g_x, g_y), (b_x, b_y), (w_x, w_y)]),
             wp_image_description_info_v1::Event::Luminances {
                 min_lum,
                 max_lum,
@@ -375,12 +531,14 @@ mod tests {
         use wayland_server::protocol::wl_output::{self, WlOutput};
         use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
+        use super::OutputColour;
+
         /// Information objects to answer once their request is handled
         /// (`done` destroys one, which a request handler may not do to the
         /// object it creates).
-        #[derive(Default)]
         struct Server {
             pending: Vec<WpImageDescriptionInfoV1>,
+            screen: OutputColour,
         }
         struct NoData;
         impl ClientData for NoData {}
@@ -497,24 +655,38 @@ mod tests {
             }
         }
 
-        /// Serves one client on `socket` until `stop`.
-        pub fn serve(socket: UnixStream, colour: bool, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+        /// Serves one client on `socket` until `stop`: with `screen` as its
+        /// output's description, or without colour management.
+        pub fn serve(socket: UnixStream, screen: Option<OutputColour>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
             std::thread::spawn(move || {
                 let mut display = Display::<Server>::new().unwrap();
                 let mut handle = display.handle();
-                if colour {
+                if screen.is_some() {
                     handle.create_global::<Server, WpColorManagerV1, ()>(1, ());
                 }
                 handle.create_global::<Server, WlOutput, ()>(4, ());
                 handle.insert_client(socket, Arc::new(NoData)).unwrap();
-                let mut server = Server::default();
+                let mut server = Server {
+                    pending: Vec::new(),
+                    screen: screen.unwrap_or_default(),
+                };
                 while !stop.load(Ordering::Relaxed) {
                     display.dispatch_clients(&mut server).unwrap();
                     for info in server.pending.drain(..) {
-                        info.primaries_named(Primaries::Bt2020);
-                        info.tf_named(TransferFunction::St2084Pq);
-                        info.luminances(50, 10_000, 203);
-                        info.target_luminance(5, 1000);
+                        let screen = &server.screen;
+                        if let Some([r, g, b, w]) = screen.chromaticities {
+                            info.primaries(r.0, r.1, g.0, g.1, b.0, b.1, w.0, w.1);
+                        }
+                        if let Some(primaries) = screen.primaries {
+                            info.primaries_named(Primaries::try_from(u32::from(primaries)).unwrap());
+                        }
+                        info.tf_named(
+                            TransferFunction::try_from(u32::from(screen.transfer_function.unwrap())).unwrap(),
+                        );
+                        let (min, max, reference) = screen.luminances.unwrap();
+                        info.luminances(min, max, reference);
+                        let (min, max) = screen.target_luminance.unwrap();
+                        info.target_luminance(min, max);
                         info.done();
                     }
                     display.flush_clients().unwrap();
@@ -524,12 +696,30 @@ mod tests {
         }
     }
 
-    fn query_compositor(colour: bool) -> ColourManagement {
+    fn screen(
+        transfer_function: TransferFunction,
+        primaries: Primaries,
+        luminances: (u32, u32, u32),
+        target_luminance: (u32, u32),
+    ) -> OutputColour {
+        OutputColour {
+            name: "DP-1".into(),
+            transfer_function: Some(transfer_function),
+            primaries: Some(primaries),
+            chromaticities: None,
+            luminances: Some(luminances),
+            target_luminance: Some(target_luminance),
+            edid_peak: None,
+            failed: None,
+        }
+    }
+
+    fn query_compositor(screen: Option<OutputColour>) -> ColourManagement {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = compositor::serve(server, colour, stop.clone());
+        let thread = compositor::serve(server, screen, stop.clone());
         let conn = Connection::from_socket(client).unwrap();
         let result = ColourManagement::query_on(&conn).unwrap();
         stop.store(true, Ordering::Relaxed);
@@ -539,7 +729,13 @@ mod tests {
 
     #[test]
     fn reads_a_compositor_with_an_hdr_output() {
-        let c = query_compositor(true);
+        let hdr = screen(
+            TransferFunction::St2084Pq,
+            Primaries::Bt2020,
+            (50, 10_000, 203),
+            (5, 1000),
+        );
+        let c = query_compositor(Some(hdr));
         assert_eq!(c.version, Some(1));
         assert!(c.takes_hdr_video(), "{c:?}");
         assert_eq!(c.outputs.len(), 1);
@@ -551,11 +747,12 @@ mod tests {
         assert_eq!(o.target_luminance, Some((5, 1000)));
         assert!(o.hdr());
         assert!(c.summary().contains("DP-1: HDR"), "{}", c.summary());
+        assert_eq!(c.video_peak(), Some(1000));
     }
 
     #[test]
     fn reads_a_compositor_without_colour_management() {
-        let c = query_compositor(false);
+        let c = query_compositor(None);
         assert_eq!(c, ColourManagement::default());
     }
 
@@ -619,6 +816,142 @@ mod tests {
             ..OutputColour::default()
         };
         assert!(pq.hdr());
+    }
+
+    /// What KWin 6.8.4 reports, read from it on a virtual HDR monitor.
+    #[test]
+    fn reads_kwins_hdr_outputs() {
+        use Primaries::{Bt2020, Srgb};
+        use TransferFunction::Gamma22;
+        let query = |output| {
+            let c = query_compositor(Some(output));
+            (c.hdr_screen().is_ok(), c.video_peak())
+        };
+        // HDR on, with KDE's "SDR brightness" at 200 and 400.
+        assert_eq!(
+            query(screen(Gamma22, Bt2020, (0, 800, 200), (0, 800))),
+            (true, Some(812))
+        );
+        assert_eq!(
+            query(screen(Gamma22, Bt2020, (0, 800, 400), (0, 800))),
+            (true, Some(406))
+        );
+        // HDR off, then only the wide gamut on, then dimmed in software.
+        assert_eq!(query(screen(Gamma22, Srgb, (100, 200, 200), (100, 200))), (false, None));
+        assert_eq!(
+            query(screen(Gamma22, Bt2020, (100, 200, 200), (100, 200))),
+            (false, None)
+        );
+        assert_eq!(
+            query(screen(Gamma22, Bt2020, (100, 200, 102), (100, 200))),
+            (false, None)
+        );
+    }
+
+    /// KWin 6.8 with Night Light on, as it comes from its `applyNightLight`.
+    #[test]
+    fn night_light_does_not_hide_an_hdr_screen() {
+        const RED: (i32, i32) = (708_000, 292_000);
+        const GREEN: (i32, i32) = (170_000, 797_000);
+        const BLUE: (i32, i32) = (131_000, 46_000);
+        // White with its sRGB channels at 1, 0.755 and 0.515.
+        const WARM: (i32, i32) = (358_300, 365_000);
+        let tinted = |primaries: [(i32, i32); 3], peak, reference| {
+            let [r, g, b] = primaries;
+            let mut output = screen(
+                TransferFunction::Gamma22,
+                Primaries::Bt2020,
+                (0, 410, reference),
+                (0, peak),
+            );
+            output.primaries = None;
+            output.chromaticities = Some([r, g, b, WARM]);
+            query_compositor(Some(output))
+        };
+        // 410 cd/m² and "SDR brightness" at 370, both dimmed to about 77 %.
+        let c = tinted([RED, GREEN, BLUE], 317, 286);
+        assert_eq!(c.hdr_screen(), Ok(()), "{}", c.summary());
+        assert_eq!(c.video_peak(), Some(225), "the dimming cancels out");
+        // Dimmed below SDR's peak, yet above it without the tint.
+        assert!(tinted([RED, GREEN, BLUE], 180, 171).hdr_screen().is_ok());
+        // An SDR screen with a wide gamut: KWin's 200 cd/m², then HDR at 250.
+        assert!(tinted([RED, GREEN, BLUE], 158, 158).hdr_screen().is_err());
+        assert!(tinted([RED, GREEN, BLUE], 198, 158).hdr_screen().is_ok());
+        // A bright one that isn't BT.2020.
+        assert!(
+            tinted([(680_000, 320_000), (265_000, 690_000), (150_000, 60_000)], 317, 286)
+                .hdr_screen()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn video_peak_follows_the_outputs_reference_white() {
+        let output = |peak, reference| OutputColour {
+            transfer_function: Some(TransferFunction::St2084Pq),
+            luminances: Some((50, 10_000, reference)),
+            target_luminance: Some((5, peak)),
+            ..OutputColour::default()
+        };
+        // As bright as the video's own reference white: nothing to convert.
+        assert_eq!(output(1000, 203).video_peak(), Some(1000));
+        // The compositor brightens the video, so the output's peak comes sooner.
+        assert_eq!(output(1000, 400).video_peak(), Some(507));
+        // It darkens it, so there is more room.
+        assert_eq!(output(1000, 100).video_peak(), Some(2030));
+        assert_eq!(output(4000, 80).video_peak(), Some(10_000), "PQ's own limit");
+        // GNOME names PQ's limit for every HDR output: the monitor knows.
+        assert_eq!(output(10_000, 203).video_peak(), None);
+        let gnome = |reference| OutputColour {
+            edid_peak: Some(591),
+            ..output(10_000, reference)
+        };
+        assert_eq!(gnome(203).video_peak(), Some(591));
+        assert_eq!(gnome(406).video_peak(), Some(295));
+        let kwin = OutputColour {
+            edid_peak: Some(591),
+            ..output(450, 203)
+        };
+        assert_eq!(kwin.video_peak(), Some(450), "set by the user in KDE's settings");
+        // Nothing to go by.
+        assert_eq!(output(1000, 0).video_peak(), None);
+        assert_eq!(output(0, 203).video_peak(), None);
+        let unknown = OutputColour {
+            target_luminance: None,
+            ..output(1000, 203)
+        };
+        assert_eq!(unknown.video_peak(), None);
+        let sdr = OutputColour {
+            transfer_function: Some(TransferFunction::Gamma22),
+            ..output(1000, 203)
+        };
+        assert_eq!(sdr.video_peak(), None);
+
+        let mut compositor = hdr_compositor();
+        assert_eq!(compositor.video_peak(), None);
+        compositor.outputs = vec![output(1000, 203), sdr, output(600, 203), unknown];
+        assert_eq!(compositor.video_peak(), Some(600), "the dimmest HDR output");
+    }
+
+    #[test]
+    fn edid_peak_reads_the_hdr_metadata_block() {
+        let edid = |blocks: &[u8]| {
+            let mut edid = [0; 256];
+            edid[128] = 2;
+            edid[130] = 4 + blocks.len() as u8;
+            edid[132..132 + blocks.len()].copy_from_slice(blocks);
+            edid
+        };
+        // A video block, then HDR metadata: extended tag 6, PQ, type 1, 600 cd/m².
+        let hdr = [0x42, 0x10, 0x1f, 0xe6, 0x06, 0x05, 0x01, 114, 96, 40];
+        assert_eq!(edid_peak(&edid(&hdr)), Some(591));
+        // HDR without luminances, no HDR, and a length that runs out.
+        assert_eq!(edid_peak(&edid(&[0xe3, 0x06, 0x05, 0x01])), None);
+        assert_eq!(edid_peak(&edid(&[0xe6, 0x06, 0x05, 0x01, 0, 0, 0])), None);
+        assert_eq!(edid_peak(&edid(&[0x42, 0x10, 0x1f])), None);
+        assert_eq!(edid_peak(&edid(&[0xff, 0x06, 0x05])), None);
+        assert_eq!(edid_peak(&edid(&hdr)[..128]), None);
+        assert_eq!(edid_peak(&[]), None);
     }
 
     #[test]

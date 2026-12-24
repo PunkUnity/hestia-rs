@@ -286,6 +286,8 @@ fn settings_follow_the_decoder_and_platform() {
     row(&ui, "Zero-copy video", false);
     row(&ui, "GPU colour conversion", true);
     row(&ui, "Allow tearing", true);
+    row(&ui, "HDR10 game tone mapping", true);
+    row(&ui, "HDR10+", false);
     row(&ui, "Gamescope session", true);
 
     ui.set_is_android(true);
@@ -368,6 +370,52 @@ fn hdr_switches_share_one_selection_and_leave_audio_independent() {
         check(range);
         assert_eq!(mapping.accessible_checked(), Some(false));
     }
+}
+
+#[test]
+fn linux_reaches_game_tone_mapping_between_hdr_and_speakers() {
+    use slint::platform::{Key, WindowEvent};
+    use std::time::Duration;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    ui.set_starting(false);
+    ui.set_screen(3);
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1180.0, 3200.0));
+    ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let settle = || {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+        slint::platform::update_timers_and_animations();
+    };
+    let press = |key: Key| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        settle();
+    };
+    settle();
+    press(Key::DownArrow);
+    // To Decoding, then up into High Definition Media from below.
+    for _ in 0..3 {
+        press(Key::PageDown);
+    }
+    press(Key::UpArrow);
+    press(Key::RightArrow);
+    assert_eq!(ui.get_cfg_audio(), 1, "Speakers");
+    press(Key::UpArrow);
+    press(Key::Return);
+    assert!(!ui.get_cfg_hdr_game_mapping());
+    press(Key::UpArrow);
+    press(Key::Return);
+    assert_eq!(ui.get_cfg_video_range(), 1, "HDR");
+    // And down again.
+    press(Key::DownArrow);
+    press(Key::Return);
+    assert!(ui.get_cfg_hdr_game_mapping());
+    press(Key::DownArrow);
+    press(Key::LeftArrow);
+    assert_eq!(ui.get_cfg_audio(), 0, "Speakers");
 }
 
 #[test]

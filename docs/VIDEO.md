@@ -110,7 +110,7 @@ HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
 * the window's GPU renderer draws 10-bit pictures (16-bit textures);
 * the compositor has colour management (`wp_color_manager_v1`) that takes PQ
   BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
-  Display → Enable HDR).
+  Display → Enable HDR; GNOME: Settings → Displays → HDR).
 
 Otherwise the stream is SDR and a short notice says 10-bit wasn't
 negotiated; the log and the stream report's "HDR on this client" section
@@ -160,6 +160,17 @@ The statistics overlay says which of these a 10-bit stream gets: `HDR` (handed t
 the compositor as HDR), `HDR shown as SDR` or `10-bit SDR`. The stream report
 counts the pictures of each and notes when it changes. The overlay says nothing
 while 10-bit video is converted on the CPU, or on Android.
+
+**HDR10 game tone mapping** works as on Android: Hestia tells the host how
+bright the video may get, and Hermes fits an app to it when **Match HDR
+brightness to the client display** is on for that app (HEVC only). The value
+is not simply the screen's peak. The compositor shows the video's reference
+white (203 cd/m²) as bright as its own (KDE's "SDR brightness"), so on a
+1000 cd/m² screen with SDR at 400 cd/m² the video reaches the screen's limit at
+507. GNOME does not say how bright a screen gets, so there the peak comes from
+the monitor's EDID. The value is read when the stream starts; with several HDR
+screens the dimmest one counts. `hestia check-hdr` prints it, and the stream report has it under
+"HDR10 game tone mapping".
 
 ### VA-API (Linux)
 

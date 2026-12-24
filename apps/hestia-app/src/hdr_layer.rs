@@ -611,6 +611,42 @@ delegate_noop!(State: ignore WpImageDescriptionCreatorParamsV1);
 mod tests {
     use super::*;
 
+    /// A value the compositor rejects ends the app's Wayland connection, so
+    /// this asks a real one.
+    #[test]
+    #[ignore = "needs a running compositor with colour management, such as KWin"]
+    fn the_compositor_takes_the_descriptions_a_stream_uses() {
+        let connection = Connection::connect_to_env().unwrap();
+        let mut queue = connection.new_event_queue();
+        let mut state = State::default();
+        connection.display().get_registry(&queue.handle(), ());
+        queue.roundtrip(&mut state).unwrap();
+        queue.roundtrip(&mut state).unwrap();
+        let manager = state.manager.clone().expect("no wp_color_manager_v1");
+        println!("version {}, features {:?}", manager.version(), state.features);
+        // DCI-P3 and BT.2020 displays, with and without content light levels.
+        let p3 = [34_000, 16_000, 13_250, 34_500, 7_500, 3_000, 15_635, 16_450];
+        let bt2020 = [35_400, 14_600, 8_500, 39_850, 6_550, 2_300, 15_635, 16_450];
+        let host = |points: [u16; 8], rest: [u16; 4]| {
+            let mut fields = [0; 12];
+            fields[..8].copy_from_slice(&points);
+            fields[8..].copy_from_slice(&rest);
+            metadata(fields)
+        };
+        for metadata in [
+            None,
+            Some(host(p3, [1000, 50, 1000, 400])),
+            Some(host(bt2020, [812, 1, 812, 400])),
+            Some(host(bt2020, [4000, 50, 0, 0])),
+            Some(host([0; 8], [0; 4])),
+        ] {
+            let description = describe(&manager, true, metadata.as_ref(), &mut queue, &mut state)
+                .unwrap_or_else(|e| panic!("{metadata:?}: {e}"));
+            description.destroy();
+            queue.roundtrip(&mut state).expect("the connection ended");
+        }
+    }
+
     fn metadata(fields: [u16; 12]) -> HdrStaticMetadata {
         let mut bytes = [0u8; 24];
         for (i, value) in fields.into_iter().enumerate() {
