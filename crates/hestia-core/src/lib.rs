@@ -16,6 +16,7 @@ pub mod hostaddr;
 pub mod logcapture;
 pub mod presets;
 pub mod profiles;
+pub mod redact;
 pub mod report;
 pub mod settings;
 pub mod shortcuts;
@@ -2292,7 +2293,7 @@ mod tests {
         add_stream_config_to_report(&c, "test", &mut r);
         assert!(
             r.render()
-                .contains("203.0.113.9:48010 (host sent rtspenc://192.168.1.20:48010)"),
+                .contains("[public IPv4 1]:48010 (host sent rtspenc://192.168.1.20:48010)"),
             "{}",
             r.render()
         );

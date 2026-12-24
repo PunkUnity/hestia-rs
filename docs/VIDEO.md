@@ -421,9 +421,22 @@ The report's video sections, from the network to the screen:
 * **Settings**: whether hardware decoding and the GPU path were on.
 
 The live diagnosis (stats overlay, and per second in the report) blames
-**decode** when decoding plus conversion takes more than 60% of the frame
-time, and **display** when decoded pictures are replaced before being shown
-(more than 2%).
+**decode** when fewer pictures come out of the decoder than went in for two
+seconds, and **client frame drops** when the client discards more than 5% of
+the decoded pictures (at least three in a second) instead of showing them. A
+picture discarded now and then is only counted.
+
+**Fewer frames from the host** states that the host averaged less than 90% of
+the requested frame rate over five seconds, at least three of them below it,
+while the picture was moving and nothing was lost on the way. It isn't an error, so it has no warning sign and isn't
+counted as a spike: a game capped at 30 fps looks like this. When it isn't
+intended, look at the game, the capture or the encoder on the host. It says
+nothing while the picture stands still, when Hermes only repeats it now and
+then (told by the bitrate; PyroWave spends as much on still pictures, so it is
+never judged). Any other verdict goes first.
+
+The summary's *Frames* line adds up a session: what the host sent of what was
+asked for, what the network lost, and what the client skipped or discarded.
 
 ### Chasing lag
 

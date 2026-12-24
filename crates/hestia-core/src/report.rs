@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hestia_stream::audio::AudioCounters;
 use hestia_stream::video::VideoCounters;
 
+use crate::redact::redact;
+
 /// Reports kept on disk; older ones are deleted.
 pub const KEEP_REPORTS: usize = 20;
 /// Per-second rows written in full; longer sessions keep the first and last
@@ -175,7 +177,8 @@ pub struct StreamReport {
     events: Vec<(Duration, String)>,
     samples: Vec<(Duration, StatsSample)>,
     first_frame: Option<Duration>,
-    video_frame_totals: Option<(u64, u64)>,
+    video: Option<VideoTransportStats>,
+    requested_fps: Option<u32>,
     outcome: Option<(Duration, String)>,
     decoder_totals: Option<(u64, u64, u64)>,
 }
@@ -291,7 +294,8 @@ impl StreamReport {
             events: Vec::new(),
             samples: Vec::new(),
             first_frame: None,
-            video_frame_totals: None,
+            video: None,
+            requested_fps: None,
             outcome: None,
             decoder_totals: None,
         }
@@ -301,13 +305,18 @@ impl StreamReport {
         &self.title
     }
 
+    /// The frame rate asked of the host, for "asked for / sent" in the summary.
+    pub fn requested_fps(&mut self, fps: u32) {
+        self.requested_fps = Some(fps);
+    }
+
     pub fn decoder_totals(&mut self, decoded: u64, time_us: u64, dropped: u64) {
         self.decoder_totals = Some((decoded, time_us, dropped));
     }
 
     pub fn video_transport(&mut self, video: &VideoTransportStats) {
         let assembled = video.frames + video.dropped_waiting_idr;
-        self.video_frame_totals = Some((assembled, video.frames));
+        self.video = Some(*video);
         let values = [
             ("UDP packets received", video.packets),
             ("complete frames assembled", assembled),
@@ -491,6 +500,27 @@ impl StreamReport {
             .map_or_else(|| self.started_at.elapsed(), |(at, _)| *at)
     }
 
+    /// Where frames went missing: at the host, on the network or in the client.
+    fn frames_line(&self) -> Option<String> {
+        let (video, fps, first) = (self.video?, self.requested_fps?, self.first_frame?);
+        let asked = self.duration().saturating_sub(first).as_secs_f64() * f64::from(fps);
+        let sent = video.frames + video.dropped_waiting_idr + video.lost_frames;
+        let still = if (sent as f64) < asked * 0.95 {
+            " (a still picture needs fewer)"
+        } else {
+            ""
+        };
+        let mut line = format!(
+            "Frames: host sent {sent} of about {asked:.0} asked for at {fps} fps{still}, network lost {}, client skipped {} waiting for a keyframe",
+            video.lost_frames, video.dropped_waiting_idr
+        );
+        let sampled = self.samples.last().and_then(|(_, s)| s.dropped);
+        if let Some(discarded) = sampled.max(self.decoder_totals.map(|(_, _, dropped)| dropped)) {
+            line += &format!(" and discarded {discarded}");
+        }
+        Some(line)
+    }
+
     /// A few lines for the report screen.
     pub fn summary_lines(&self) -> Vec<String> {
         let mut out = vec![
@@ -500,7 +530,8 @@ impl StreamReport {
             ),
             format!("Duration: {}", human(self.duration())),
         ];
-        out.push(match (self.first_frame, self.video_frame_totals) {
+        let totals = self.video.map(|v| (v.frames + v.dropped_waiting_idr, v.frames));
+        out.push(match (self.first_frame, totals) {
             (Some(at), _) => format!("First video frame ready for decoding after {}", human(at)),
             (None, Some((0, 0))) => "No complete video frame was assembled".into(),
             (None, Some((assembled, 0))) => {
@@ -525,6 +556,7 @@ impl StreamReport {
                 min_fps,
                 avg(|s| s.mbps)
             ));
+            out.extend(self.frames_line());
             out.push(format!(
                 "Network: RTT {:.0} ms average, max {} ms",
                 avg(|s| s.rtt_ms as f64),
@@ -585,7 +617,8 @@ impl StreamReport {
     }
 
     /// The full text, with `logs` (normally
-    /// [`crate::logcapture::lines_since`] this report's mark).
+    /// [`crate::logcapture::lines_since`] this report's mark), private
+    /// addresses masked (see [`redact`]).
     pub fn render_with_logs(&self, logs: &[String]) -> String {
         let mut t = String::new();
         let _ = writeln!(t, "Hestia RS stream report — {}", self.title);
@@ -639,7 +672,7 @@ impl StreamReport {
                 let _ = writeln!(t, "  {n:>6} × {shape}");
             }
         }
-        t
+        redact(&t)
     }
 
     pub fn render(&self) -> String {
@@ -660,11 +693,11 @@ impl StreamReport {
 
 /// Writes `text` to `dir/<prefix>-<stamp>.txt` and keeps the newest
 /// [`KEEP_REPORTS`] files with that prefix (e.g. Hermes' own reports next
-/// to stream reports).
+/// to stream reports). Private addresses are masked, see [`redact`].
 pub fn save_named(dir: &Path, prefix: &str, at: SystemTime, text: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{prefix}-{}.txt", stamp(at)));
-    std::fs::write(&path, text)?;
+    std::fs::write(&path, redact(text))?;
     prune(dir, prefix, KEEP_REPORTS);
     Ok(path)
 }
@@ -733,6 +766,9 @@ pub fn latest(dir: &Path) -> Option<PathBuf> {
 fn log_shape(line: &str) -> String {
     // Lines start with the time ("19:00:26.287 WARN  …").
     let body = line.split_once(' ').map_or(line, |(_, rest)| rest);
+    // Masked first: without its digits an address isn't recognised any more,
+    // but still gives away its letters.
+    let body = redact(body);
     let mut shape = String::with_capacity(body.len());
     let mut in_number = false;
     for c in body.chars() {
@@ -859,6 +895,65 @@ mod tests {
         }
         assert!(!text.contains("ignored"));
         assert!(r.summary_lines()[0].starts_with("Result: the app was closed"));
+    }
+
+    #[test]
+    fn says_where_frames_went_missing() {
+        let mut r = StreamReport::new("Games", 0);
+        let mut s = sample(46.0, 3, 0);
+        s.dropped = Some(49);
+        r.sample(s);
+        let video = VideoCounters::default();
+        video.frames.store(13_628, Ordering::Relaxed);
+        video.dropped_waiting_idr.store(3, Ordering::Relaxed);
+        r.video_transport(&VideoTransportStats::from(&video));
+        r.first_frame = Some(Duration::from_secs(3));
+        r.outcome = Some((Duration::from_secs(299), "quit by the user".into()));
+        assert!(!r.summary_lines().iter().any(|l| l.starts_with("Frames:")));
+        r.requested_fps(60);
+        // The decoder's own count leaves out what was discarded after it.
+        r.decoder_totals(13_566, 1, 1);
+        assert!(r.summary_lines().contains(
+            &"Frames: host sent 13631 of about 17760 asked for at 60 fps (a still picture needs fewer), network lost 0, client skipped 3 waiting for a keyframe and discarded 49"
+                .to_owned()
+        ));
+        video.frames.store(17_000, Ordering::Relaxed);
+        video.lost_frames.store(700, Ordering::Relaxed);
+        r.video_transport(&VideoTransportStats::from(&video));
+        assert!(r.summary_lines().iter().any(|l| {
+            l.starts_with("Frames: host sent 17703 of about 17760 asked for at 60 fps, network lost 700, client")
+        }));
+    }
+
+    #[test]
+    fn addresses_are_masked_in_reports_and_saved_files() {
+        let mut r = StreamReport::new("Desktop on cachy", 0);
+        r.field("Host", "address", "2001:db8:ab:cd::7");
+        r.field("Host", "version", "7.1.431.-1");
+        r.field("Host", "GFE version", "3.23.0.74");
+        r.field("Launch", "session URL", "rtspenc://[2001:db8:ab:cd::7]:48010");
+        let logs: Vec<String> = (1..=9)
+            .map(|i| format!("19:00:0{i}.000 DEBUG hestia_discovery: from [2001:db8:ab:cd:0:0:0:{i}]:5353"))
+            .collect();
+        let text = r.render_with_logs(&logs);
+        assert!(text.contains("  address      [public IPv6 1]\n"), "{text}");
+        assert!(text.contains("rtspenc://[public IPv6 1]:48010"), "{text}");
+        assert!(text.contains("[public IPv6 2]:5353"), "{text}");
+        assert!(text.contains("7.1.431.-1") && text.contains("3.23.0.74"), "{text}");
+        // Nothing of the address is left in the count of repeats either.
+        assert!(
+            text.contains("5 × DEBUG hestia_discovery: from [public IPv# #]:#"),
+            "{text}"
+        );
+        assert!(!text.contains("db"), "{text}");
+
+        let dir = std::env::temp_dir().join(format!("hestia-redact-test-{}", std::process::id()));
+        let path = save_named(&dir, "app", SystemTime::now(), "online at 203.0.113.9:47989").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "online at [public IPv4 1]:47989"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

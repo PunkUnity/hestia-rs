@@ -332,7 +332,8 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **Live diagnosis**: every second the client works out whether the network,
   the decoder, the display or the host is the bottleneck (Hestia's
   classifier). The overlay says which and how often it happened in the last
-  five minutes; the report marks each bad second.
+  five minutes; the report marks each bad second. A host that sends fewer
+  frames than asked for is stated as a fact, since the game may be capped.
 - **Stream reports**: every session, including one that fails to start,
   writes a report with the client, host and launch details, what was
   negotiated, events, decoder and video latency figures, per-second
@@ -344,6 +345,12 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   `~/.local/share/hestia-rs/reports/` on Linux (the CLI writes there too).
 - **App log** (Settings → Diagnostics): everything logged since the app
   started, with the hosts' last known state, shared the same way.
+- **Addresses** are masked in reports and the app log: public and Tailscale
+  IPs, and your hosts' domain names, become placeholders such as
+  `[public IPv6 1]`, the same one for the same address. Local addresses stay.
+  The raw logs the app keeps next to them (`app-current.log`,
+  `app-previous.log`) aren't masked, nor are report files saved by older
+  versions, except the latest once you open it in the app.
 - **Debug options**: tap Settings → About seven times (as with Android's
   developer options) to show a Debug section at the end of Settings. It
   keeps every library's Debug lines in the app log and

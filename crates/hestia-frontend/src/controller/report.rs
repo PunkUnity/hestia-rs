@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hestia_core::api::MAX_CLIPBOARD_BYTES;
+use hestia_core::redact::redact;
 use hestia_core::report::{self, StreamReport};
 use hestia_core::{DeviceInfo, LaunchedSession, StreamSettings, logcapture};
 use log::warn;
@@ -114,7 +115,7 @@ impl Controller {
     /// Runs on a worker thread.
     pub(super) fn finish_report(self: &Shared, report: SharedReport, outcome: &str, host_id: Option<String>) -> bool {
         let core = self.core();
-        let (title, text, summary, path) = {
+        let (title, text, path) = {
             let mut r = lock(&report);
             r.finish(outcome);
             let text = r.render();
@@ -131,7 +132,7 @@ impl Controller {
                     }
                 }
             });
-            (r.title().to_owned(), text, r.summary_lines(), path)
+            (redact(r.title()), text, path)
         };
         let hermes = host_id
             .as_ref()
@@ -142,7 +143,7 @@ impl Controller {
             path,
             host_id: host_id.filter(|_| hermes),
         };
-        self.push_report(&last, Some(summary));
+        self.push_report(&last, None);
         *self.last_report() = Some(last);
         core.is_some_and(|core| core.settings().show_stream_report)
     }
@@ -182,11 +183,12 @@ impl Controller {
         summary: Vec<String>,
     ) {
         let last = LastReport {
-            title,
-            text,
+            title: redact(&title),
+            text: redact(&text),
             path,
             host_id: None,
         };
+        let summary = summary.iter().map(|line| redact(line)).collect();
         self.push_report(&last, Some(summary));
         *self.last_report() = Some(last);
         self.ui(|ui| ui.set_screen(Screen::Report));
@@ -274,6 +276,15 @@ impl Controller {
             };
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
+                    // Saved by a version that kept addresses, perhaps. The
+                    // file too, as desktops share that one.
+                    let masked = redact(&text);
+                    if masked != text
+                        && let Err(e) = std::fs::write(&path, &masked)
+                    {
+                        warn!("Could not mask addresses in {}: {e}", path.display());
+                    }
+                    let text = masked;
                     let title = text
                         .lines()
                         .next()

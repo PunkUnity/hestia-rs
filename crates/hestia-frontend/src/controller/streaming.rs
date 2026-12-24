@@ -531,6 +531,8 @@ struct Listener {
     /// How 10-bit pictures were shown a second ago.
     ten_bit_shown: Mutex<Option<TenBitShown>>,
     target_fps: u32,
+    /// PyroWave spends as much on a still picture as on a moving one.
+    intra_only: bool,
     spikes: Mutex<SpikeHistory>,
     host_id: String,
     /// Hermes host: ask it how it serves the stream once frames flow.
@@ -696,6 +698,7 @@ impl Listener {
                 part as f64 * 100.0 / whole as f64
             }
         };
+        let mbps = delta(now.stats.bytes, prev.stats.bytes) as f64 * 8.0 / secs / 1e6;
         let window = diagnosis::Window {
             target_fps: self.target_fps,
             received_fps: received as f64 / secs,
@@ -712,12 +715,14 @@ impl Listener {
             // Direct output includes frames that were never handed off.
             display_drop_pct: percent(superseded, direct_decoded.unwrap_or(handoffs + direct_superseded)),
             host_ms,
+            mbps: (!self.intra_only).then_some(mbps),
+            target_kbps: now.stats.target_kbps,
         };
         let verdict = self.diagnosis.lock().unwrap_or_else(|p| p.into_inner()).sample(&window);
         let sample = StatsSample {
             fps: window.received_fps,
             assembled_fps: (received + skipped) as f64 / secs,
-            mbps: delta(now.stats.bytes, prev.stats.bytes) as f64 * 8.0 / secs / 1e6,
+            mbps,
             rtt_ms: now.stats.rtt_ms,
             rtt_variance_ms: now.stats.rtt_variance_ms,
             fec_recovered: now.stats.recovered_packets,
@@ -758,8 +763,14 @@ impl Listener {
         let mut line = format_stats(&self.label, self.present.gpu.ten_bit.latest(), s, self.stats_layout);
         let mut spikes = self.spikes.lock().unwrap_or_else(|p| p.into_inner());
         spikes.record(verdict.bottleneck);
-        if verdict.bottleneck != Bottleneck::None {
-            line += &format!("\n⚠ {} ({})", verdict.summary, verdict.key_metric);
+        // The host's frame rate can be the game's own: stated without a warning.
+        let mark = match verdict.bottleneck {
+            Bottleneck::None => None,
+            Bottleneck::HostRate => Some(""),
+            _ => Some("⚠ "),
+        };
+        if let Some(mark) = mark {
+            line += &format!("\n{mark}{} ({})", verdict.summary, verdict.key_metric);
         }
         if let Some(history) = spikes.summarize() {
             line += &format!("\n{history}");
@@ -1027,7 +1038,11 @@ impl Controller {
         }
         #[cfg(target_os = "android")]
         let config = platform::configure_stream_network(config);
-        hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut report::lock(&session_report));
+        {
+            let mut r = report::lock(&session_report);
+            hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut r);
+            r.requested_fps(config.fps);
+        }
         let decoder_notice = vulkan_decode_notice(
             launched.settings.tries_vulkan_decode(),
             launched.request.hdr,
@@ -1083,6 +1098,7 @@ impl Controller {
             report: session_report.clone(),
             present: present.clone(),
             target_fps: config.fps,
+            intra_only: launched.settings.codec == hestia_core::CodecPreference::PyroWave,
             ten_bit_shown: Mutex::new(None),
             spikes: Mutex::new(SpikeHistory::default()),
             host_id: host_id.clone(),

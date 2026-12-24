@@ -95,7 +95,8 @@ ends.
 Alongside: stream settings and named profiles (`settings`, `profiles`),
 presets from the display's native mode (`presets`, with an EDID parser), the
 per-second bottleneck classifier (`diagnosis`), stream reports (`report`), the
-log capture that puts every log line into them (`logcapture`), and
+log capture that puts every log line into them (`logcapture`), the masking of
+addresses in anything meant to be shared (`redact`), and
 Wake-on-LAN (`wol`).
 
 ### hestia-stream

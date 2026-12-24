@@ -605,7 +605,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::HostReport { host, output } => {
             let id = resolve(&client, &host)?.id;
-            let text = client.with_api(&id, |api| api.diagnostics_report())??;
+            let text = hestia_core::redact::redact(&client.with_api(&id, |api| api.diagnostics_report())??);
             match output {
                 Some(path) if path.as_os_str() == "-" => print!("{text}"),
                 Some(path) => {
