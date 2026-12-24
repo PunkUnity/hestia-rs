@@ -924,13 +924,18 @@ public final class HestiaHelper {
             activity.getWindow().setFormat(PixelFormat.TRANSLUCENT);
             VideoView view = new VideoView(activity, width, height, fps, scale);
             sVideoView = view;
-            activity.addContentView(view, new FrameLayout.LayoutParams(
+            // Straight in the decor view, which is always as big as the window.
+            // The content view inside it is smaller where Android keeps room
+            // for a system bar (1920x984, 96 down, on a SHIELD at 4K), and
+            // fitting the stream into that leaves bars around it.
+            ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+            decor.addView(view, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.CENTER));
-            // The insets arrive after the first measure, so the placement is
-            // logged twice: once the window has been laid out, once the system
-            // bars have finished hiding. This is where a bar that is not the
-            // stream's own letterboxing shows up.
+            // The placement is logged twice: once the window has been laid out,
+            // once the screen has turned and the system bars have finished
+            // hiding. This is where a bar that is not the stream's own
+            // letterboxing shows up.
             view.post(() -> view.reportGeometry("first"));
             view.postDelayed(() -> view.reportGeometry("settled"), 1500);
         });
@@ -999,24 +1004,8 @@ public final class HestiaHelper {
 
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
-            // The box the content view puts us in is not the window. On the
-            // SHIELD at 4K that box is measured 1920x984 and placed 96 down,
-            // the top strip kept for the system bar, and it holds that shape
-            // without padding, so clearing padding changes nothing. Fitting a
-            // 16:9 stream into a box that short gives a surface of 1749x984 at
-            // (85, 96): black along both sides and along the top, flush at the
-            // bottom, and none of it to do with the stream. The Slint path
-            // never sees this because the native window's surface is the window
-            // itself. Scale against the window, which is the picture the viewer
-            // chose, and let placeOnWindow move the view back to the middle of
-            // it.
-            int[] window = windowSize();
-            int w = window[0];
-            int h = window[1];
-            if (w <= 0 || h <= 0) {
-                w = MeasureSpec.getSize(widthSpec);
-                h = MeasureSpec.getSize(heightSpec);
-            }
+            int w = MeasureSpec.getSize(widthSpec);
+            int h = MeasureSpec.getSize(heightSpec);
             if (scale != STRETCH) {
                 boolean windowIsWider = (long) w * videoHeight > (long) h * videoWidth;
                 // Fill lets the centred surface extend past the window edges.
@@ -1030,46 +1019,12 @@ public final class HestiaHelper {
             setMeasuredDimension(w, h);
         }
 
-        @Override
-        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
-            super.onLayout(changed, left, top, right, bottom);
-            placeOnWindow();
-        }
-
-        /**
-         * Centres the view on the window instead of on the padded box the
-         * content view puts it in. SurfaceView positions the surface by where
-         * the view is, translation included, so the decoder's frames follow.
-         */
-        private void placeOnWindow() {
-            int[] window = windowSize();
-            if (window[0] <= 0 || window[1] <= 0) {
-                return;
-            }
-            getLocationInWindow(windowLocation);
-            setTranslationX((window[0] - getWidth()) / 2f - windowLocation[0]);
-            setTranslationY((window[1] - getHeight()) / 2f - windowLocation[1]);
-        }
-
-        /** The window's size, which is bigger than the padded box inside it. */
-        private int[] windowSize() {
-            if (!(getContext() instanceof Activity)) {
-                return new int[] { 0, 0 };
-            }
-            View decorView = ((Activity) getContext()).getWindow().getDecorView();
-            return new int[] { decorView.getWidth(), decorView.getHeight() };
-        }
-
         void reportGeometry(String stage) {
-            int[] window = windowSize();
             getLocationInWindow(windowLocation);
-            View box = getParent() instanceof View ? (View) getParent() : null;
+            View window = getRootView();
             Log.i("hestia", "direct video surface " + getWidth() + "x" + getHeight()
                     + " at " + windowLocation[0] + "," + windowLocation[1]
-                    + " of a " + window[0] + "x" + window[1] + " window; content box "
-                    + (box == null ? "gone" : box.getWidth() + "x" + box.getHeight()
-                            + " padded " + box.getPaddingLeft() + "," + box.getPaddingTop()
-                            + "," + box.getPaddingRight() + "," + box.getPaddingBottom())
+                    + " of a " + window.getWidth() + "x" + window.getHeight() + " window"
                     + " (" + stage + ")");
         }
 

@@ -261,13 +261,16 @@ its low-latency options disabled. Three input timeouts within ten seconds
 also trigger recovery on this path.
 
 The surface the decoder renders to is scaled by the picture scale against
-**the window**, not against the box the content view hands out, and is moved
-back to the middle of the window once it has been laid out. On the SHIELD at
-4K that box is measured 1920x984 and placed 96 down, the top strip kept for
+**the window**, not against the box the content view hands out. On the SHIELD
+at 4K that box is measured 1920x984 and placed 96 down, the top strip kept for
 the system bar, so fitting a 16:9 stream inside it leaves black along both
 sides and along the top, flush at the bottom, with nothing from the stream
-missing. The Slint path is not affected because the native window's surface
-is the window itself. What the surface ended up as is logged once a stream
+missing. So the view goes straight into the decor view, which is as big as the
+window, and is measured with the size Android gives it. Don't ask the decor
+view for its width while measuring: during a turn of the screen that is still
+the old one, and the picture stays small. The Slint path is not affected
+because the native window's surface is the window itself. What the surface
+ended up as is logged once a stream
 (`direct video surface 1920x1080 at 0,0 of a 1920x1080 window`), which is how
 a bar that is ours would be told apart from one the stream sent.
 
