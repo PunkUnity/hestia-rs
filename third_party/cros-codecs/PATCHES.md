@@ -1,4 +1,4 @@
-# Hestia RS changes to cros-codecs
+# Hestia changes to cros-codecs
 
 Upstream: https://github.com/chromeos/cros-codecs at
 `a050c6cde530e563197ee9e3e72ab01f48a0c41f` (the v0.0.6 code; upstream's
@@ -30,7 +30,7 @@ methods on `StatelessDecoder<H264, _>` and `StatelessDecoder<H265, _>`:
 
 A `low_delay` field in `H264DecoderState` / `H265DecoderState` holds the mode
 (off by default, so upstream behaviour is unchanged). Every change is marked
-with a `Hestia RS` comment. Interlaced streams are not supported in low-delay
+with a `Hestia` comment. Interlaced streams are not supported in low-delay
 mode (the second field of a pair would be finished on its own).
 
 ## H.265 entry points beyond 32
@@ -49,7 +49,7 @@ cros-libva release builds against it. `Cargo.toml` takes cros-libva from git
 at `59384456ac2ae78c0c3e5515f41ef1efd9b802cf` (its fix, #37), whose
 `EncPictureParameterBufferVP9::new` takes one more argument
 (`seg_id_block_size`): the VP9 encoder
-(`encoder/stateless/vp9/vaapi.rs`) passes 0. Hestia RS doesn't encode; this
+(`encoder/stateless/vp9/vaapi.rs`) passes 0. Hestia doesn't encode; this
 only keeps the crate building.
 
 ## Reading back the decoded surface
@@ -70,6 +70,6 @@ path dependencies) holds this code to upstream's style, not the workspace's.
 ## Updating
 
 Copy the new upstream `src/` (without the `test_data` directories), `LICENSE`
-and `README.md`, reapply the changes above (search for `Hestia RS`), and take
+and `README.md`, reapply the changes above (search for `Hestia`), and take
 the `cros-libva` version upstream uses once a release builds against current
 libva.

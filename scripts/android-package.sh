@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages Hestia RS for Android: one universal APK with every ABI built,
+# Packages Hestia for Android: one universal APK with every ABI built,
 # plus one APK per ABI (smaller downloads), all signed with the same key so
 # they install over each other.
 #
@@ -93,7 +93,7 @@ package() {
     echo "$name: $(du -h "$out/$name" | cut -f1) ($*)"
 }
 
-package hestia-rs-android-universal.apk "${abis[@]}"
+package hestia-android-universal.apk "${abis[@]}"
 for abi in "${abis[@]}"; do
-    package "hestia-rs-android-$abi.apk" "$abi"
+    package "hestia-android-$abi.apk" "$abi"
 done

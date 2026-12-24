@@ -1,5 +1,5 @@
 # Vendored from cros-codecs (https://github.com/chromeos/cros-codecs) at
-# a050c6cde530e563197ee9e3e72ab01f48a0c41f (the v0.0.6 code) for Hestia RS,
+# a050c6cde530e563197ee9e3e72ab01f48a0c41f (the v0.0.6 code) for Hestia,
 # with a low-delay mode for the H.264 and H.265 decoders (see PATCHES.md).
 # Used as a path dependency of hestia-media; the root workspace excludes
 # third_party, so it is not built as a member.
@@ -12,7 +12,7 @@
 name = "cros-codecs"
 version = "0.0.6"
 license = "BSD-3-Clause"
-description = "Hardware-accelerated codecs for Linux (Hestia RS low-delay patches)"
+description = "Hardware-accelerated codecs for Linux (Hestia low-delay patches)"
 repository = "https://github.com/chromeos/cros-codecs"
 authors = ["The ChromiumOS Authors"]
 edition = "2021"

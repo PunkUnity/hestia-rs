@@ -1,6 +1,6 @@
 [package]
 name = "hestia-cli"
-description = "Command-line front-end for Hestia RS (discovery, pairing, apps, launch, Hermes diagnostics)"
+description = "Command-line front-end for Hestia (discovery, pairing, apps, launch, Hermes diagnostics)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

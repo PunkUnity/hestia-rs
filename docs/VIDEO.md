@@ -1,6 +1,6 @@
 # Video pipeline
 
-How a frame travels from the host to the screen in Hestia RS, what each
+How a frame travels from the host to the screen in Hestia, what each
 platform does differently, which settings change it, and how to tell from a
 stream report where time goes.
 
@@ -93,7 +93,7 @@ brightness to the client display** for that app in Hermes. The Android
 switch is on by default and can be turned off for the device. The feature
 uses HDR10 output. The HDR10+ and Dolby Vision modes have separate controls.
 
-Hestia RS checks for a hardware HDR decoder at the requested resolution and
+Hestia checks for a hardware HDR decoder at the requested resolution and
 frame rate and selects direct playback for the session. HDR10+ also needs
 a compatible display and decoder, support on the host, and a shared
 10-bit HEVC or AV1 mode. Playback can fall back to HDR10 or SDR. The stream
@@ -107,7 +107,7 @@ support for this update varies. A rejected update leaves playback running.
 ### HDR on Linux (beta)
 
 In **Settings → High Definition Media**, **HDR (beta)** asks the host for
-HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
+HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia offers
 10-bit only when all of these hold when the stream starts:
 
 * the VA-API driver decodes the codec in 10 bits (for PyroWave, see
@@ -257,11 +257,11 @@ run time, so GStreamer stays optional.
 
 ### MediaCodec Direct video (Android)
 
-For HEVC Main 10 in Direct video, Hestia RS uses the vendor's
+For HEVC Main 10 in Direct video, Hestia uses the vendor's
 `vdec-lowlatency` option on Realtek Codec2 decoders. Android's standard
 `low-latency` option can leave some TCL TVs waiting for frames.
 
-If this Realtek decoder fails to start or stalls, Hestia RS tries once with
+If this Realtek decoder fails to start or stalls, Hestia tries once with
 its low-latency options disabled. Three input timeouts within ten seconds
 also trigger recovery on this path.
 

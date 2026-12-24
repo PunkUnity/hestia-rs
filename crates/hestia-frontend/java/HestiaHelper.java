@@ -67,7 +67,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Hestia RS's Android glue that needs the UI thread or a Java class:
+ * Hestia's Android glue that needs the UI thread or a Java class:
  * immersive landscape streaming and a soft keyboard that types straight
  * into the host (the way Artemis does it, no text box).
  *

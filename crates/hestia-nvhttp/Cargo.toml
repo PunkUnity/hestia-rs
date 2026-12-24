@@ -1,6 +1,6 @@
 [package]
 name = "hestia-nvhttp"
-description = "GameStream HTTP API and pairing, as Hermes speaks them, for Hestia RS"
+description = "GameStream HTTP API and pairing, as Hermes speaks them, for Hestia"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

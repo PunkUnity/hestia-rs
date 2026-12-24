@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Hestia RS's manifest, packaged by scripts/android-package.sh (aapt2): a
+  Hestia's manifest, packaged by scripts/android-package.sh (aapt2): a
   NativeActivity running libhestia_app.so, on phones, tablets, Chromebooks
   and Android TV (leanback launcher, banner, no touchscreen required).
   Version code/name and SDK levels come from the packaging script.
@@ -31,7 +31,7 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="false" />
 
     <application
-        android:label="Hestia RS"
+        android:label="Hestia"
         android:icon="@mipmap/ic_launcher"
         android:banner="@drawable/banner"
         android:extractNativeLibs="true"

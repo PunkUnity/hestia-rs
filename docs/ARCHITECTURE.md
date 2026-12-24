@@ -1,6 +1,6 @@
 # Architecture
 
-Hestia RS is split into small crates with one direction of dependencies:
+Hestia is split into small crates with one direction of dependencies:
 
 ```
       hestia-app (Slint shell)

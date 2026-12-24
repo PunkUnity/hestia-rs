@@ -26,7 +26,7 @@ use ndk_09 as ndk;
 pub use android_activity::AndroidApp;
 use android_activity::PollEvent;
 
-/// Hestia RS patch: an application hook that sees every input event before
+/// Hestia patch: an application hook that sees every input event before
 /// Slint. Returning `true` consumes the event (Slint never sees it).
 type InputHook = Box<dyn Fn(&android_activity::input::InputEvent<'_>) -> bool + Send + Sync>;
 static INPUT_HOOK: std::sync::OnceLock<InputHook> = std::sync::OnceLock::new();

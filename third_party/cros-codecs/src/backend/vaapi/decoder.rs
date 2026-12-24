@@ -180,7 +180,7 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
         }
     }
 
-    // Hestia RS: public, so a picture can be read back from the surface it
+    // Hestia: public, so a picture can be read back from the surface it
     // was decoded into.
     pub fn surface(&self) -> &Surface<<V as VideoFrame>::MemDescriptor> {
         self.state.surface()
@@ -235,7 +235,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
         let coded = stream_params.coded_size();
         let visible = Resolution::from(stream_params.visible_rect());
         let profile = stream_params.va_profile()?;
-        // Hestia RS: 8-bit and 10-bit 4:2:0 (NV12 and P010 surfaces, the
+        // Hestia: 8-bit and 10-bit 4:2:0 (NV12 and P010 surfaces, the
         // latter reported as `I010`), from the stream's own RT format.
         let rt_format = stream_params.rt_format()?;
         let format = match rt_format {

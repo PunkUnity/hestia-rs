@@ -1,6 +1,6 @@
 [package]
 name = "hestia-crypto"
-description = "Client identity and GameStream pairing cryptography for Hestia RS"
+description = "Client identity and GameStream pairing cryptography for Hestia"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

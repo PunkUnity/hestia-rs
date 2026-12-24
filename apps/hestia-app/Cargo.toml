@@ -1,6 +1,6 @@
 [package]
 name = "hestia-app"
-description = "Hestia RS graphical client: the Slint shell over hestia-frontend, for Linux and Android"
+description = "Hestia graphical client: the Slint shell over hestia-frontend, for Linux and Android"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -81,7 +81,7 @@ slint-build.workspace = true
 # Android TV launcher and banner from android/AndroidManifest.xml.
 [package.metadata.android]
 package = "com.mroz59.hestia.rs"
-apk_name = "hestia-rs"
+apk_name = "hestia"
 build_targets = ["aarch64-linux-android"]
 
 [package.metadata.android.sdk]
@@ -115,7 +115,7 @@ name = "android.permission.VIBRATE"
 name = "android.permission.RECORD_AUDIO"
 
 [package.metadata.android.application]
-label = "Hestia RS"
+label = "Hestia"
 
 # Rotation, keyboards and display changes must not recreate the activity
 # (that would restart the native app mid-stream).

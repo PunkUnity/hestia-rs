@@ -324,7 +324,7 @@ impl AndroidWindowAdapter {
         loop {
             let mut result = Ok(());
             let read_input = iter.next(|event| {
-                // Hestia RS patch: the application sees the event first.
+                // Hestia patch: the application sees the event first.
                 if crate::run_input_hook(event) {
                     return InputStatus::Handled;
                 }
@@ -367,7 +367,7 @@ impl AndroidWindowAdapter {
                             touch_pos(p.x(), p.y())
                         };
 
-                    // Hestia RS patch: a mouse is a mouse. Its buttons arrive
+                    // Hestia patch: a mouse is a mouse. Its buttons arrive
                     // as ButtonPress/ButtonRelease (below), so the Down/Up that
                     // frame them would add a second, touch-style press; and a
                     // drag is pointer motion, not a finger.
@@ -589,7 +589,7 @@ impl AndroidWindowAdapter {
                             }
                             InputStatus::Handled
                         }
-                        // Hestia RS patch: mouse wheel / trackpad scroll
+                        // Hestia patch: mouse wheel / trackpad scroll
                         // (upstream: `todo!()`, which crashed the app).
                         MotionAction::Scroll => {
                             const LINE: f32 = 40.0; // logical px per wheel notch
@@ -783,7 +783,7 @@ fn pointer_logical_position(
     PhysicalPosition::new(x as i32 - offset.x, y as i32 - offset.y).to_logical(scale_factor)
 }
 
-/// Hestia RS patch: the event comes from a mouse pointer (not a finger, a
+/// Hestia patch: the event comes from a mouse pointer (not a finger, a
 /// pen, or a touchpad finger in pointer mode).
 fn is_mouse(motion_event: &MotionEvent) -> bool {
     motion_event.pointer_count() > 0
@@ -959,7 +959,7 @@ fn map_key_code(code: android_activity::input::Keycode) -> Option<SharedString> 
         Keycode::Keycode9 => Some("9".into()),
         Keycode::Star => Some("*".into()),
         Keycode::Pound => Some("#".into()),
-        // Hestia RS: on form screens the D-pad's up/down move the focus.
+        // Hestia: on form screens the D-pad's up/down move the focus.
         Keycode::DpadUp if crate::dpad_focus_navigation() => Some(Key::Backtab.into()),
         Keycode::DpadDown if crate::dpad_focus_navigation() => Some(Key::Tab.into()),
         Keycode::DpadUp => Some(Key::UpArrow.into()),
@@ -1039,7 +1039,7 @@ fn map_key_code(code: android_activity::input::Keycode) -> Option<SharedString> 
         Keycode::PageDown => Some(Key::PageDown.into()),
         Keycode::Pictsymbols => None,
         Keycode::SwitchCharset => None,
-        // Hestia RS: a controller's A/B confirm and go back in the app (the
+        // Hestia: a controller's A/B confirm and go back in the app (the
         // input hook takes them first while streaming).
         Keycode::ButtonA => Some(Key::Return.into()),
         Keycode::ButtonB => Some(Key::Escape.into()),

@@ -1,4 +1,4 @@
-//! Hestia RS's graphical client without a UI toolkit.
+//! Hestia's graphical client without a UI toolkit.
 //!
 //! Everything the app does except drawing lives here: the controller (hosts,
 //! pairing, apps, launching, streaming, host tools, settings, reports), the

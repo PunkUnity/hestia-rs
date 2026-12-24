@@ -29,10 +29,10 @@ Every push to `main` that passes CI replaces the **`nightly`** pre-release
 
 | File | For |
 | --- | --- |
-| `hestia-rs-android-universal.apk` | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
-| `hestia-rs-android-<abi>.apk` | a smaller APK for one ABI (most phones: `arm64-v8a`) |
+| `hestia-android-universal.apk` | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
+| `hestia-android-<abi>.apk` | a smaller APK for one ABI (most phones: `arm64-v8a`) |
 | `Hestia-x86_64.AppImage`, `Hestia-aarch64.AppImage` | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
-| `hestia-rs-linux-x86_64.tar.gz`, `hestia-rs-linux-aarch64.tar.gz` | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
+| `hestia-linux-x86_64.tar.gz`, `hestia-linux-aarch64.tar.gz` | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
 | `ui-screenshots.zip` | the screens, rendered headless (phone and desktop) |
 | `SHA256SUMS` | checksums |
 
@@ -59,7 +59,7 @@ Everything else is optional and only enables a feature when present: VA-API
 GPU drawing. Without a working OpenGL driver the GUI restarts itself once
 with Slint's software renderer (setting `SLINT_BACKEND` picks one yourself).
 
-With the tarball, extract the entire directory and launch `./hestia-rs/hestia-app`.
+With the tarball, extract the entire directory and launch `./hestia/hestia-app`.
 Keep its sibling `lib/` directory with the binaries when moving them. The
 `hestia` executable is the CLI.
 

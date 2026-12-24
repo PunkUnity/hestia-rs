@@ -1,4 +1,4 @@
-//! `hestia` — command-line front-end to the Hestia RS core. Shares its data
+//! `hestia` — command-line front-end to the Hestia core. Shares its data
 //! directory with the desktop app, so a host paired here shows up there.
 
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-//! Hestia RS's graphical client, drawn with Slint.
+//! Hestia's graphical client, drawn with Slint.
 //!
 //! This crate is the UI shell only: the screens (`ui/*.slint`), the Slint
 //! side of the UI port (`slint_ui`), and the GPU video renderers that hook

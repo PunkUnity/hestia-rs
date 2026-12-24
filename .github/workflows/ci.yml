@@ -25,11 +25,11 @@ jobs:
           - arch: x86_64
             runner: ubuntu-24.04
             cache: openh264-nasm
-            appimage: hestia-rs-appimage
+            appimage: hestia-appimage
           - arch: aarch64
             runner: ubuntu-24.04-arm
             cache: openh264-aarch64
-            appimage: hestia-rs-appimage-aarch64
+            appimage: hestia-appimage-aarch64
     runs-on: ${{ matrix.runner }}
     # Keep the minimum glibc for both native packages and their PyroWave runtime.
     container: rust:1-bookworm
@@ -131,12 +131,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.arch == 'x86_64'
         with:
-          name: hestia-rs-screenshots
+          name: hestia-screenshots
           path: screenshots/*.png
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hestia-rs-linux-${{ matrix.arch }}
+          name: hestia-linux-${{ matrix.arch }}
           path: |
             target/release/hestia-app
             target/release/hestia
@@ -281,12 +281,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hestia-rs-android-lib-${{ matrix.abi }}
+          name: hestia-android-lib-${{ matrix.abi }}
           path: android-libs/
           if-no-files-found: error
 
   # One universal APK with every ABI that built, plus one per ABI, all
-  # signed with the Hestia RS key from this repository's signing secrets.
+  # signed with the Hestia key from this repository's signing secrets.
   # Test builds can use a throwaway key when signing secrets are absent.
   android-package:
     name: Android APKs
@@ -309,7 +309,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: hestia-rs-android-lib-*
+          pattern: hestia-android-lib-*
           path: libs
 
       - name: Package APKs
@@ -324,8 +324,8 @@ jobs:
           LEGACY_KEY_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.HESTIA_NIGHTLY_KEY_PASSWORD || '' }}
         run: |
           mkdir -p jni
-          for dir in libs/hestia-rs-android-lib-*; do
-            abi=${dir#libs/hestia-rs-android-lib-}
+          for dir in libs/hestia-android-lib-*; do
+            abi=${dir#libs/hestia-android-lib-}
             cp -R "$dir" "jni/$abi"
           done
           ls -R jni
@@ -341,10 +341,10 @@ jobs:
               export ANDROID_KEYSTORE_PASSWORD="$LEGACY_STORE_PASSWORD"
               export ANDROID_KEY_ALIAS="$LEGACY_KEY_ALIAS" ANDROID_KEY_PASSWORD="$LEGACY_KEY_PASSWORD"
             else
-              echo "::error::Configure the Hestia RS nightly signing key in this repository"
+              echo "::error::Configure the Hestia nightly signing key in this repository"
               exit 1
             fi
-            echo "signing with the persistent Hestia RS key"
+            echo "signing with the persistent Hestia key"
           else
             keytool -genkeypair -keystore "$keystore" -storepass android -keypass android \
               -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Hestia RS CI"
@@ -360,7 +360,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload-apks
         with:
-          name: hestia-rs-android-apks
+          name: hestia-android-apks
           path: apks/*.apk
           if-no-files-found: error
           overwrite: true
@@ -400,20 +400,20 @@ jobs:
           fi
 
           for variant in universal arm64-v8a x86_64; do
-            if [[ ! -f "apks/hestia-rs-android-$variant.apk" ]]; then
+            if [[ ! -f "apks/hestia-android-$variant.apk" ]]; then
               echo "::error::Missing required $variant APK"
               exit 1
             fi
           done
           universal_abis=()
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-            if [[ -f "apks/hestia-rs-android-$abi.apk" ]]; then
+            if [[ -f "apks/hestia-android-$abi.apk" ]]; then
               universal_abis+=("$abi")
             fi
           done
 
           for apk in apks/*.apk; do
-            variant=${apk##*/hestia-rs-android-}
+            variant=${apk##*/hestia-android-}
             variant=${variant%.apk}
             expected_abis=("$variant")
             if [[ "$variant" == universal ]]; then
@@ -454,10 +454,11 @@ jobs:
             echo '::notice::No published nightly exists yet; checking fresh install.'
             exit 0
           fi
-          apk=hestia-rs-android-universal.apk
-          gh release download nightly --repo "$GITHUB_REPOSITORY" --pattern "$apk" --dir previous
-          test -s "previous/$apk"
-          echo "PREVIOUS_NIGHTLY_APK=previous/$apk" >> "$GITHUB_ENV"
+          # Nightlies used to call it hestia-rs-android-universal.apk.
+          gh release download nightly --repo "$GITHUB_REPOSITORY" --pattern 'hestia-*android-universal.apk' --dir previous
+          apk=$(echo previous/*.apk)
+          test -s "$apk"
+          echo "PREVIOUS_NIGHTLY_APK=$apk" >> "$GITHUB_ENV"
 
       - name: Enable emulator acceleration
         run: |
@@ -471,7 +472,7 @@ jobs:
           api-level: 36
           target: google_apis
           arch: x86_64
-          script: bash scripts/check-android-install.sh apks/hestia-rs-android-universal.apk
+          script: bash scripts/check-android-install.sh apks/hestia-android-universal.apk
 
   webtransport:
     name: Optional WebTransport and browser receiver
@@ -537,7 +538,7 @@ jobs:
       - name: Download Linux builds and screenshots
         uses: actions/download-artifact@v4
         with:
-          pattern: 'hestia-rs-{linux-x86_64,linux-aarch64,appimage,appimage-aarch64,screenshots}'
+          pattern: 'hestia-{linux-x86_64,linux-aarch64,appimage,appimage-aarch64,screenshots}'
           path: artifacts
 
       - name: Download APKs from the packaging job
@@ -545,26 +546,26 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.android-package.outputs.apk-artifact-id }}
-          path: artifacts/hestia-rs-android-apks
+          path: artifacts/hestia-android-apks
           merge-multiple: true
 
       - name: Package
         run: |
           mkdir -p dist
           for arch in x86_64 aarch64; do
-            linux="artifacts/hestia-rs-linux-$arch"
-            stage="staging/$arch/hestia-rs"
+            linux="artifacts/hestia-linux-$arch"
+            stage="staging/$arch/hestia"
             mkdir -p "$stage"
             install -m 755 "$linux/hestia-app" "$linux/hestia" "$stage/"
             cp -R "$linux/lib" "$stage/"
             cp README.md LICENSE packaging/linux/70-hestia-motion.rules "$stage/"
-            tar -C "staging/$arch" -czf "dist/hestia-rs-linux-$arch.tar.gz" hestia-rs
-            install -m 755 artifacts/hestia-rs-appimage*/"Hestia-$arch.AppImage" dist/
+            tar -C "staging/$arch" -czf "dist/hestia-linux-$arch.tar.gz" hestia
+            install -m 755 artifacts/hestia-appimage*/"Hestia-$arch.AppImage" dist/
           done
-          test -f artifacts/hestia-rs-android-apks/hestia-rs-android-universal.apk
-          cp artifacts/hestia-rs-android-apks/*.apk dist/
-          if ls artifacts/hestia-rs-screenshots/*.png >/dev/null 2>&1; then
-            (cd artifacts/hestia-rs-screenshots && zip -q ../../dist/ui-screenshots.zip *.png)
+          test -f artifacts/hestia-android-apks/hestia-android-universal.apk
+          cp artifacts/hestia-android-apks/*.apk dist/
+          if ls artifacts/hestia-screenshots/*.png >/dev/null 2>&1; then
+            (cd artifacts/hestia-screenshots && zip -q ../../dist/ui-screenshots.zip *.png)
           fi
           (cd dist && sha256sum * > SHA256SUMS)
           ls -l dist
@@ -577,10 +578,10 @@ jobs:
           {
             echo "Automatic build of \`main\` at ${GITHUB_SHA} ($(date -u '+%Y-%m-%d %H:%M UTC'))."
             echo
-            echo "- **Android:** \`hestia-rs-android-universal.apk\` (phones, tablets, Android TV, Chromebooks: every ABI built in this run: $(cd dist && ls hestia-rs-android-*.apk 2>/dev/null | grep -v universal | sed 's/hestia-rs-android-//; s/\.apk//' | paste -sd ' ' -)), or the smaller per-ABI \`hestia-rs-android-<abi>.apk\` (most phones: arm64-v8a)"
+            echo "- **Android:** \`hestia-android-universal.apk\` (phones, tablets, Android TV, Chromebooks: every ABI built in this run: $(cd dist && ls hestia-android-*.apk 2>/dev/null | grep -v universal | sed 's/hestia-android-//; s/\.apk//' | paste -sd ' ' -)), or the smaller per-ABI \`hestia-android-<abi>.apk\` (most phones: arm64-v8a)"
             for arch in x86_64 aarch64; do
               echo "- **Linux GUI ($arch):** \`Hestia-$arch.AppImage\` (GUI and PyroWave in one file)"
-              echo "- **Linux GUI and CLI ($arch):** \`hestia-rs-linux-$arch.tar.gz\` (needs libopus, ALSA, libva, libgbm and a recent glibc)"
+              echo "- **Linux GUI and CLI ($arch):** \`hestia-linux-$arch.tar.gz\` (needs libopus, ALSA, libva, libgbm and a recent glibc)"
             done
             echo "- **Screenshots:** \`ui-screenshots.zip\` (phone and desktop, rendered headless)"
             echo
