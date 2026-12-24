@@ -313,9 +313,9 @@ installing `nasm`, rebuild it: `cargo clean -p openh264-sys2`.
 ## 4. Presentation
 
 The decoder thread hands each picture to a presenter (`presentation.rs` in
-`hestia-frontend`), which keeps only the newest one in a `PictureMailbox`
-shared with the UI thread. A newer picture replaces one that was not shown
-yet (counted as "replaced before handoff" / "replaced before draw"). The
+`hestia-frontend`), which keeps the newest one in a `PictureMailbox`
+shared with the UI thread. By default a newer picture replaces one that was
+not shown yet (counted as "replaced before handoff" / "replaced before draw"). The
 renderers below belong to the Slint shell (`apps/hestia-app`); another UI
 toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
 
@@ -323,7 +323,7 @@ toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
   them into an image on the event loop, then creates a texture for that image
   and uploads it, every frame.
 * **Native pictures** only request a redraw. The window's GPU renderer takes
-  the newest one inside Slint's rendering notifier, with Slint's GL context
+  the next one inside Slint's rendering notifier, with Slint's GL context
   current, and draws it into one RGBA texture that the stream view keeps
   showing as a borrowed texture. Every bit of GL state it changes is put
   back afterwards.
@@ -366,6 +366,34 @@ each one reaches the screen up to a refresh sooner. KWin does this for a
 full-screen window when Display settings → "Allow tearing in full screen"
 is on; elsewhere the hint changes nothing. The report counts the frames the
 compositor showed that way.
+
+Settings → **Video frame pacing** decides which native picture a refresh
+draws (Direct video on Android has its own schedule, `pacing.rs`):
+
+* *Prefer lowest latency* (default): the newest. When a picture is late, one
+  refresh repeats the old picture and the next drops one of the two that
+  arrived together.
+* *Smoothest*: keeps one earlier picture and draws it first, so two that
+  arrive together take successive refreshes. Unless the display is faster
+  than the stream, the pictures then stay one refresh behind until another
+  late one uses that up.
+* *Balanced*: like Smoothest, but when every picture of two seconds had to
+  wait for the display (4 ms or more), it drops one to return to the lowest
+  delay (*of these, dropped to catch up* in the report). When that did not
+  help, because the window is slow or the pictures arrive just too late for a
+  refresh, it waits twice as long before the next try, up to 64 seconds. With
+  a picture late about once a second it behaves like Smoothest, delay
+  included; the rarer late pictures are, the closer it gets to the lowest
+  latency, in delay and in drops. It can drop more than the lowest latency
+  when the stream is slightly faster than the display. On displays of 120 Hz
+  and more a wait is often shorter than 4 ms, so it catches up less often. A
+  stream much faster than the display (90 fps on 60 Hz) stays behind, as with
+  Smoothest: a drop would not shorten that queue.
+
+Pictures converted on the CPU are not paced: the newest one is shown.
+
+A simulation (not a measurement) in `picture_mailbox.rs` compares the three:
+`cargo test -p hestia-media costs_less_delay -- --nocapture`.
 
 ## 5. Cost per 1080p frame (desktop)
 
@@ -411,6 +439,7 @@ The report's video sections, from the network to the screen:
   many were replaced before being shown; on Wayland, how many frames with a
   new picture the compositor showed, discarded (a newer one replaced them),
   showed without a copy, or showed without waiting for a refresh (tearing).
+  *Replaced before draw* includes the pictures dropped to catch up.
 * **Direct video** (Android): releases to the surface and the system's
   render callbacks (Android 13+). *Visible buffer release to render (system
   clock)* is the time from a picture's release to the refresh that showed
@@ -418,7 +447,8 @@ The report's video sections, from the network to the screen:
   own delivery. Pictures are released for the current system time, which
   lets the window replace one still waiting for the screen with a newer one
   instead of queuing both.
-* **Settings**: whether hardware decoding and the GPU path were on.
+* **Settings**: whether hardware decoding and the GPU path were on, and the
+  frame pacing (on Android only where it takes effect).
 
 The live diagnosis (stats overlay, and per second in the report) blames
 **decode** when decoding plus conversion takes more than 60% of the frame

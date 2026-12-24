@@ -806,7 +806,7 @@ impl Renderer {
         if presentation.gpu_waiting()
             && let Some(ui) = self.weak.upgrade()
         {
-            // Smoothest kept an earlier picture: the newer one takes the next refresh.
+            // The pacing kept an earlier picture: the newer one takes the next refresh.
             ui.window().request_redraw();
         }
         let result = match &frame.buffer {

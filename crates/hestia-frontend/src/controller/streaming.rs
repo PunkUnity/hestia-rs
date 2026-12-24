@@ -1039,7 +1039,7 @@ impl Controller {
             generation,
             video.gpu,
             launched.settings.allow_tearing,
-            launched.settings.frame_pacing == hestia_core::FramePacing::Smoothest,
+            launched.settings.frame_pacing,
         ));
         self.gpu_window.set_active(&present);
         let sink = DecodingSink::new(
@@ -1716,6 +1716,11 @@ impl Controller {
                     "GPU video",
                     "replaced before draw",
                     gpu.superseded.load(Ordering::Relaxed),
+                );
+                r.field(
+                    "GPU video",
+                    "of these, dropped to catch up",
+                    gpu.caught_up.load(Ordering::Relaxed),
                 );
                 // The compositor's word on when those frames reached the
                 // screen, where the window has it (Wayland).

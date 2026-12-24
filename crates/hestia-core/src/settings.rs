@@ -138,16 +138,20 @@ impl VideoScale {
     }
 }
 
-/// When Android Direct video releases a decoded picture.
+/// When a decoded picture is shown: by Android Direct video, or by the
+/// window's GPU renderer (Linux, and Android without Direct video).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FramePacing {
     #[default]
     #[serde(alias = "max_smoothness")]
     MinLatency,
+    /// Direct video: at most one picture per refresh. Window: like Smoothest,
+    /// but one picture is dropped to catch up once the stream has been steady.
     Balanced,
-    /// Balanced with a longer queue (about 50 ms), so a burst of pictures
-    /// is shown one per refresh instead of being dropped.
+    /// Pictures that arrive together are shown one per refresh instead of
+    /// being dropped: up to about 50 ms of them with Direct video, two in the
+    /// window.
     Smoothest,
 }
 
@@ -586,11 +590,14 @@ impl StreamSettings {
         if cfg!(target_os = "android") {
             r.field("Settings", "zero-copy video", on);
             r.field("Settings", "direct video", if self.direct_video { "on" } else { "off" });
-            if self.direct_video && self.hardware_decoding && self.codec != CodecPreference::PyroWave {
+            // Without either, pictures are converted on the CPU, unpaced.
+            let direct = self.direct_video && self.codec != CodecPreference::PyroWave;
+            if self.hardware_decoding && (direct || self.gpu_video) {
                 r.field("Settings", "frame pacing", self.frame_pacing.label());
             }
         } else {
             r.field("Settings", "GPU colour conversion", on);
+            r.field("Settings", "frame pacing", self.frame_pacing.label());
             r.field(
                 "Settings",
                 "tearing",
@@ -672,6 +679,20 @@ mod tests {
         assert!(settings.tries_vulkan_decode());
         settings.hardware_decoding = false;
         assert!(!settings.tries_vulkan_decode());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn the_report_names_the_frame_pacing() {
+        let settings = StreamSettings {
+            frame_pacing: FramePacing::Balanced,
+            ..StreamSettings::default()
+        };
+        let mut report = crate::report::StreamReport::new("Pacing", 0);
+        settings.add_to_report(&mut report);
+        let text = report.render_with_logs(&[]);
+        let line = text.lines().find(|line| line.contains("frame pacing")).unwrap();
+        assert!(line.ends_with("Balanced"));
     }
 
     #[test]

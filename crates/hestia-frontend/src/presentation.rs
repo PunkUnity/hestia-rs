@@ -1,11 +1,12 @@
 //! A stream's pictures on their way to the window, without a toolkit.
 //!
 //! The decoder thread hands each picture to [`UiPresenter`], which keeps the
-//! newest one in a mailbox and schedules the UI thread through the port:
-//! RGBA pictures go to [`View::show_video_frame`]; native pictures (Android
-//! hardware buffers, desktop YUV planes) only ask for a redraw, and the
+//! newest one (or two, see [`PictureMailbox`]) in a mailbox and schedules the
+//! UI thread through the port: RGBA pictures go to
+//! [`View::show_video_frame`]; native pictures (Android hardware buffers,
+//! desktop YUV planes) only ask for a redraw, and the
 //! window's GPU renderer — part of the shell, since it hooks into the
-//! toolkit's rendering — takes the newest one with [`Presentation::take_gpu`]
+//! toolkit's rendering — takes the next one with [`Presentation::take_gpu`]
 //! while the window renders. [`GpuWindow`] tells that renderer which stream
 //! is active.
 
@@ -13,8 +14,9 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use hestia_core::FramePacing;
 use hestia_media::native_picture::{GpuOutput, GpuRendererStatus};
-use hestia_media::picture_mailbox::{DisplayUpdate, PictureKind, PictureMailbox};
+use hestia_media::picture_mailbox::{DisplayUpdate, HOLD_AT_MOST, PictureKind, PictureMailbox, PictureUpdate};
 use hestia_media::{DecodedFrame, FramePresenter, LatencyHistogram, RecoveryLatency};
 
 use crate::ui::{UiHandle, View};
@@ -25,7 +27,10 @@ use crate::ui::{UiHandle, View};
 pub struct GpuVideoStats {
     pub redraw_requests: AtomicU64,
     pub drawn: AtomicU64,
+    /// Pictures never drawn: replaced by a newer one, or dropped to catch up.
     pub superseded: AtomicU64,
+    /// Of those, the ones Balanced pacing dropped to catch up.
+    pub caught_up: AtomicU64,
     pub ready_to_draw: LatencyHistogram,
     /// Render-thread time to upload a copied (planar) picture's planes and
     /// submit its conversion: work the window's frame waits for.
@@ -297,21 +302,20 @@ pub struct Presentation {
 }
 
 impl Presentation {
-    /// `keep_earlier`: Smoothest pacing (see [`PictureMailbox::keeping_earlier`]).
     pub(crate) fn new(
         generation: u64,
         output: Option<Arc<GpuOutput>>,
         allow_tearing: bool,
-        keep_earlier: bool,
+        pacing: FramePacing,
     ) -> Self {
         Self {
             generation,
             output,
             allow_tearing,
-            pictures: if keep_earlier {
-                PictureMailbox::keeping_earlier()
-            } else {
-                PictureMailbox::default()
+            pictures: match pacing {
+                FramePacing::MinLatency => PictureMailbox::default(),
+                FramePacing::Balanced => PictureMailbox::catching_up(),
+                FramePacing::Smoothest => PictureMailbox::keeping_earlier(),
             },
             ..Self::default()
         }
@@ -325,11 +329,9 @@ impl Presentation {
         self.superseded.load(Ordering::Relaxed) + self.gpu.superseded.load(Ordering::Relaxed)
     }
 
-    /// Returns whether a callback needs to be scheduled on the UI thread.
-    fn enqueue(&self, frame: &mut DecodedFrame) -> bool {
-        let Some(update) = self.pictures.push(frame, || self.gpu_available()) else {
-            return false;
-        };
+    /// Returns what needs to be scheduled on the UI thread.
+    fn enqueue(&self, frame: &mut DecodedFrame) -> Option<PictureUpdate> {
+        let update = self.pictures.push(frame, || self.gpu_available())?;
         match update.superseded {
             Some(PictureKind::Cpu) => {
                 self.superseded.fetch_add(1, Ordering::Relaxed);
@@ -339,7 +341,10 @@ impl Presentation {
             }
             None => {}
         }
-        update.schedule
+        self.gpu
+            .caught_up
+            .fetch_add(u64::from(update.caught_up), Ordering::Relaxed);
+        Some(update)
     }
 
     /// The window's GPU renderer draws this stream's native pictures now,
@@ -356,12 +361,12 @@ impl Presentation {
 
     /// The next native picture, for the renderer to draw now.
     pub fn take_gpu(&self) -> Option<DecodedFrame> {
-        let frame = self.pictures.take_native()?;
+        let frame = self.pictures.take_native(Instant::now())?;
         self.gpu_available().then_some(frame)
     }
 
-    /// Another native picture waits for the next refresh (Smoothest pacing
-    /// kept an earlier one): the renderer should request another redraw.
+    /// Another native picture waits for the next refresh (Balanced or Smoothest
+    /// pacing kept an earlier one): the renderer should request another redraw.
     pub fn gpu_waiting(&self) -> bool {
         self.gpu_available() && self.pictures.native_waiting()
     }
@@ -415,10 +420,25 @@ impl FramePresenter for UiPresenter {
             frame.discard_native();
             return;
         }
-        if !self.presentation.enqueue(frame) {
+        let Some(update) = self.presentation.enqueue(frame) else {
+            return;
+        };
+        let presentation = self.presentation.clone();
+        if update.held {
+            // Normally the next picture has replaced it by then.
+            self.ui.run_after(
+                HOLD_AT_MOST,
+                Box::new(move |ui: &dyn View| {
+                    if presentation.gpu_waiting() {
+                        ui.request_redraw();
+                    }
+                }),
+            );
             return;
         }
-        let presentation = self.presentation.clone();
+        if !update.schedule {
+            return;
+        }
         self.ui.run(Box::new(move |ui: &dyn View| {
             let frame = match presentation.pictures.next_for_display(|| presentation.gpu_available()) {
                 Some(DisplayUpdate::Cpu(frame)) => frame,
@@ -452,8 +472,13 @@ impl FramePresenter for UiPresenter {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::ui::UiTask;
     use hestia_core::report::StreamReport;
+    use hestia_media::FrameBuffer;
+    use hestia_media::native_picture::{NativePicture, PlanarPicture};
 
     fn counts(slots: &[AtomicU64; 3]) -> [u64; 3] {
         slots.each_ref().map(|n| n.load(Ordering::Relaxed))
@@ -468,6 +493,64 @@ mod tests {
             sequence,
             refresh_ns,
         }
+    }
+
+    /// Records whether each task runs at once (`None`) or after a delay.
+    #[derive(Default)]
+    struct Scheduled(Mutex<Vec<Option<Duration>>>);
+
+    impl UiHandle for Scheduled {
+        fn run(&self, _: UiTask) {
+            self.0.lock().unwrap().push(None);
+        }
+        fn run_after(&self, delay: Duration, _: UiTask) {
+            self.0.lock().unwrap().push(Some(delay));
+        }
+    }
+
+    #[test]
+    fn a_held_picture_gets_a_delayed_redraw() {
+        let status = Arc::new(GpuRendererStatus::default());
+        status.ready();
+        let output = Arc::new(GpuOutput::new(status));
+        let presentation = Arc::new(Presentation::new(1, Some(output), false, FramePacing::Balanced));
+        let ui = Arc::new(Scheduled::default());
+        let mut presenter = UiPresenter {
+            ui: ui.clone(),
+            presentation: presentation.clone(),
+        };
+        let start = Instant::now();
+        for number in 0..200 {
+            let picture = PlanarPicture::copy_from(
+                &Arc::default(),
+                (&[0; 4], &[0; 1], &[0; 1]),
+                (2, 1, 1),
+                2,
+                2,
+                Default::default(),
+            )
+            .unwrap();
+            let mut frame = DecodedFrame {
+                buffer: FrameBuffer::Native(NativePicture::Planar(picture)),
+                decoded_at: start + Duration::from_millis(16) * number,
+                ..DecodedFrame::default()
+            };
+            let drawn_at = frame.decoded_at + Duration::from_millis(15);
+            presenter.present(&mut frame);
+            match ui.0.lock().unwrap().pop() {
+                Some(None) => {
+                    presentation.pictures.next_for_display(|| true);
+                    presentation.pictures.take_native(drawn_at).unwrap();
+                }
+                Some(Some(delay)) => {
+                    assert_eq!(delay, HOLD_AT_MOST);
+                    assert!(presentation.gpu_waiting(), "the redraw will draw it");
+                    return;
+                }
+                None => panic!("picture {number} was not scheduled"),
+            }
+        }
+        panic!("no picture was held");
     }
 
     #[test]

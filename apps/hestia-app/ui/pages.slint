@@ -1597,6 +1597,8 @@ export component SettingsPage inherits Page {
     // The PyroWave decoder renders planar frames, including on Android.
     property <bool> mediacodec: root.android && root.hardware-decoding && root.codec != 4;
     property <bool> direct-frame-pacing: root.mediacodec && root.direct-video;
+    // Only pictures that stay on the GPU are paced in the window.
+    property <bool> window-pacing: root.gpu-video && (!root.android || root.hardware-decoding);
     property <bool> gpu-conversion: !root.android || (root.hardware-decoding && root.codec == 4);
     // 0 landscape, 1 portrait, 2 follow the device
     in-out property <int> orientation;
@@ -2184,8 +2186,8 @@ export component SettingsPage inherits Page {
                         }
                         ChoiceRow {
                             label: "Video frame pacing";
-                            hint: !root.android ? (root.frame-pacing == 2 ? "Shows frames that arrive together one refresh apart instead of dropping one (up to one refresh more latency)" : "Shows the newest frame at each refresh")
-                                : !root.direct-frame-pacing ? (root.frame-pacing == 2 ? "Shows frames that arrive together one refresh apart instead of dropping one (up to one refresh more latency)" : "Uses Direct video with hardware decoding on a supported codec")
+                            hint: !root.android ? (root.frame-pacing == 2 && root.window-pacing ? "Shows frames that arrive together one refresh apart instead of dropping one (up to one refresh more latency)" : root.frame-pacing == 1 && root.window-pacing ? "Shows late frames instead of dropping them (up to one refresh more latency), then skips a frame to remove that latency once it is no longer needed" : "Shows the newest frame at each refresh")
+                                : !root.direct-frame-pacing ? (root.frame-pacing == 2 && root.window-pacing ? "Shows frames that arrive together one refresh apart instead of dropping one (up to one refresh more latency)" : root.frame-pacing == 1 && root.window-pacing ? "Shows late frames instead of dropping them (up to one refresh more latency), then skips a frame to remove that latency once it is no longer needed" : "Uses Direct video with hardware decoding on a supported codec")
                                 : root.frame-pacing == 1 ? "Times output to the display refresh"
                                 : root.frame-pacing == 2 ? "Times output to the display refresh and shows frames that arrive together one refresh apart (up to one refresh more latency)"
                                 : "Releases frames as soon as they are decoded";
