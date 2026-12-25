@@ -6,6 +6,7 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -921,6 +922,87 @@ public final class HestiaHelper {
         return display.isMinimalPostProcessingSupported() ? "supported" : "not supported";
     }
 
+    /** The display changed during a stream; see {@link #displayRates}. */
+    static native void nativeDisplayRates(int stream, float[] rates);
+    private static DisplayManager.DisplayListener displayListener;
+    private static DisplayManager displayManager;
+    private static int displayStream;
+
+    /**
+     * Reports the display's rates now and at each change, until switched off
+     * for the same stream. A new stream's watch replaces an older one, whose
+     * late "off" then does nothing.
+     */
+    public static void watchDisplay(final Activity activity, final int stream, final boolean on) {
+        activity.runOnUiThread(() -> {
+            if (displayListener != null && (on || displayStream == stream)) {
+                displayManager.unregisterDisplayListener(displayListener);
+                displayListener = null;
+            }
+            if (!on) {
+                return;
+            }
+            displayStream = stream;
+            displayManager = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
+            displayListener = new DisplayManager.DisplayListener() {
+                private void changed() {
+                    if (displayListener == this) {
+                        nativeDisplayRates(stream, displayRates(activity));
+                    }
+                }
+                @Override
+                public void onDisplayAdded(int id) { changed(); }
+                @Override
+                public void onDisplayChanged(int id) { changed(); }
+                @Override
+                public void onDisplayRemoved(int id) { changed(); }
+            };
+            displayManager.registerDisplayListener(displayListener, new Handler(Looper.getMainLooper()));
+            // After registering, so that no change is missed. Android 16 tells
+            // this kind of listener about refresh rates only once the app has
+            // called Display.getRefreshRate, which this does.
+            nativeDisplayRates(stream, displayRates(activity));
+        });
+    }
+
+    /**
+     * The rate given to Surface.setFrameRate (0: not called, -1: refused),
+     * the active mode's width, height and refresh rate, the refresh rate for
+     * this app, then width, height and refresh rate of every mode; null
+     * when Android can't tell.
+     */
+    public static float[] displayRates(Activity activity) {
+        try {
+            Display display = Build.VERSION.SDK_INT >= 30
+                    ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
+            if (display == null) {
+                return null;
+            }
+            Display.Mode mode = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            float[] rates = new float[5 + 3 * modes.length];
+            rates[0] = sAskedFrameRate;
+            rates[1] = mode.getPhysicalWidth();
+            rates[2] = mode.getPhysicalHeight();
+            rates[3] = mode.getRefreshRate();
+            rates[4] = display.getRefreshRate();
+            for (int i = 0; i < modes.length; i++) {
+                rates[5 + 3 * i] = modes[i].getPhysicalWidth();
+                rates[6 + 3 * i] = modes[i].getPhysicalHeight();
+                rates[7 + 3 * i] = modes[i].getRefreshRate();
+            }
+            return rates;
+        } catch (RuntimeException e) {
+            // getMode throws while a display that is being replaced has no
+            // modes. This is only for the report and must not end the stream.
+            Log.w("hestia", "display rates: " + e);
+            return null;
+        }
+    }
+
+    /** See {@link #displayRates}. */
+    private static volatile float sAskedFrameRate;
+
     private static VideoView sVideoView;
 
     /**
@@ -941,6 +1023,7 @@ public final class HestiaHelper {
                 }
                 sVideoView = null;
             }
+            sAskedFrameRate = 0;
             if (!on) {
                 return;
             }
@@ -1067,8 +1150,10 @@ public final class HestiaHelper {
             if (Build.VERSION.SDK_INT >= 30 && fps > 0) {
                 try {
                     surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                    sAskedFrameRate = fps;
                 } catch (IllegalArgumentException | IllegalStateException ignored) {
                     // Refresh matching is a hint; the stream works without it.
+                    sAskedFrameRate = -1;
                 }
             }
             nativeVideoSurface(surface);

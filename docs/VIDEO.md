@@ -527,6 +527,31 @@ The report's video sections, from the network to the screen:
   later refresh* and *pictures dropped to catch up* are the pacing's own
   decisions; the latter includes the pictures Balanced replaced in a burst or
   because the stream is faster than the display.
+* **Display refresh** (Android, in every pacing mode): which rate the display
+  really ran at.
+  * *Panel and app* is the short answer. The panel's rate is that of its active
+    mode (`Display.getMode()`). The app's is `Display.getRefreshRate()`, the
+    rate of the vsync callbacks Android gives it. From Android 12 the two can
+    differ: *DIFFERENT: the panel runs at 120 Hz, the app gets only every 2nd
+    refresh (60 Hz)*. Up to Android 11 they are the same. The rate the pacing
+    measured from those callbacks (*display refresh seen by pacing*) is compared
+    as well. *Prefer lowest latency* and streams without direct video don't
+    measure one, and the line says so. The pacing's rate is the one it had most
+    often. It counts only while pictures are shown, and not within about a
+    second of a change, when the two sides can be a moment apart. The line is
+    about the rates the display had longest, counted once a second, because the
+    touch that ends a stream can change them. Rates within 3 % count as the
+    same, so 59.94 and 60 Hz do.
+  * *At the start* is from before direct video asks for a rate, *at the end*
+    from just before the stream stops. Changes in between are in the report's
+    events with their time, the first 100 of them.
+  * *Rate asked for* is the stream's frame rate, given to
+    `Surface.setFrameRate` (direct video on Android 11+). It is a hint: Android
+    may keep another rate. *Rates the panel has* lists those at the active size,
+    and a faster one if another size has it.
+  * It doesn't show when a picture was on screen: the *Direct video* and *Frame
+    rhythm* lines do. On a panel with a variable refresh rate the mode's rate is
+    the highest.
 * **Settings**: whether hardware decoding and the GPU path were on, and the
   frame pacing (on Android only where it takes effect).
 

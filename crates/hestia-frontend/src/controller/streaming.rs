@@ -89,6 +89,9 @@ pub(super) struct ActiveStream {
     pub(super) microphone: StreamMicrophone,
     /// Bluetooth, Wi-Fi and the audio route while the stream runs.
     radio: Arc<Mutex<RadioWatch>>,
+    /// The display's refresh rate while the stream runs.
+    #[cfg(target_os = "android")]
+    display: platform::DisplayWatch,
     hdr: Arc<Mutex<HdrStatus>>,
     /// The host's notices from preparing the session, shown with the
     /// stream's own notice once the picture is up.
@@ -553,6 +556,8 @@ struct Listener {
     /// The audio playback path's counters (its output, for the radio watch).
     audio: Arc<hestia_media::AudioStats>,
     radio: Arc<Mutex<RadioWatch>>,
+    #[cfg(target_os = "android")]
+    display: Arc<platform::DisplayRates>,
     hdr: Arc<Mutex<HdrStatus>>,
     /// The stream's cursor overlay state (cursor mode): local absolute input
     /// positions it, host states are the fallback, and the Stats tick hides
@@ -596,6 +601,18 @@ impl Listener {
         for change in changes {
             info!("during the stream: {change}");
             r.event(change);
+        }
+    }
+
+    /// Once a second: new display refresh rates go to the report's events.
+    #[cfg(target_os = "android")]
+    fn watch_display(&self) {
+        let changes = self.display.lock().tick(self.decode.take_display_refresh());
+        if !changes.is_empty() {
+            let mut r = report::lock(&self.report);
+            for (at, change) in changes {
+                r.event_at(at, change);
+            }
         }
     }
 
@@ -823,6 +840,8 @@ impl SessionListener for Listener {
                     self.request_provenance(stats.rtt_ms);
                 }
                 self.watch_radio();
+                #[cfg(target_os = "android")]
+                self.watch_display();
                 self.watch_ten_bit();
                 if let Some((sample, verdict)) = self.sample(stats) {
                     // Frames arrive, none decode: say so on the picture even
@@ -1086,6 +1105,10 @@ impl Controller {
             )
         };
         let cursor = Arc::new(CursorShared::default());
+        // Before direct video asks for the stream's rate, so that a switch to
+        // it shows. Dropped with the stream, or here when the start fails.
+        #[cfg(target_os = "android")]
+        let display = platform::DisplayWatch::start(generation);
         let listener = Arc::new(Listener {
             controller: self.clone(),
             launch_seq: launch.seq,
@@ -1112,6 +1135,8 @@ impl Controller {
             undecoded_secs: AtomicU32::new(0),
             audio: audio.clone(),
             radio: radio.clone(),
+            #[cfg(target_os = "android")]
+            display: display.rates(),
             hdr: hdr.clone(),
             cursor: cursor.clone(),
         });
@@ -1276,6 +1301,8 @@ impl Controller {
             audio,
             microphone: StreamMicrophone::new(microphone),
             radio,
+            #[cfg(target_os = "android")]
+            display,
             hdr,
             host_notices: launched
                 .prepared
@@ -1497,8 +1524,12 @@ impl Controller {
                 radio,
                 input,
                 cursor,
+                #[cfg(target_os = "android")]
+                display,
                 ..
             } = active;
+            #[cfg(target_os = "android")]
+            let display = display.finish();
             drop(microphone);
             let totals = session.stop_with_stats();
             let radio = std::mem::take(&mut *radio.lock().unwrap_or_else(|p| p.into_inner()));
@@ -1717,6 +1748,13 @@ impl Controller {
                             "display refresh seen by pacing",
                             format!("{:.1} Hz", 1e9 / refresh_ns as f64),
                         );
+                    }
+                    let mut display = display.lock();
+                    for (key, value) in display.report(decode.take_display_refresh()) {
+                        r.field("Display refresh", key, value);
+                    }
+                    for (at, change) in display.take_events() {
+                        r.event_at(at, change);
                     }
                 }
                 // Pictures the window's GPU renderer drew itself (Android

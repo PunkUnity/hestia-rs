@@ -334,6 +334,11 @@ fn load_helper(
             sig: "(Landroid/view/Surface;)V".into(),
             fn_ptr: native_video_surface as *mut std::ffi::c_void,
         },
+        jni::NativeMethod {
+            name: "nativeDisplayRates".into(),
+            sig: "(I[F)V".into(),
+            fn_ptr: super::display_rate::native_display_rates as *mut std::ffi::c_void,
+        },
     ];
     env.register_native_methods(&class, &methods)?;
     log::info!("Android helper loaded");

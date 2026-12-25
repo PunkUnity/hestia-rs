@@ -981,7 +981,7 @@ impl Running {
         {
             learn_renders(self.direct_measurement.as_ref(), schedule, vsync, period);
             if let Some(stats) = stats {
-                stats.display_refresh_ns.store(period as u64, Ordering::Relaxed);
+                stats.saw_display_refresh(period as u64);
             }
             if schedule.room(now, vsync, period, self.queue_limit_ns) == 0 {
                 return Ok(None);
@@ -1195,7 +1195,7 @@ impl Running {
             learn_renders(self.direct_measurement.as_ref(), schedule, vsync, period);
             let release = schedule.next(now, vsync, period);
             if let Some(stats) = stats {
-                stats.display_refresh_ns.store(period as u64, Ordering::Relaxed);
+                stats.saw_display_refresh(period as u64);
                 let later = release.is_some_and(|release| release.later);
                 stats.paced_later.fetch_add(u64::from(later), Ordering::Relaxed);
                 let replaces = release.is_some_and(|release| release.replaces);

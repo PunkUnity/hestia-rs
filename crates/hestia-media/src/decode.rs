@@ -359,6 +359,8 @@ pub struct DecodeStats {
     pub paced_catch_up: AtomicU64,
     /// The display refresh period paced output last saw, nanoseconds.
     pub display_refresh_ns: AtomicU64,
+    /// The same, until [`DecodeStats::take_display_refresh`] takes it.
+    new_display_refresh_ns: AtomicU64,
     /// Pictures decoded but not copied out, because a newer frame was
     /// already waiting (see [`FrameDecoder::set_newer_frame_waiting`]).
     pub copies_skipped: AtomicU64,
@@ -387,6 +389,20 @@ pub struct DecodeStats {
     pub picture_download: LatencyHistogram,
     pub picture_copy: LatencyHistogram,
     pub recovery: RecoveryLatency,
+}
+
+impl DecodeStats {
+    /// Paced output measured the display's refresh period.
+    pub fn saw_display_refresh(&self, period_ns: u64) {
+        self.display_refresh_ns.store(period_ns, Ordering::Relaxed);
+        self.new_display_refresh_ns.store(period_ns, Ordering::Relaxed);
+    }
+
+    /// The refresh period measured since the last call, nanoseconds. 0 when
+    /// none was, as while the picture is hidden.
+    pub fn take_display_refresh(&self) -> u64 {
+        self.new_display_refresh_ns.swap(0, Ordering::Relaxed)
+    }
 }
 
 impl DecodeStats {
@@ -1192,6 +1208,15 @@ fn decode_loop(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_measured_display_refresh_is_new_once() {
+        let stats = DecodeStats::default();
+        stats.saw_display_refresh(16_666_667);
+        assert_eq!(stats.take_display_refresh(), 16_666_667);
+        assert_eq!(stats.take_display_refresh(), 0);
+        assert_eq!(stats.display_refresh_ns.load(Ordering::Relaxed), 16_666_667);
+    }
 
     #[test]
     fn planes_and_rgba_are_cpu_copies_and_direct_video_stays_on_the_gpu() {

@@ -468,6 +468,13 @@ impl StreamReport {
         self.events.push((self.started_at.elapsed(), text.into()));
     }
 
+    /// An event that happened earlier: it goes where its time belongs.
+    pub fn event_at(&mut self, at: Instant, text: impl Into<String>) {
+        let at = at.saturating_duration_since(self.started_at);
+        let index = self.events.partition_point(|(other, _)| *other <= at);
+        self.events.insert(index, (at, text.into()));
+    }
+
     pub fn first_frame(&mut self) {
         if self.first_frame.is_none() {
             let at = self.started_at.elapsed();
@@ -895,6 +902,20 @@ mod tests {
         }
         assert!(!text.contains("ignored"));
         assert!(r.summary_lines()[0].starts_with("Result: the app was closed"));
+    }
+
+    #[test]
+    fn a_late_event_goes_where_its_time_belongs() {
+        let mut r = StreamReport::new("x", 0);
+        let start = r.started_at;
+        for (ms, text) in [(3000, "third"), (1000, "first"), (2000, "second")] {
+            r.event_at(start + Duration::from_millis(ms), text);
+        }
+        let text = r.render_with_logs(&[]);
+        assert!(
+            text.contains("+0:01.000 first\n  +0:02.000 second\n  +0:03.000 third\n"),
+            "{text}"
+        );
     }
 
     #[test]

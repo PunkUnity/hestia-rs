@@ -11,6 +11,8 @@ pub(crate) mod controller_diagnostics;
 #[cfg(any(target_os = "android", test))]
 mod controller_tester;
 mod display;
+#[cfg(any(target_os = "android", test))]
+mod display_rate;
 mod gamepads;
 mod input;
 mod keyboard;
@@ -42,6 +44,8 @@ pub(crate) use android::hdr_display_peak_nits;
 pub(crate) use android::{microphone_allowed, request_microphone};
 pub use display::{device_summary, hold_bandwidth_test_wifi, native_display, set_direct_video, set_stream_mode};
 pub(crate) use display::{display_hint_source, minimal_processing_support, set_direct_video_scale};
+#[cfg(target_os = "android")]
+pub(crate) use display_rate::{DisplayRates, DisplayWatch};
 #[cfg(test)]
 pub(crate) use gamepads::TEST_STREAMS;
 pub use gamepads::controller_deadzones;
