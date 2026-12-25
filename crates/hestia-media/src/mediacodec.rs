@@ -1072,8 +1072,8 @@ impl Running {
             return Ok(None);
         };
         let mut last = None;
-        while let Some((buffer, _)) = ready.pop_front() {
-            if let Err(e) = self.release_direct(buffer, visible, slot) {
+        while let Some((buffer, timing)) = ready.pop_front() {
+            if let Err(e) = self.release_direct(buffer, timing.host_time, visible, slot) {
                 for (buffer, _) in ready {
                     let _ = self.codec.release_output_buffer(buffer, false);
                 }
@@ -1191,7 +1191,7 @@ impl Running {
         let release = if visible {
             let target_ns = slot.map_or_else(monotonic_ns, |slot| slot.timestamp_ns);
             if let Some(measurement) = &self.direct_measurement {
-                measurement.expect_callback(pts, target_ns);
+                measurement.expect_callback(pts, target_ns, timing.host_time);
             }
             self.codec.release_output_buffer_at_time(buffer, target_ns)
         } else {
@@ -1231,7 +1231,13 @@ impl Running {
 
     /// Releases a Direct picture: to the display at `slot` (or now when
     /// unpaced) while visible, otherwise unrendered.
-    fn release_direct(&self, buffer: OutputBuffer<'_>, visible: bool, slot: Option<DisplaySlot>) -> Result<(), String> {
+    fn release_direct(
+        &self,
+        buffer: OutputBuffer<'_>,
+        host_time: Option<u32>,
+        visible: bool,
+        slot: Option<DisplaySlot>,
+    ) -> Result<(), String> {
         let pts = buffer.info().presentation_time_us();
         // Visible buffers need a timestamp on the display clock. Use the
         // scheduled slot when paced, or the current time for immediate
@@ -1239,7 +1245,7 @@ impl Running {
         let release = if visible {
             let target_ns = slot.map_or_else(monotonic_ns, |slot| slot.timestamp_ns);
             if let Some(measurement) = &self.direct_measurement {
-                measurement.expect_callback(pts, target_ns);
+                measurement.expect_callback(pts, target_ns, host_time);
             }
             self.codec.release_output_buffer_at_time(buffer, target_ns)
         } else {

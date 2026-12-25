@@ -448,6 +448,38 @@ The report's video sections, from the network to the screen:
   Pictures on the HDR surface have no feedback and are named separately.
   *Refreshes between new pictures, estimated from timing* leaves out pictures
   without a constant rate, and says so when there were any.
+* **Frame rhythm**: where motion becomes uneven. The host puts a time on each
+  picture (the RTP timestamp, 90 kHz). For each picture and the one before it,
+  the report compares the gap between the host's times with the gap between
+  the same two pictures when they arrived (first packet), were decoded and
+  were shown. Only gaps are compared, so the clocks need not agree.
+  * *Uneven motion* is the short answer: *already in the host's times*, *added
+    after the host's times* (and at which of those stages it can be seen), both,
+    *little*, or *cannot tell* with the reason. More than one uneven gap in a
+    hundred counts.
+  * *Host's frame times* counts gaps that differ from the gap before by more
+    than half a frame (8.5 ms at 60 fps). A game that runs below the stream's
+    rate, or a desktop that only changes now and then, has many.
+  * *As pictures arrive* / *as they are decoded* / *as they are shown* count
+    gaps that are more than half a frame off the host's, and say by how much
+    (p50/p95/p99). One late picture makes two: a long gap and a short one. A
+    display that isn't at a multiple of the stream's rate is off by up to one
+    of its refreshes. That can stay under the limit and show only in the
+    percentiles: 40 fps on a 60 Hz display is always off by 8.3 ms.
+  * Pictures the pacing skipped or the network lost are no error by themselves:
+    the next one shown is compared with the last one shown, by both clocks.
+    They still make motion coarser, so *uneven motion* adds how many of the
+    pictures that arrived have no time on screen, when that is more than one
+    in a hundred. Pictures the host repeated are passed over, and so are gaps
+    over 250 ms (pauses, restarts).
+  * **The host's times are not the game's.** Hermes takes them at capture, and
+    0.8.1 and older move one within a quarter of a frame of a steady beat onto
+    that beat. An even host line doesn't prove that the game was even.
+  * The shown times come from the compositor (Wayland, not for pictures on the
+    HDR surface) or, on Android 13+, from direct video's render callbacks.
+    Without them the line stops at the decoder and says so. *Cannot tell*
+    about the host means its times stand still, run backwards or don't run at
+    90 kHz, as with hosts that don't send any.
 * **Direct video** (Android): releases to the surface and the system's
   render callbacks (Android 13+). *Visible buffer release to render (system
   clock)* is the time from a picture's release to the refresh that showed

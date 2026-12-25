@@ -97,6 +97,7 @@ struct Watched {
     stream: Arc<Presentation>,
     received_at: Instant,
     drawn_at: Instant,
+    host_time: Option<u32>,
     sole_output_at_commit: Option<u64>,
 }
 
@@ -194,7 +195,13 @@ impl WindowSurface {
 
     /// Ask when the window's next commit, which carries the picture drawn at
     /// `drawn_at`, reaches the screen (nothing without presentation times).
-    pub(crate) fn watch_next_commit(&mut self, stream: Arc<Presentation>, received_at: Instant, drawn_at: Instant) {
+    pub(crate) fn watch_next_commit(
+        &mut self,
+        stream: Arc<Presentation>,
+        received_at: Instant,
+        drawn_at: Instant,
+        host_time: Option<u32>,
+    ) {
         if let Some(presentation) = &self.state.presentation {
             presentation.feedback(
                 &self.surface,
@@ -203,6 +210,7 @@ impl WindowSurface {
                     stream,
                     received_at,
                     drawn_at,
+                    host_time,
                     sole_output_at_commit: self.state.sole_output_revision(),
                 },
             );
@@ -360,6 +368,7 @@ impl Dispatch<WpPresentationFeedback, Watched> for State {
                 glass.record_presented(
                     watched.received_at,
                     watched.drawn_at,
+                    watched.host_time,
                     OnScreen {
                         at: on_glass,
                         zero_copy: kind.contains(Kind::ZeroCopy),
@@ -597,7 +606,7 @@ mod tests {
             if let (true, Some(index)) = (window.frame_done && sent < 120, free) {
                 let drawn_at = Instant::now();
                 surface.frame(&handle, ());
-                glass.watch_next_commit(stream.clone(), drawn_at - Duration::from_millis(5), drawn_at);
+                glass.watch_next_commit(stream.clone(), drawn_at - Duration::from_millis(5), drawn_at, None);
                 surface.attach(Some(&buffers[index]), 0, 0);
                 surface.damage_buffer(0, 0, width as i32, height as i32);
                 surface.commit();

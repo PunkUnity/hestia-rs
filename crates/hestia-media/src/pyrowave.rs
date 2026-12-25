@@ -914,6 +914,7 @@ mod tests {
                 idr_requested_at: None,
                 loss_detected_at: None,
                 host_latency: None,
+                host_time: None,
             };
             let mut out = DecodedFrame::default();
             status.ready();
@@ -950,6 +951,7 @@ mod tests {
             idr_requested_at: None,
             loss_detected_at: None,
             host_latency: None,
+            host_time: None,
         }
     }
 

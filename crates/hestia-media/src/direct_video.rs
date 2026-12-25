@@ -138,10 +138,10 @@ impl Measurement {
     }
 
     /// `target_ns` is the system time the picture is released for, 0 for none.
-    pub(crate) fn expect_callback(&self, pts: i64, target_ns: i64) {
+    pub(crate) fn expect_callback(&self, pts: i64, target_ns: i64, host_time: Option<u32>) {
         self.stats
             .direct_video
-            .expect_callback(self.id, pts, Instant::now(), target_ns);
+            .expect_callback(self.id, pts, Instant::now(), target_ns, host_time);
     }
 
     pub(crate) fn release_result(&self, pts: i64, visible: bool, ok: bool) {

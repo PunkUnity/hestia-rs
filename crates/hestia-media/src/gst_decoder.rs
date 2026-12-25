@@ -474,6 +474,7 @@ mod tests {
                 idr_requested_at: None,
                 loss_detected_at: None,
                 host_latency: None,
+                host_time: None,
             };
             let result = decoder.decode(&frame, &mut DecodedFrame::default());
             assert!(decoder.resumes_at_keyframe());
@@ -563,6 +564,7 @@ mod tests {
             idr_requested_at: None,
             loss_detected_at: None,
             host_latency: None,
+            host_time: None,
         };
         let mut out = DecodedFrame::default();
         assert!(decoder.decode(&frame, &mut out).unwrap());

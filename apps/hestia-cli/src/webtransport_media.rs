@@ -536,6 +536,7 @@ async fn receive(
                         idr_requested_at: None,
                         loss_detected_at: None,
                         host_latency: None,
+                        host_time: None,
                     };
                     // This path spaces its requests evenly, whatever the cause.
                     if let SubmitResult::NeedKeyframe(_) = lock(video).submit(Route::WebTransport, frame) {
@@ -639,6 +640,7 @@ mod tests {
                 idr_requested_at: None,
                 loss_detected_at: None,
                 host_latency: None,
+                host_time: None,
             },
         );
         submit_audio(audio, &playback.video, Route::GameStream, &[1]);
@@ -940,6 +942,7 @@ mod tests {
                     idr_requested_at: None,
                     loss_detected_at: None,
                     host_latency: None,
+                    host_time: None,
                 }
             });
             in_flight.push_back((opus, picture));
@@ -1044,6 +1047,7 @@ mod tests {
                 idr_requested_at: None,
                 loss_detected_at: None,
                 host_latency: None,
+                host_time: None,
             });
             self.keyframe |= matches!(result, SubmitResult::NeedKeyframe(_));
             self.audio.submit(&number.to_be_bytes());

@@ -119,6 +119,9 @@ pub struct EncodedFrame {
     pub loss_detected_at: Option<Instant>,
     /// Host-side capture→send latency, when the host reports it.
     pub host_latency: Option<Duration>,
+    /// The host's time for this picture: the RTP timestamp, on a 90 kHz clock
+    /// that wraps. `None` when the host repeated the picture before it.
+    pub host_time: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -71,6 +71,7 @@ mod pyrowave;
 mod pyrowave_dmabuf;
 #[cfg(target_os = "linux")]
 mod pyrowave_readback;
+pub mod rhythm;
 #[cfg(feature = "openh264")]
 pub mod software_h264;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]

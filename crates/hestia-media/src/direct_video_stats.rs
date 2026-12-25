@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use log::warn;
 
 use crate::decode::LatencyHistogram;
+use crate::rhythm::GapStats;
 
 const MAX_PENDING: usize = 1024;
 const CALLBACK_GRACE: Duration = Duration::from_secs(5);
@@ -29,10 +30,16 @@ struct Pending {
     /// The system time (CLOCK_MONOTONIC, ns) the picture was released for,
     /// 0 when the release named none.
     target_ns: i64,
+    /// See `EncodedFrame::host_time`.
+    host_time: Option<u32>,
 }
 
 #[derive(Debug, Default)]
-pub struct DirectVideoStats(Mutex<State>);
+pub struct DirectVideoStats {
+    state: Mutex<State>,
+    /// The gaps between rendered pictures against the host's.
+    pub rendered: GapStats,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirectVideoCounts {
@@ -65,6 +72,8 @@ struct State {
     longest_visible_release_interval: Duration,
     visible_release_intervals_over_100ms: u64,
     last_render_ns: Option<i64>,
+    /// The host's time and the render time of the last new picture.
+    last_new: Option<(u32, i64)>,
     intervals: LatencyHistogram,
     interval_count: u64,
     uneven: u64,
@@ -85,6 +94,7 @@ impl State {
 
     fn reset_render(&mut self, now: Instant) {
         self.last_render_ns = None;
+        self.last_new = None;
         self.expire(now);
         self.retired += self.pending.len() as u64;
         self.pending.clear();
@@ -111,7 +121,7 @@ impl State {
 
 impl DirectVideoStats {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn begin_codec(&self, id: usize, fps: u32, now: Instant) {
@@ -179,7 +189,7 @@ impl DirectVideoStats {
 
     /// Called before release: a callback can race the successful return.
     /// `target_ns` is the system time the picture is released for, 0 for none.
-    pub(crate) fn expect_callback(&self, id: usize, pts: i64, now: Instant, target_ns: i64) {
+    pub(crate) fn expect_callback(&self, id: usize, pts: i64, now: Instant, target_ns: i64, host_time: Option<u32>) {
         let mut s = self.lock();
         if s.codec != Some(id) || !s.callbacks {
             return;
@@ -193,6 +203,7 @@ impl DirectVideoStats {
             pts,
             released_at: now,
             target_ns,
+            host_time,
         });
     }
 
@@ -290,6 +301,12 @@ impl DirectVideoStats {
             s.worst = s.worst.max(interval);
         }
         s.last_render_ns = Some(render_ns);
+        if let Some(host_time) = pending.host_time
+            && let Some((then, then_ns)) = s.last_new.replace((host_time, render_ns))
+        {
+            let between = Duration::from_nanos((render_ns - then_ns) as u64);
+            self.rendered.record_gap(then, host_time, between);
+        }
     }
 
     /// Snapshot decoder outputs, releases, and explicit discards together.
@@ -388,7 +405,7 @@ mod tests {
         stats.enable_callbacks(1);
         for (pts, elapsed_ms) in [(1, 0), (2, 17), (3, 1017)] {
             let now = start + Duration::from_millis(elapsed_ms);
-            stats.expect_callback(1, pts, now, 0);
+            stats.expect_callback(1, pts, now, 0, None);
             stats.release_result(1, pts, true, true, now);
             stats.callback(1, pts, pts * 16_666_667, now);
         }
@@ -426,10 +443,10 @@ mod tests {
         stats.begin_codec(1, 60, now);
         stats.enable_callbacks(1);
         for pts in 0..3 {
-            stats.expect_callback(1, pts, now, 0);
+            stats.expect_callback(1, pts, now, 0, None);
             stats.release_result(1, pts, true, true, now);
         }
-        stats.expect_callback(1, 4, now, 0);
+        stats.expect_callback(1, 4, now, 0, None);
         stats.release_result(1, 4, true, false, now);
         stats.release_result(1, 5, false, true, now);
         assert_eq!(stats.counts().discarded, 0);
@@ -462,6 +479,29 @@ mod tests {
     }
 
     #[test]
+    fn rendered_gaps_are_compared_with_the_hosts_for_the_same_pair() {
+        let stats = DirectVideoStats::default();
+        let now = Instant::now();
+        stats.begin_codec(1, 60, now);
+        stats.enable_callbacks(1);
+        let render = |pts: i64, host_time: Option<u32>, render_ms: i64| {
+            stats.expect_callback(1, pts, now, 0, host_time);
+            stats.callback(1, pts, (1_000 + render_ms) * 1_000_000, now);
+        };
+        render(1, Some(u32::MAX - 899), 0);
+        // Picture 2 was discarded; 3 is a repeat; 4 comes 40 ms after 1.
+        render(3, None, 20);
+        render(4, Some(2_700), 40);
+        assert_eq!(stats.rendered.over(Duration::from_millis(1)), (0, 1));
+        render(5, Some(4_140), 90);
+        assert_eq!(stats.rendered.over(Duration::from_millis(1)), (1, 2));
+        // A new surface starts over.
+        stats.surface_changed(1, now);
+        render(6, Some(5_580), 500);
+        assert_eq!(stats.rendered.over(Duration::from_millis(1)), (1, 2));
+    }
+
+    #[test]
     fn output_stall_and_tail_are_measured_without_callbacks() {
         let stats = DirectVideoStats::default();
         let now = Instant::now();
@@ -484,13 +524,13 @@ mod tests {
         let now = Instant::now();
         stats.begin_codec(1, 60, now);
         stats.enable_callbacks(1);
-        stats.expect_callback(1, 7, now, 0);
+        stats.expect_callback(1, 7, now, 0, None);
         stats.output(1, now);
         stats.surface_changed(1, now + Duration::from_secs(1));
         stats.callback(1, 7, 100, now);
         stats.begin_codec(2, 60, now);
         stats.enable_callbacks(2);
-        stats.expect_callback(2, 7, now, 0);
+        stats.expect_callback(2, 7, now, 0, None);
         stats.callback(1, 7, 200, now);
         stats.callback(2, 7, 300, now);
         let s = stats.lock();
@@ -505,13 +545,13 @@ mod tests {
         stats.begin_codec(1, 120, now);
         stats.enable_callbacks(1);
         for pts in 0..=65_536 {
-            stats.expect_callback(1, pts, now, 0);
+            stats.expect_callback(1, pts, now, 0, None);
             stats.callback(1, pts, 1_000_000_000 + pts * 8_333_333, now);
         }
-        stats.expect_callback(1, 65_537, now, 0);
+        stats.expect_callback(1, 65_537, now, 0, None);
         stats.callback(1, 65_537, 3_000_000_000 + 65_536 * 8_333_333, now);
         for pts in 100_000..100_000 + MAX_PENDING as i64 + 1 {
-            stats.expect_callback(1, pts, now, 0);
+            stats.expect_callback(1, pts, now, 0, None);
         }
         assert!(
             stats
@@ -531,16 +571,16 @@ mod tests {
         stats.begin_codec(1, 60, now);
         stats.enable_callbacks(1);
         // Released for 5 s on the system clock, rendered 21 ms later.
-        stats.expect_callback(1, 1, now, 5_000_000_000);
+        stats.expect_callback(1, 1, now, 5_000_000_000, None);
         stats.callback(1, 1, 5_021_000_000, now + Duration::from_millis(25));
         // A codec whose render times are on another clock is not a sample.
-        stats.expect_callback(1, 2, now, 5_016_000_000);
+        stats.expect_callback(1, 2, now, 5_016_000_000, None);
         stats.callback(1, 2, 90_000_000_000, now + Duration::from_millis(25));
         // Nor is a render before the time it was released for.
-        stats.expect_callback(1, 3, now, 5_032_000_000);
+        stats.expect_callback(1, 3, now, 5_032_000_000, None);
         stats.callback(1, 3, 5_000_000_000, now + Duration::from_millis(25));
         // A release that named no time gives no sample.
-        stats.expect_callback(1, 4, now, 0);
+        stats.expect_callback(1, 4, now, 0, None);
         stats.callback(1, 4, 5_050_000_000, now + Duration::from_millis(25));
         let s = stats.lock();
         assert_eq!(

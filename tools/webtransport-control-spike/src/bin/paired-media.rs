@@ -419,6 +419,7 @@ impl Mirror {
                                 idr_requested_at: None,
                                 loss_detected_at: None,
                                 host_latency: None,
+                                host_time: None,
                             };
                             let result = if let Some(playback) = &self.playback {
                                 playback.video(Route::WebTransport, frame)

@@ -60,6 +60,7 @@ fn frame(n: u32, data: Vec<u8>, keyframe: bool) -> EncodedFrame {
         idr_requested_at: None,
         loss_detected_at: None,
         host_latency: None,
+        host_time: None,
     }
 }
 

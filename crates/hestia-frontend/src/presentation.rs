@@ -17,6 +17,7 @@ use std::time::Instant;
 use hestia_core::FramePacing;
 use hestia_media::native_picture::{GpuOutput, GpuRendererStatus};
 use hestia_media::picture_mailbox::{DisplayUpdate, HOLD_AT_MOST, PictureKind, PictureMailbox, PictureUpdate};
+use hestia_media::rhythm::{GapStats, LastPicture};
 use hestia_media::{DecodedFrame, FramePresenter, LatencyHistogram, RecoveryLatency};
 
 use crate::ui::{UiHandle, View};
@@ -145,7 +146,16 @@ pub struct GlassStats {
     /// The same, estimated from the time between pictures and the reported
     /// refresh interval, for compositors without a refresh counter (KWin).
     pub refreshes_between_estimated: [AtomicU64; 3],
-    previous: Mutex<Option<OnScreen>>,
+    /// The gaps between new pictures on screen against the host's.
+    pub rhythm: GapStats,
+    previous: Mutex<PreviousOnScreen>,
+}
+
+#[derive(Default)]
+struct PreviousOnScreen {
+    frame: Option<OnScreen>,
+    /// The last one the host didn't only repeat.
+    new: LastPicture,
 }
 
 /// Identifies the output for comparing consecutive presentation feedback.
@@ -180,15 +190,20 @@ fn refresh_slot(refreshes: u64) -> usize {
 }
 
 impl GlassStats {
-    /// A frame with a new picture reached the screen.
-    pub fn record_presented(&self, received_at: Instant, drawn_at: Instant, screen: OnScreen) {
+    /// A frame with a new picture reached the screen. `host_time` is the
+    /// picture's [`DecodedFrame::host_time`].
+    pub fn record_presented(&self, received_at: Instant, drawn_at: Instant, host_time: Option<u32>, screen: OnScreen) {
         let on_glass = screen.at;
         self.presented.fetch_add(1, Ordering::Relaxed);
         self.refresh_ns.store(u64::from(screen.refresh_ns), Ordering::Relaxed);
         if screen.refresh_ns == 0 {
             self.variable_refresh.fetch_add(1, Ordering::Relaxed);
         }
-        let previous = self.previous.lock().unwrap_or_else(|p| p.into_inner()).replace(screen);
+        let previous = {
+            let mut previous = self.previous.lock().unwrap_or_else(|p| p.into_inner());
+            self.rhythm.record(&mut previous.new, host_time, on_glass);
+            previous.frame.replace(screen)
+        };
         if let Some(previous) = previous {
             let between = on_glass.saturating_duration_since(previous.at);
             self.between_pictures.record(between);
@@ -641,8 +656,9 @@ mod tests {
     fn glass_counts_refreshes_on_one_output_by_its_counter() {
         let glass = GlassStats::default();
         let start = Instant::now();
-        let present =
-            |ms, output, sequence| glass.record_presented(start, start, screen(start, ms, output, sequence, 8_333_333));
+        let present = |ms, output, sequence| {
+            glass.record_presented(start, start, None, screen(start, ms, output, sequence, 8_333_333))
+        };
         present(0, Some(1), Some(100));
         present(8, Some(1), Some(101));
         present(25, Some(1), Some(103));
@@ -668,8 +684,9 @@ mod tests {
         let glass = GlassStats::default();
         let start = Instant::now();
         let refresh = 16_666_667;
-        let present =
-            |ms, output, refresh_ns| glass.record_presented(start, start, screen(start, ms, output, None, refresh_ns));
+        let present = |ms, output, refresh_ns| {
+            glass.record_presented(start, start, None, screen(start, ms, output, None, refresh_ns))
+        };
         present(0, Some(1), refresh);
         present(17, Some(1), refresh);
         present(50, Some(1), refresh);
@@ -693,7 +710,7 @@ mod tests {
         let present = |ms, revision| {
             let mut frame = screen(start, ms, None, None, 8_333_333);
             frame.output = Some(PresentationOutput::SoleOutput(revision));
-            glass.record_presented(start, start, frame);
+            glass.record_presented(start, start, None, frame);
         };
         present(0, 1);
         present(8, 1);
@@ -704,12 +721,26 @@ mod tests {
         assert_eq!(counts(&glass.refreshes_between_estimated), [2, 1, 0]);
     }
 
+    #[test]
+    fn glass_compares_a_skipped_pictures_neighbours_with_the_hosts_times() {
+        let glass = GlassStats::default();
+        let start = Instant::now();
+        // 60 fps. Every fourth picture is never drawn, and one is a repeat.
+        for number in (0..200u32).filter(|number| number % 4 != 1) {
+            let host_time = (number != 50).then_some(number * 1500);
+            let ms = u64::from(number) * 50 / 3;
+            glass.record_presented(start, start, host_time, screen(start, ms, Some(1), None, 16_666_667));
+        }
+        assert_eq!(glass.rhythm.over(Duration::from_millis(2)), (0, 148));
+        assert_eq!(glass.presented.load(Ordering::Relaxed), 150);
+    }
+
     /// Shows a picture every 16 ms on one output without a refresh counter.
     fn glass_with_refreshes(refreshes: &[u32]) -> GlassStats {
         let glass = GlassStats::default();
         let start = Instant::now();
         for (n, &refresh_ns) in (0..).zip(refreshes) {
-            glass.record_presented(start, start, screen(start, n * 16, Some(1), None, refresh_ns));
+            glass.record_presented(start, start, None, screen(start, n * 16, Some(1), None, refresh_ns));
         }
         glass
     }
