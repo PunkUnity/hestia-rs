@@ -64,6 +64,9 @@ pub(super) fn begin(title: &str, host_name: &str, device: &DeviceInfo) -> Shared
         ),
     );
     r.field("Client", "display mode hint source", platform::display_hint_source());
+    if let Some(support) = platform::minimal_processing_support() {
+        r.field("Client", "minimal picture processing (asked for)", support);
+    }
     let decoders: Vec<&str> = hestia_media::video_backends()
         .into_iter()
         .filter(|b| b.available)

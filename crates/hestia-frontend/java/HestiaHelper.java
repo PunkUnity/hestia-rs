@@ -848,7 +848,8 @@ public final class HestiaHelper {
     /**
      * Streaming on: the chosen orientation (0 landscape, 1 portrait, either
      * way up; 2 follow the device), system bars hidden until swiped in,
-     * screen kept on, drawing under the display cutout.
+     * screen kept on, drawing under the display cutout, and the display asked
+     * for its game or low latency picture mode.
      */
     public static void setStreamMode(final Activity activity, final boolean on, final int orientation) {
         activity.runOnUiThread(() -> {
@@ -869,12 +870,19 @@ public final class HestiaHelper {
             }
             if (Build.VERSION.SDK_INT >= 28) {
                 WindowManager.LayoutParams attrs = window.getAttributes();
-                attrs.layoutInDisplayCutoutMode = on
-                        ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                        : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    // Not only while streaming: see HestiaActivity.onCreate.
+                    attrs.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                } else {
+                    attrs.layoutInDisplayCutoutMode = on
+                            ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                            : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                }
                 window.setAttributes(attrs);
             }
             if (Build.VERSION.SDK_INT >= 30) {
+                window.setPreferMinimalPostProcessing(on);
                 window.setDecorFitsSystemWindows(!on);
                 WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
@@ -896,6 +904,21 @@ public final class HestiaHelper {
                 window.getDecorView().setSystemUiVisibility(on ? flags : 0);
             }
         });
+    }
+
+    /**
+     * Whether the display says it has a mode with minimal picture processing,
+     * which {@link #setStreamMode} asks for.
+     */
+    public static String minimalProcessingSupport(Activity activity) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return "needs Android 11";
+        }
+        Display display = activity.getDisplay();
+        if (display == null) {
+            return "unknown";
+        }
+        return display.isMinimalPostProcessingSupported() ? "supported" : "not supported";
     }
 
     private static VideoView sVideoView;

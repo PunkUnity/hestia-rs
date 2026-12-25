@@ -41,7 +41,7 @@ pub(crate) use android::hdr_display_peak_nits;
 #[cfg(target_os = "android")]
 pub(crate) use android::{microphone_allowed, request_microphone};
 pub use display::{device_summary, hold_bandwidth_test_wifi, native_display, set_direct_video, set_stream_mode};
-pub(crate) use display::{display_hint_source, set_direct_video_scale};
+pub(crate) use display::{display_hint_source, minimal_processing_support, set_direct_video_scale};
 #[cfg(test)]
 pub(crate) use gamepads::TEST_STREAMS;
 pub use gamepads::controller_deadzones;
