@@ -36,6 +36,8 @@ use hestia_frontend::presentation::{Presentation, TenBitShown};
 #[cfg(target_os = "linux")]
 use hestia_media::native_picture::DmabufPicture;
 use hestia_media::native_picture::NativePicture;
+#[cfg(target_os = "linux")]
+use hestia_media::wayland_colour::{HdrOutput, HdrShown};
 use hestia_media::{DecodedFrame, FrameBuffer};
 use log::{info, warn};
 use slint::{ComponentHandle, GraphicsAPI, RenderingState};
@@ -194,15 +196,17 @@ fn ask_for_hdr_screen(answer: Arc<std::sync::OnceLock<bool>>) {
     let spawned = std::thread::Builder::new()
         .name("hestia-hdr-output".into())
         .spawn(move || {
+            let output = HdrOutput::current();
             let hdr = match hestia_media::wayland_colour::ColourManagement::query() {
                 Ok(colour) => {
-                    let hdr = colour.takes_hdr_video() && colour.outputs.iter().any(|o| o.hdr());
+                    let hdr = output.shows(Ok(&colour)) == Ok(HdrShown::Hdr);
                     info!(
                         "HDR video: {} ({})",
-                        if hdr {
-                            "a screen is in HDR mode: 10-bit video is shown as HDR"
-                        } else {
-                            "no screen is in HDR mode: 10-bit video is tone-mapped to SDR"
+                        match (output, hdr) {
+                            (HdrOutput::Auto, true) => "a screen is in HDR mode: 10-bit video is shown as HDR",
+                            (HdrOutput::Auto, false) => "no screen is in HDR mode: 10-bit video is tone-mapped to SDR",
+                            (_, true) => "10-bit video is shown as HDR",
+                            (_, false) => "10-bit video is tone-mapped to SDR",
                         },
                         colour.summary()
                     );
@@ -237,9 +241,17 @@ impl Renderer {
                 #[cfg(target_os = "linux")]
                 {
                     // Reported only: what an HDR video surface would have.
-                    let found = hestia_frontend::gl_dmabuf::ten_bit_window_configs().unwrap_or_else(|e| e);
-                    info!("HDR video: EGL: {found}");
-                    self.gpu.status.set_ten_bit_window(found);
+                    let found = self
+                        .weak
+                        .upgrade()
+                        .ok_or_else(|| "the window is gone".to_owned())
+                        .and_then(|ui| crate::hdr_layer::window_surface(ui.window()))
+                        .and_then(|_| hestia_frontend::gl_dmabuf::ten_bit_window_configs());
+                    let (Ok(text) | Err(text)) = &found;
+                    info!("HDR video: EGL: {text}");
+                    if !self.hdr.failed {
+                        self.gpu.status.set_ten_bit_window(found);
+                    }
                     // 10-bit (HDR10) pictures, shown tone-mapped to SDR.
                     self.gpu.status.set_ten_bit(pass.draws_ten_bit());
                     // ... and straight from decoders' DMA-BUFs, with no copy.
@@ -364,9 +376,7 @@ impl Renderer {
                             return Some(Ok((size, (HDR_SHOWN, false))));
                         }
                         Err(e) => {
-                            warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
-                            self.hdr.failed = true;
-                            self.hide_hdr();
+                            self.hdr_failed(e);
                         }
                     }
                 }
@@ -491,9 +501,7 @@ impl Renderer {
                     return Some(Ok((size, (HDR_SHOWN, false))));
                 }
                 Err(e) => {
-                    warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
-                    self.hdr.failed = true;
-                    self.hide_hdr();
+                    self.hdr_failed(e);
                 }
             }
         }
@@ -534,6 +542,15 @@ impl Renderer {
         }
     }
 
+    /// Tone-maps from now on, and lets the HDR check and the report say why.
+    #[cfg(target_os = "linux")]
+    fn hdr_failed(&mut self, why: String) {
+        warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {why}");
+        self.hdr.failed = true;
+        self.gpu.status.set_ten_bit_window(Err(why));
+        self.hide_hdr();
+    }
+
     /// The window may have changed with no new picture to show in it.
     #[cfg(target_os = "linux")]
     fn fit_hdr_to_window(&mut self) {
@@ -544,9 +561,7 @@ impl Renderer {
         let size = window.size();
         let scale = VideoScale::from_setting(ui.get_stream_video_scale());
         if let Err(e) = layer.follow_window((size.width, size.height), window.scale_factor(), scale) {
-            warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
-            self.hdr.failed = true;
-            self.hide_hdr();
+            self.hdr_failed(e);
         }
     }
 

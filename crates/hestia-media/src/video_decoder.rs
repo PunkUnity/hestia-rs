@@ -87,6 +87,18 @@ pub fn pyrowave_ten_bit_decoder(
     crate::pyrowave::open_ten_bit(width, height, gpu, strict_gpu_only)
 }
 
+/// Whether [`pyrowave_ten_bit_decoder`]'s decoder opens at this size, whether
+/// or not HDR can be shown.
+#[cfg(target_os = "linux")]
+pub fn check_pyrowave_ten_bit(
+    width: u32,
+    height: u32,
+    gpu: Option<Arc<GpuOutput>>,
+    strict_gpu_only: bool,
+) -> Result<(), String> {
+    crate::pyrowave::check_ten_bit(width, height, gpu, strict_gpu_only)
+}
+
 /// The last HDR launch's answer from [`pyrowave_ten_bit_decoder`], for the
 /// stream report.
 #[cfg(target_os = "linux")]

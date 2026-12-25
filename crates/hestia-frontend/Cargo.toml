@@ -51,6 +51,10 @@ hestia-crypto.workspace = true
 hestia-stream = { workspace = true, features = ["mock-host"] }
 rustls.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# What a compositor may answer, for the HDR check's tests.
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
 [build-dependencies]
 # Compiles java/HestiaHelper.java into a dex for Android builds.
 android-build = "0.1.2"

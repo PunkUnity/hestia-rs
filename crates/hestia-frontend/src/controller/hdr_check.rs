@@ -4,6 +4,24 @@ use hestia_core::StreamSettings;
 use hestia_core::nvhttp::{codecs, serverinfo::ServerInfo};
 use hestia_media::{VideoCodec, VideoFormat};
 
+use crate::presentation::GpuWindow;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::Client;
+
+/// Only Linux asks the device beforehand.
+#[cfg(not(target_os = "linux"))]
+struct Client;
+
+#[cfg(not(target_os = "linux"))]
+impl Client {
+    fn probe(_: &StreamSettings, _: &GpuWindow) -> Self {
+        Self
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HdrCheck {
     Auto,
@@ -24,7 +42,22 @@ impl HdrCheck {
         }
     }
 
-    pub(super) fn check(self, settings: &StreamSettings, info: Result<&ServerInfo, String>) -> Vec<String> {
+    /// Opens decoders on Linux: not on the UI thread.
+    pub(super) fn check(
+        self,
+        settings: &StreamSettings,
+        info: Result<&ServerInfo, String>,
+        window: &GpuWindow,
+    ) -> Vec<String> {
+        self.report(settings, info, Client::probe(settings, window))
+    }
+
+    fn report(
+        self,
+        settings: &StreamSettings,
+        info: Result<&ServerInfo, String>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] client: Client,
+    ) -> Vec<String> {
         let mut lines = vec![format!(
             "Requested: {} at {}x{} @ {} Hz",
             self.label(),
@@ -71,7 +104,13 @@ impl HdrCheck {
             "Display-reported target luminance: {}",
             crate::platform::hdr_display_luminance()
         ));
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "linux")]
+        let device = {
+            lines.extend(client.lines(settings));
+            // No HDR10+ on Linux.
+            Some((client.formats.clone(), Vec::new()))
+        };
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
         let device: Option<(Vec<VideoFormat>, Vec<VideoCodec>)> = {
             lines.push("This device's HDR display and decoder support: unknown.".into());
             None
@@ -91,10 +130,12 @@ impl HdrCheck {
                 let older_host = info.hevc_hdr10plus_status.is_some();
                 let (av1_plus, detail) = host_hdr10plus(info.av1_hdr10plus_status.as_deref(), "AV1", older_host);
                 lines.push(format!("Host AV1 HDR10+: {detail}."));
-                let common = device.as_ref().map(|(formats, device_plus)| {
-                    self.common_format(formats, device_plus, info.codec_mode_support, hevc_plus, av1_plus)
-                });
+                let common = device
+                    .as_ref()
+                    .map(|(formats, device_plus)| self.common_format(formats, device_plus, info, hevc_plus, av1_plus));
                 lines.push(format!("Best shared format: {}.", common.unwrap_or("unknown")));
+                #[cfg(target_os = "linux")]
+                lines.extend(client.verdict(settings, info));
             }
             Err(error) => {
                 lines.push(format!("Host HDR support: unknown ({error})."));
@@ -107,17 +148,18 @@ impl HdrCheck {
         self,
         formats: &[VideoFormat],
         device_plus: &[VideoCodec],
-        host_modes: u32,
+        host: &ServerInfo,
         hevc_plus: Option<bool>,
         av1_plus: Option<bool>,
     ) -> &'static str {
+        let host_modes = host.codec_mode_support;
         if formats.is_empty() {
             return "no shared HDR format at this device mode";
         }
         if host_modes == 0 {
             return "unknown";
         }
-        if !hestia_core::stream::sdp::can_negotiate_hdr(formats, host_modes, false) {
+        if !hestia_core::stream::sdp::can_negotiate_hdr(formats, host_modes, host.pyrowave_hdr10) {
             return "no shared HDR codec";
         }
         if self != Self::Hdr10 {
@@ -158,6 +200,13 @@ fn host_hdr10plus(status: Option<&str>, codec: &str, older_host: bool) -> (Optio
 mod tests {
     use super::*;
 
+    fn host(codec_mode_support: u32) -> ServerInfo {
+        ServerInfo {
+            codec_mode_support,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn hdr10plus_requires_explicit_host_and_device_support() {
         let hevc = [VideoFormat {
@@ -166,8 +215,9 @@ mod tests {
             yuv444: false,
         }];
         let plus = [VideoCodec::Hevc];
-        let result =
-            |plus: &[VideoCodec], modes, host| HdrCheck::Hdr10Plus.common_format(&hevc, plus, modes, host, Some(false));
+        let result = |plus: &[VideoCodec], modes, hevc_plus| {
+            HdrCheck::Hdr10Plus.common_format(&hevc, plus, &host(modes), hevc_plus, Some(false))
+        };
         assert_eq!(result(&plus, codecs::SCM_HEVC_MAIN10, Some(true)), "HDR10+ candidate");
         assert_eq!(
             result(&plus, codecs::SCM_HEVC_MAIN10, None),
@@ -186,22 +236,22 @@ mod tests {
             yuv444: false,
         }];
         let plus = [VideoCodec::Av1];
-        let modes = codecs::SCM_AV1_MAIN10;
+        let host = host(codecs::SCM_AV1_MAIN10);
         let check = HdrCheck::Hdr10Plus;
         assert_eq!(
-            check.common_format(&av1, &plus, modes, Some(false), Some(true)),
+            check.common_format(&av1, &plus, &host, Some(false), Some(true)),
             "HDR10+ candidate"
         );
         assert_eq!(
-            check.common_format(&av1, &plus, modes, Some(true), Some(false)),
+            check.common_format(&av1, &plus, &host, Some(true), Some(false)),
             "HDR10 candidate"
         );
         assert_eq!(
-            check.common_format(&av1, &plus, modes, Some(false), None),
+            check.common_format(&av1, &plus, &host, Some(false), None),
             "HDR10 candidate, HDR10+ unknown"
         );
         assert_eq!(
-            HdrCheck::Hdr10.common_format(&av1, &plus, modes, None, Some(true)),
+            HdrCheck::Hdr10.common_format(&av1, &plus, &host, None, Some(true)),
             "HDR10 candidate"
         );
         assert_eq!(host_hdr10plus(None, "AV1", true).0, Some(false));

@@ -119,7 +119,27 @@ HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia offers
 
 Otherwise the stream is SDR and a short notice says 10-bit wasn't
 negotiated; the log and the stream report's "HDR on this client" section
-say which piece was missing ("VA-API HDR10 offer").
+say which piece was missing ("VA-API HDR10 offer"). **Check HDR
+compatibility** on a host's tools page asks the same questions without a
+stream: the screens and their modes, the 10-bit decoders under this host's
+settings, whether the window can have an HDR surface, and the best format
+shared with the host. The decoder an HDR stream would use gets the trial a
+stream makes for the resolution, also when no screen is in HDR mode. For Vulkan
+Video that trial doesn't ask for the size, so only a stream can tell whether it
+works there. The check names what is missing. HDR10+ isn't shown on Linux: there
+it is HDR10.
+
+For testing, the environment variable `HESTIA_HDR_OUTPUT` overrides the
+compositor's part:
+
+* `auto` (the default): as above;
+* `hdr`: screens count as HDR even if none seems to be in HDR mode. The
+  compositor must still take PQ BT.2020 video;
+* `tonemap`: HDR10 is taken whatever the screens are and tone-mapped to SDR in
+  the window (see below), with no HDR surface.
+
+The decoder and renderer conditions stay. An override is logged once and named
+in the stream report and in the compatibility check.
 
 HDR10 video goes on a 10-bit Wayland surface below the window, tagged PQ
 BT.2020 for the compositor, which maps it to the screen. The window draws

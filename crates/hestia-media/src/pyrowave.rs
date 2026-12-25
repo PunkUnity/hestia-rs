@@ -275,14 +275,8 @@ pub(crate) fn open_ten_bit(
     strict: bool,
 ) -> Result<DecoderChoice, String> {
     let opened = can_show_ten_bit(gpu.as_deref())
-        .and_then(|()| crate::wayland_colour::hdr_screen())
-        .and_then(|()| Decoder::new(TEN_BIT, width, height, gpu, false))
-        .and_then(|mut decoder| {
-            if strict {
-                decoder.require_gpu_output()?;
-            }
-            Ok(decoder)
-        });
+        .and_then(|()| crate::wayland_colour::hdr_shown())
+        .and_then(|_| new_ten_bit(width, height, gpu, strict));
     let answer = match &opened {
         Ok(decoder) => format!("offered ({})", decoder.name()),
         Err(missing) => format!("not offered: {missing}"),
@@ -290,6 +284,21 @@ pub(crate) fn open_ten_bit(
     log::info!("HDR video (PyroWave): {answer}");
     *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
     opened.map(|decoder| (Box::new(decoder) as Box<dyn FrameDecoder>, vec![TEN_BIT]))
+}
+
+#[cfg(target_os = "linux")]
+fn new_ten_bit(width: u32, height: u32, gpu: Option<Arc<GpuOutput>>, strict: bool) -> Result<Decoder, String> {
+    let mut decoder = Decoder::new(TEN_BIT, width, height, gpu, false)?;
+    if strict {
+        decoder.require_gpu_output()?;
+    }
+    Ok(decoder)
+}
+
+/// Whether [`open_ten_bit`]'s decoder opens, whether or not HDR can be shown.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_ten_bit(width: u32, height: u32, gpu: Option<Arc<GpuOutput>>, strict: bool) -> Result<(), String> {
+    new_ten_bit(width, height, gpu, strict).map(|_| ())
 }
 
 #[cfg(target_os = "linux")]

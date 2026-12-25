@@ -783,11 +783,27 @@ pub fn describe_devices() -> Vec<String> {
         .collect()
 }
 
+/// The device [`probe`] would choose for `window`, by name, and the codecs it
+/// decodes in 10 bits, whether or not HDR can be shown.
+pub fn ten_bit_device(window: Option<&GpuOutput>) -> Option<(String, Vec<VideoCodec>)> {
+    let (node, caps) = choose_device(window)?;
+    Some((format!("VA-API on {} ({})", node.display(), caps.vendor), caps.ten_bit))
+}
+
 /// Opens VA-API on the window renderer's GPU, or the first render node that
 /// works, and checks which codecs it decodes and that decoding into shared
 /// memory works there. `None` when nothing does: the caller uses software.
 pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option<DecoderChoice> {
-    let preferred = output.as_ref().and_then(|o| o.render_node());
+    let (node, caps) = choose_device(output.as_deref())?;
+    let _ = TEN_BIT.set(caps.ten_bit.clone());
+    let mut decoder = VaapiDecoder::new(node, caps, colorimetry, output);
+    decoder.offer_ten_bit = decoder.can_show_ten_bit();
+    let formats = decoder.formats();
+    Some((Box::new(decoder), formats))
+}
+
+fn choose_device(window: Option<&GpuOutput>) -> Option<(PathBuf, Capabilities)> {
+    let preferred = window.and_then(GpuOutput::render_node);
     for node in render_nodes(preferred) {
         match catch_unwind(|| Capabilities::query(&node)) {
             Ok(Ok(caps)) => {
@@ -798,11 +814,7 @@ pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option
                     caps.codecs,
                     caps.ten_bit
                 );
-                let _ = TEN_BIT.set(caps.ten_bit.clone());
-                let mut decoder = VaapiDecoder::new(node, caps, colorimetry, output);
-                decoder.offer_ten_bit = decoder.can_show_ten_bit();
-                let formats = decoder.formats();
-                return Some((Box::new(decoder), formats));
+                return Some((node, caps));
             }
             Ok(Err(e)) => info!("VA-API on {}: {e}", node.display()),
             Err(panic) => warn!(
@@ -1401,8 +1413,8 @@ impl VaapiDecoder {
         } else if !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit()) {
             "the window's GPU renderer doesn't draw 10-bit pictures".into()
         } else {
-            match crate::wayland_colour::hdr_screen() {
-                Ok(()) => {
+            match crate::wayland_colour::hdr_shown() {
+                Ok(_) => {
                     let copies =
                         !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit_dmabuf()) || self.copy_only.is_some();
                     let offer = format!(

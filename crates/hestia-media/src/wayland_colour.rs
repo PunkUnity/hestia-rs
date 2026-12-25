@@ -301,16 +301,90 @@ impl ColourManagement {
     }
 }
 
-/// Whether HDR video can be shown now: the compositor takes PQ BT.2020
-/// video and a screen is in HDR mode. `Err` says what is missing, for the
-/// log and report.
-pub fn hdr_screen() -> Result<(), String> {
-    ColourManagement::query()?.hdr_screen()
+/// How HDR video reaches the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdrShown {
+    /// On an HDR surface, which the compositor maps to the screen.
+    Hdr,
+    /// Tone-mapped to SDR into the window.
+    ToneMapped,
+}
+
+/// For testers: `HESTIA_HDR_OUTPUT` overrides whether HDR video is taken and
+/// how it is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrOutput {
+    /// HDR when a screen is in HDR mode, else no HDR video.
+    #[default]
+    Auto,
+    /// HDR whatever mode the screens seem to be in.
+    Hdr,
+    /// HDR video tone-mapped to SDR, whatever the screens are.
+    ToneMap,
+}
+
+impl HdrOutput {
+    /// What the environment asks for, read (and logged unless automatic)
+    /// once.
+    pub fn current() -> Self {
+        static CURRENT: std::sync::OnceLock<HdrOutput> = std::sync::OnceLock::new();
+        *CURRENT.get_or_init(|| {
+            let Some(value) = std::env::var_os("HESTIA_HDR_OUTPUT") else {
+                return Self::Auto;
+            };
+            let output = Self::parse(&value.to_string_lossy()).unwrap_or_else(|| {
+                log::warn!("unknown HESTIA_HDR_OUTPUT={value:?} (auto, hdr or tonemap), using auto");
+                Self::Auto
+            });
+            if let Some(note) = output.note() {
+                log::info!("HDR video: {note}");
+            }
+            output
+        })
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "hdr" => Some(Self::Hdr),
+            "tonemap" => Some(Self::ToneMap),
+            _ => None,
+        }
+    }
+
+    /// What an override does, for logs and reports; `None` without one.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Hdr => Some("HESTIA_HDR_OUTPUT=hdr: screens count as HDR, whatever mode they are in"),
+            Self::ToneMap => Some("HESTIA_HDR_OUTPUT=tonemap: HDR video is taken and tone-mapped to SDR"),
+        }
+    }
+
+    /// How HDR video would be shown with this answer from the compositor.
+    /// `Err` says what is missing, for the log and report.
+    pub fn shows(self, colour: Result<&ColourManagement, &str>) -> Result<HdrShown, String> {
+        match self {
+            Self::ToneMap => return Ok(HdrShown::ToneMapped),
+            Self::Auto => colour?.hdr_screen()?,
+            Self::Hdr => colour?.hdr_video()?,
+        }
+        Ok(HdrShown::Hdr)
+    }
+}
+
+/// Whether to take HDR video now, and how it would be shown: the compositor
+/// takes PQ BT.2020 video and a screen is in HDR mode, unless
+/// [`HdrOutput`] says otherwise. `Err` says what is missing.
+pub fn hdr_shown() -> Result<HdrShown, String> {
+    let colour = ColourManagement::query();
+    HdrOutput::current().shows(colour.as_ref().map_err(String::as_str))
 }
 
 impl ColourManagement {
-    /// See [`hdr_screen`].
-    pub fn hdr_screen(&self) -> Result<(), String> {
+    /// Whether the compositor takes PQ BT.2020 video; `Err` says what is
+    /// missing.
+    fn hdr_video(&self) -> Result<(), String> {
         if self.version.is_none() {
             return Err("HDR needs colour management, which this compositor doesn't offer".into());
         }
@@ -320,6 +394,13 @@ impl ColourManagement {
                 self.summary()
             ));
         }
+        Ok(())
+    }
+
+    /// Whether the compositor takes PQ BT.2020 video and a screen is in HDR
+    /// mode; `Err` says what is missing.
+    pub fn hdr_screen(&self) -> Result<(), String> {
+        self.hdr_video()?;
         if !self.outputs.iter().any(OutputColour::hdr) {
             return Err("no screen is in HDR mode (turn HDR on in the display settings)".into());
         }
@@ -801,6 +882,53 @@ mod tests {
             ..OutputColour::default()
         });
         assert_eq!(one_hdr.hdr_screen(), Ok(()));
+    }
+
+    #[test]
+    fn hdr_output_overrides_what_is_detected() {
+        use HdrOutput::{Auto, Hdr, ToneMap};
+        let sdr = query_compositor(Some(screen(
+            TransferFunction::Gamma22,
+            Primaries::Srgb,
+            (2000, 80, 80),
+            (2000, 300),
+        )));
+        let hdr = query_compositor(Some(screen(
+            TransferFunction::St2084Pq,
+            Primaries::Bt2020,
+            (50, 10_000, 203),
+            (5, 1000),
+        )));
+        let none = query_compositor(None);
+        // Automatic is the detection, word for word.
+        for colour in [&sdr, &hdr, &none] {
+            assert_eq!(Auto.shows(Ok(colour)), colour.hdr_screen().map(|()| HdrShown::Hdr));
+        }
+        assert_eq!(Auto.shows(Err("no Wayland session")), Err("no Wayland session".into()));
+        // `hdr` skips only the question of the screen's mode.
+        assert_eq!(Hdr.shows(Ok(&sdr)), Ok(HdrShown::Hdr));
+        assert_eq!(Hdr.shows(Ok(&hdr)), Ok(HdrShown::Hdr));
+        assert!(Hdr.shows(Ok(&none)).unwrap_err().contains("colour management"));
+        assert!(Hdr.shows(Err("no Wayland session")).is_err());
+        // `tonemap` needs nothing of the compositor and never shows HDR.
+        for colour in [Ok(&sdr), Ok(&hdr), Ok(&none), Err("no Wayland session")] {
+            assert_eq!(ToneMap.shows(colour), Ok(HdrShown::ToneMapped));
+        }
+    }
+
+    #[test]
+    fn hdr_output_values() {
+        assert_eq!(HdrOutput::default(), HdrOutput::Auto);
+        assert_eq!(HdrOutput::Auto.note(), None);
+        for (value, output) in [
+            ("auto", Some(HdrOutput::Auto)),
+            ("hdr", Some(HdrOutput::Hdr)),
+            ("tonemap", Some(HdrOutput::ToneMap)),
+            ("HDR10", None),
+            ("", None),
+        ] {
+            assert_eq!(HdrOutput::parse(value), output, "{value:?}");
+        }
     }
 
     #[test]

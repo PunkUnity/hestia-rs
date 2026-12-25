@@ -442,9 +442,10 @@ mod tests {
     }
 }
 
-/// Whether the current EGL display (the window's) has configs with 10 bits
-/// per colour channel for windows: what a 10-bit HDR video surface needs.
-/// Call with the window's GL context current. `Ok` describes the first one.
+/// Whether the current EGL display (the window's) has the config that
+/// [`TenBitSurface`](crate::gl_hdr::TenBitSurface) needs: exactly 10 bits per
+/// colour channel, for windows and OpenGL ES 3. Call with the window's GL
+/// context current. `Ok` describes the first one.
 pub fn ten_bit_window_configs() -> Result<String, String> {
     type ChooseConfig = unsafe extern "C" fn(EglDisplay, *const EglInt, *mut *mut c_void, EglInt, *mut EglInt) -> u32;
     type GetConfigAttrib = unsafe extern "C" fn(EglDisplay, *mut c_void, EglInt, *mut EglInt) -> u32;
@@ -454,6 +455,8 @@ pub fn ten_bit_window_configs() -> Result<String, String> {
     const EGL_RED_SIZE: EglInt = 0x3024;
     const EGL_SURFACE_TYPE: EglInt = 0x3033;
     const EGL_WINDOW_BIT: EglInt = 0x0004;
+    const EGL_RENDERABLE_TYPE: EglInt = 0x3040;
+    const EGL_OPENGL_ES3_BIT: EglInt = 0x0040;
     // SAFETY: dlopen/dlsym with NUL-terminated names; each function is
     // called with its EGL signature, on the display current on this thread.
     unsafe {
@@ -475,6 +478,8 @@ pub fn ten_bit_window_configs() -> Result<String, String> {
         let wanted = [
             EGL_SURFACE_TYPE,
             EGL_WINDOW_BIT,
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_ES3_BIT,
             EGL_RED_SIZE,
             10,
             EGL_GREEN_SIZE,
@@ -495,20 +500,26 @@ pub fn ten_bit_window_configs() -> Result<String, String> {
         {
             return Err("eglChooseConfig failed".into());
         }
-        let Some(&first) = configs.get(..count.max(0) as usize).and_then(|c| c.first()) else {
-            return Err("no 10-bit window configs on this EGL display".into());
-        };
-        let size = |name| {
+        let size = |config, name| {
             let mut v = 0;
-            attrib(display, first, name, &mut v);
+            attrib(display, config, name, &mut v);
             v
         };
+        // Wider ones are listed too.
+        let mut found = configs[..count.max(0) as usize]
+            .iter()
+            .copied()
+            .filter(|&c| [EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE].map(|name| size(c, name)) == [10; 3]);
+        let Some(first) = found.next() else {
+            return Err("no 10-bit window configs on this EGL display".into());
+        };
+        let count = 1 + found.count();
         Ok(format!(
             "{count} config(s) with 10-bit colour for windows (first: R{} G{} B{} A{})",
-            size(EGL_RED_SIZE),
-            size(EGL_GREEN_SIZE),
-            size(EGL_BLUE_SIZE),
-            size(EGL_ALPHA_SIZE)
+            size(first, EGL_RED_SIZE),
+            size(first, EGL_GREEN_SIZE),
+            size(first, EGL_BLUE_SIZE),
+            size(first, EGL_ALPHA_SIZE)
         ))
     }
 }

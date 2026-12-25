@@ -1645,12 +1645,16 @@ impl Controller {
                         "compositor",
                         hestia_media::wayland_colour::checked().unwrap_or("not checked"),
                     );
+                    if let Some(note) = hestia_media::wayland_colour::HdrOutput::current().note() {
+                        r.field(section, "override", note);
+                    }
                     r.field(
                         section,
                         "10-bit window (EGL)",
                         c.gpu_window
                             .status
                             .ten_bit_window()
+                            .map(|found| found.unwrap_or_else(|why| why))
                             .unwrap_or_else(|| "not checked".into()),
                     );
                     #[cfg(feature = "vaapi")]

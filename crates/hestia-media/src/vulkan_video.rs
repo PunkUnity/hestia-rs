@@ -77,6 +77,13 @@ pub fn probe_for_check(colorimetry: Colorimetry, output: Arc<GpuOutput>) -> Opti
     open(colorimetry, Some(output), true)
 }
 
+/// The device [`probe`] opens for `window`, by name, and the codecs it decodes
+/// in 10 bits, whether or not HDR can be shown. The error is why there is none.
+pub fn ten_bit_device(window: &GpuOutput) -> Result<(String, Vec<VideoCodec>), String> {
+    let device = Device::open(window.render_node().as_deref())?;
+    Ok((format!("Vulkan Video on {}", device.name), device.ten_bit.clone()))
+}
+
 fn open(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>, check: bool) -> Option<DecoderChoice> {
     let output = output?;
     match Device::open(output.render_node().as_deref()) {
@@ -133,7 +140,7 @@ fn can_show_ten_bit(ten_bit: &[VideoCodec], output: &GpuOutput) -> Result<(), St
     } else if !output.ten_bit_dmabuf() {
         Err("the window's GPU renderer doesn't import 10-bit DMA-BUFs".into())
     } else {
-        crate::wayland_colour::hdr_screen()
+        crate::wayland_colour::hdr_shown().map(|_| ())
     }
 }
 
