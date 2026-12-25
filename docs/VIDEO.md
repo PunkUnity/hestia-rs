@@ -395,6 +395,39 @@ Pictures converted on the CPU are not paced: the newest one is shown.
 A simulation (not a measurement) in `picture_mailbox.rs` compares the three:
 `cargo test -p hestia-media costs_less_delay -- --nocapture`.
 
+Direct video on Android has no window that draws; there the pacing decides
+which refresh a decoded picture is released for (`pacing.rs`):
+
+* *Prefer lowest latency* releases the newest picture for right now. Of two
+  released within one refresh, the display shows only the newer one.
+* *Balanced* also releases the newest picture at once, but for a refresh of its
+  own: the next one a picture can still make, or the one after it when that is
+  taken. If that is taken too, as in a burst, the picture replaces the last
+  one, and so does the first picture after a burst, so its delay doesn't stay.
+  When every picture of two seconds had to wait for an earlier one, one is
+  replaced to bring the delay down. When that lasted less than a second, the
+  next try waits twice as long, up to 64 seconds. When clearly more pictures
+  come than the display has refreshes, as with 120 fps at 60 Hz, none waits:
+  each refresh gets the newest. Nothing stays in the codec, and a release is
+  never timed before an earlier one.
+* *Smoothest* shows pictures oldest first, one per refresh, in a queue of up to
+  50 ms. While it is full, output waits in the codec; of more pictures than
+  fit, the oldest are dropped.
+
+*The next refresh a picture can make* depends on the device. A phone may need a
+few milliseconds from the release to the refresh, a TV about a whole refresh.
+Balanced and Smoothest start with half a refresh before the vsync timestamps
+and then learn both the real refreshes and the time needed from the system's
+render times (Android 13+). The time stays between a quarter of a refresh and
+two refreshes. It grows only when more pictures missed a refresh than made it
+with less time, and a longer time is forgotten within half a minute or so.
+Without render times the start values stay. When no time within the bounds
+explains them, the start values apply for 2 seconds and learning starts over;
+each time in a row doubles that, up to 64 seconds. The same happens when
+pictures also appear halfway between the refreshes Android reports, as on a
+120 Hz display that gives the app 60 Hz. Render times that are off
+by a constant few milliseconds can't be told apart from refreshes that are.
+
 ## 5. Cost per 1080p frame (desktop)
 
 Measured on a 2-core 2.1 GHz x86-64 CPU (AVX2) with an 18 Mbit/s 1080p60
@@ -454,7 +487,14 @@ The report's video sections, from the network to the screen:
   it, as the system reports it; *… to callback arrival* adds the callback's
   own delivery. Pictures are released for the current system time, which
   lets the window replace one still waiting for the screen with a newer one
-  instead of queuing both.
+  instead of queuing both; *Balanced* and *Smoothest* time them half a refresh
+  before the one they are meant for.
+  *Released but not confirmed on screen* counts the releases whose callback
+  hadn't come after 5 seconds. Most of them were replaced by a newer picture for
+  the same refresh, but a callback can also get lost. *Pictures queued for a
+  later refresh* and *pictures dropped to catch up* are the pacing's own
+  decisions; the latter includes the pictures Balanced replaced in a burst or
+  because the stream is faster than the display.
 * **Settings**: whether hardware decoding and the GPU path were on, and the
   frame pacing (on Android only where it takes effect).
 

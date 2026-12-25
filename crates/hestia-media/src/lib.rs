@@ -182,12 +182,12 @@ pub enum DirectPacing {
     /// Release each picture as soon as it is decoded.
     #[default]
     Immediate,
-    /// At most one picture per display refresh. Pictures ready together
-    /// take successive refreshes, queued at most about one 60 Hz refresh
-    /// past the next one; older pictures beyond that are dropped.
+    /// At most one picture per display refresh. A picture whose refresh is
+    /// taken waits for the one after it; beyond that the newest picture
+    /// replaces the last one.
     Balanced,
-    /// Like Balanced, with a queue of up to about 50 ms, so a burst after a
-    /// network stall is shown instead of dropped.
+    /// One picture per refresh, oldest first, with a queue of up to about
+    /// 50 ms, so a burst after a network stall is shown instead of dropped.
     Smoothest,
 }
 

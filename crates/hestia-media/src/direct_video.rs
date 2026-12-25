@@ -153,6 +153,11 @@ impl Measurement {
     pub(crate) fn discard_older(&self, visible: bool) {
         self.stats.direct_video.discard_older(self.id, visible);
     }
+
+    /// The pictures shown since the last call, with their render times.
+    pub(crate) fn take_rendered(&self) -> std::collections::VecDeque<(i64, i64)> {
+        self.stats.direct_video.take_rendered(self.id)
+    }
 }
 
 impl Drop for Measurement {

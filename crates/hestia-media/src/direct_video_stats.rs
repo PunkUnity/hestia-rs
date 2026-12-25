@@ -13,6 +13,8 @@ use log::warn;
 use crate::decode::LatencyHistogram;
 
 const MAX_PENDING: usize = 1024;
+/// Render times kept for the pacing to collect.
+const MAX_RENDERED: usize = 64;
 const CALLBACK_GRACE: Duration = Duration::from_secs(5);
 /// A release gap at least this long is a visible hitch: the log names the
 /// moment so a report can be matched against the host log.
@@ -50,6 +52,8 @@ struct State {
     period_ns: u64,
     output_transfer: Option<i32>,
     pending: VecDeque<Pending>,
+    /// Pictures and their render times since the pacing last asked.
+    rendered: VecDeque<(i64, i64)>,
     outputs: u64,
     released: u64,
     tracked: u64,
@@ -88,6 +92,7 @@ impl State {
         self.expire(now);
         self.retired += self.pending.len() as u64;
         self.pending.clear();
+        self.rendered.clear();
     }
 
     fn finish_output(&mut self, now: Instant) {
@@ -268,6 +273,10 @@ impl DirectVideoStats {
         if render_ns <= 0 {
             return;
         }
+        if s.rendered.len() == MAX_RENDERED {
+            s.rendered.pop_front();
+        }
+        s.rendered.push_back((pts, render_ns));
         if pending.target_ns > 0 {
             let delay = render_ns - pending.target_ns;
             if (0..=PLAUSIBLE_RENDER_DELAY.as_nanos() as i64).contains(&delay) {
@@ -290,6 +299,15 @@ impl DirectVideoStats {
             s.worst = s.worst.max(interval);
         }
         s.last_render_ns = Some(render_ns);
+    }
+
+    /// The pictures shown since the last call, with their render times.
+    pub(crate) fn take_rendered(&self, id: usize) -> VecDeque<(i64, i64)> {
+        let mut s = self.lock();
+        if s.codec != Some(id) {
+            return VecDeque::new();
+        }
+        std::mem::take(&mut s.rendered)
     }
 
     /// Snapshot decoder outputs, releases, and explicit discards together.
@@ -342,6 +360,10 @@ impl DirectVideoStats {
             rows.extend([
                 ("visible releases with callback tracking", s.tracked.to_string()),
                 ("matched render callbacks", s.matched.to_string()),
+                (
+                    "released but not confirmed on screen",
+                    not_confirmed(s.aged_out, s.tracked),
+                ),
                 ("awaiting callback", s.pending.len().to_string()),
                 ("callback tracking expired or full", s.aged_out.to_string()),
                 ("unconfirmed at surface, codec or stream end", s.retired.to_string()),
@@ -374,6 +396,18 @@ impl DirectVideoStats {
         }
         rows
     }
+}
+
+/// Releases whose render callback never came. Most were replaced by a newer
+/// picture for the same refresh, but a callback can also get lost.
+fn not_confirmed(expired: u64, tracked: u64) -> String {
+    if tracked == 0 {
+        return expired.to_string();
+    }
+    format!(
+        "{expired} of {tracked} ({:.1}%)",
+        expired as f64 * 100.0 / tracked as f64
+    )
 }
 
 #[cfg(test)]
@@ -438,6 +472,10 @@ mod tests {
                 .report(now + Duration::from_secs(1))
                 .contains(&("awaiting callback", "3".into()))
         );
+        let not_confirmed = |value: &str| ("released but not confirmed on screen", value.to_owned());
+        // They may still come.
+        let soon = stats.report(now + Duration::from_secs(1));
+        assert!(soon.contains(&not_confirmed("0 of 3 (0.0%)")));
         for pts in 0..3 {
             stats.callback(
                 1,
@@ -518,10 +556,25 @@ mod tests {
                 .report(now + CALLBACK_GRACE + Duration::from_millis(1))
                 .contains(&("callback tracking expired or full", (MAX_PENDING + 1).to_string()))
         );
+        assert!(
+            stats
+                .report(now)
+                .contains(&("released but not confirmed on screen", (MAX_PENDING + 1).to_string()))
+        );
+        assert!(stats.take_rendered(2).is_empty());
+        assert_eq!(stats.take_rendered(1).len(), MAX_RENDERED);
+        assert!(stats.take_rendered(1).is_empty());
         let s = stats.lock();
         assert_eq!(s.interval_count, 65_537);
         assert_eq!(s.worst, Duration::from_secs(2));
         assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn unconfirmed_releases_are_given_as_a_share() {
+        assert_eq!(not_confirmed(0, 40), "0 of 40 (0.0%)");
+        assert_eq!(not_confirmed(4, 40), "4 of 40 (10.0%)");
+        assert_eq!(not_confirmed(3, 0), "3");
     }
 
     #[test]
