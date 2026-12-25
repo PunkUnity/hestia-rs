@@ -248,6 +248,7 @@ mod tests {
             idr_requested_at: Some(at(270)),
             loss_detected_at: None,
             host_latency: None,
+            host_time: None,
         };
         let timing = VideoHandoff::observe(last, at(250), at(315), &frame);
         assert_eq!(timing.gap, Duration::from_millis(315));

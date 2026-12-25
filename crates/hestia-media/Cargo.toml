@@ -1,6 +1,6 @@
 [package]
 name = "hestia-media"
-description = "Decoder and renderer backends for Hestia RS streams"
+description = "Decoder and renderer backends for Hestia streams"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

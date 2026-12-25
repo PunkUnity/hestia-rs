@@ -1,4 +1,4 @@
-# Hestia RS changes to Slint's Android backend (v1.19.0)
+# Hestia changes to Slint's Android backend (v1.19.0)
 
 1. **Input hook** (`lib.rs`: `set_input_hook`; `androidwindowadapter.rs`:
    `process_inputs`). The application sees every key and motion event

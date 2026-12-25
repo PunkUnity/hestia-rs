@@ -1,4 +1,4 @@
-# Hestia RS theme downloads
+# Hestia theme downloads
 
 | File | Download |
 | --- | --- |

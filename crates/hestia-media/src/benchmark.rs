@@ -476,6 +476,7 @@ fn measure(
                 idr_requested_at: None,
                 loss_detected_at: None,
                 host_latency: None,
+                host_time: None,
             }
         })
         .collect();
@@ -860,6 +861,7 @@ mod tests {
                         idr_requested_at: None,
                         loss_detected_at: None,
                         host_latency: None,
+                        host_time: None,
                     };
                     assert!(
                         decoder.decode(&frame, &mut picture).unwrap(),

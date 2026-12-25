@@ -1,4 +1,4 @@
-# Hestia RS changes to cros-libva
+# Hestia changes to cros-libva
 
 Upstream: https://github.com/chromeos/cros-libva at
 `59384456ac2ae78c0c3e5515f41ef1efd9b802cf` (the `lib` crate; the revision

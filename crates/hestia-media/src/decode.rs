@@ -17,6 +17,7 @@ use hestia_stream::{EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult
 use log::{info, warn};
 
 use crate::native_picture::NativePicture;
+use crate::rhythm::{Arrivals, FrameRhythm, LastPicture};
 
 /// Pixel storage owned by a decoded picture.
 pub enum FrameBuffer {
@@ -39,6 +40,8 @@ pub struct DecodedFrame {
     /// When the first packet of this frame arrived.
     pub received_at: Instant,
     pub decoded_at: Instant,
+    /// See [`EncodedFrame::host_time`].
+    pub host_time: Option<u32>,
     pub idr_requested_at: Option<Instant>,
     pub loss_detected_at: Option<Instant>,
 }
@@ -53,6 +56,7 @@ impl Default for DecodedFrame {
             frame_number: 0,
             received_at: now,
             decoded_at: now,
+            host_time: None,
             idr_requested_at: None,
             loss_detected_at: None,
         }
@@ -110,6 +114,7 @@ impl DecodedFrame {
 pub struct FrameTiming {
     pub frame_number: u32,
     pub received_at: Instant,
+    pub host_time: Option<u32>,
     pub queued_at: Instant,
     pub decode_started_at: Instant,
     pub codec_input_at: Instant,
@@ -123,6 +128,7 @@ impl FrameTiming {
         Self {
             frame_number: frame.frame_number,
             received_at: frame.received_at,
+            host_time: frame.host_time,
             queued_at,
             decode_started_at: started_at,
             codec_input_at: started_at,
@@ -288,6 +294,14 @@ impl LatencyHistogram {
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// How many samples were longer than `limit` (a multiple of 250 µs, at
+    /// most 64 ms), and how many there are.
+    pub(crate) fn over(&self, limit: Duration) -> (u64, u64) {
+        let first = (limit.as_micros() / 250) as usize + 1;
+        let counts = self.buckets.each_ref().map(|n| n.load(Ordering::Relaxed));
+        (counts[first..].iter().sum(), counts.iter().sum())
+    }
+
     pub fn summary(&self) -> Option<String> {
         let counts = self.buckets.each_ref().map(|n| n.load(Ordering::Relaxed));
         let total: u64 = counts.iter().sum();
@@ -358,6 +372,8 @@ pub struct DecodeStats {
     pub codec_output_unmatched: AtomicU64,
     #[cfg(target_os = "android")]
     pub direct_video: crate::direct_video::DirectVideoStats,
+    /// The gaps between pictures against the host's.
+    pub rhythm: FrameRhythm,
     pub receive_to_queue: LatencyHistogram,
     pub queue_wait: LatencyHistogram,
     pub codec_feed: LatencyHistogram,
@@ -564,6 +580,7 @@ pub struct DecodingSink {
     requester: Option<KeyframeRequester>,
     failure_handler: Option<Box<dyn Fn(String) + Send>>,
     thread: Option<JoinHandle<()>>,
+    arrivals: Arrivals,
     shared: Arc<Shared>,
 }
 
@@ -576,6 +593,7 @@ impl DecodingSink {
             requester: None,
             failure_handler: None,
             thread: None,
+            arrivals: Arrivals::default(),
             shared: Arc::new(Shared {
                 queue: Mutex::new(Queue {
                     frames: VecDeque::with_capacity(QUEUE_DEPTH),
@@ -654,6 +672,7 @@ impl VideoSink for DecodingSink {
         self.shared.queue().max_age =
             Duration::from_micros(MIN_BACKLOG_FRAMES * 1_000_000 / u64::from(fps.max(1))).max(MIN_BACKLOG_AGE);
         self.shared.queue().independent_frames = format.codec == hestia_stream::VideoCodec::PyroWave;
+        self.shared.stats.rhythm.fps.store(fps, Ordering::Relaxed);
         let shared = self.shared.clone();
         let requester = self.requester.clone();
         let failure_handler = self.failure_handler.take();
@@ -684,6 +703,12 @@ impl VideoSink for DecodingSink {
         if self.thread.is_none() {
             return SubmitResult::Ok;
         }
+        self.arrivals.record(
+            &self.shared.stats.rhythm,
+            frame.frame_number,
+            frame.host_time,
+            frame.received_at,
+        );
         let now = Instant::now();
         let mut queue = self.shared.queue();
         if queue.closed {
@@ -766,6 +791,7 @@ fn decode_loop(
     hestia_stream::thread_priority::raise_current("hestia-decode", hestia_stream::thread_priority::Role::Video);
     let mut picture = DecodedFrame::default();
     let mut logged_size = (0, 0);
+    let mut last_decoded = LastPicture::default();
     let mut decoder_generation = 0;
     // Set after every presented picture: the next loop turn drains immediately
     // instead of paying a whole poll tick. The codec usually has the next
@@ -935,9 +961,14 @@ fn decode_loop(
                 picture.frame_number = timing.frame_number;
                 picture.received_at = timing.received_at;
                 picture.decoded_at = Instant::now();
+                picture.host_time = timing.host_time;
                 picture.idr_requested_at = timing.idr_requested_at;
                 picture.loss_detected_at = timing.loss_detected_at;
                 let stats = &shared.stats;
+                stats
+                    .rhythm
+                    .decoded
+                    .record(&mut last_decoded, picture.host_time, picture.decoded_at);
                 stats.recovery.record(timing.idr_requested_at, picture.decoded_at);
                 if input_number.is_none() {
                     stats.idle_output.fetch_add(1, Ordering::Relaxed);
@@ -1216,6 +1247,7 @@ mod tests {
             idr_requested_at: None,
             loss_detected_at: None,
             host_latency: None,
+            host_time: None,
         }
     }
 
@@ -1281,7 +1313,12 @@ mod tests {
             Box::new(Delayed::default()),
             Box::new(move |frame: &DecodedFrame| {
                 presented
-                    .send((frame.frame_number, frame.idr_requested_at, frame.loss_detected_at))
+                    .send((
+                        frame.frame_number,
+                        frame.host_time,
+                        frame.idr_requested_at,
+                        frame.loss_detected_at,
+                    ))
                     .unwrap()
             }),
         );
@@ -1293,12 +1330,13 @@ mod tests {
         let mut keyframe = frame(17, true);
         let requested = Instant::now();
         let loss = requested - Duration::from_millis(80);
+        keyframe.host_time = Some(90_000);
         keyframe.idr_requested_at = Some(requested);
         keyframe.loss_detected_at = Some(loss);
         assert_eq!(sink.submit(keyframe), SubmitResult::Ok);
         assert_eq!(
             pictures.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (17, Some(requested), Some(loss))
+            (17, Some(90_000), Some(requested), Some(loss))
         );
         sink.cleanup();
         assert_eq!(stats.decoded.load(Ordering::Relaxed), 1);

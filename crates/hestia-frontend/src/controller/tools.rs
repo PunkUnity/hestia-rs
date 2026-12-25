@@ -115,7 +115,7 @@ impl Controller {
             drop(wifi);
             let result = result.map(|report| {
                 let now = std::time::SystemTime::now();
-                let mut text = format!("Hestia RS media bandwidth test — {}\n\n", hestia_core::report::utc(now));
+                let mut text = format!("Hestia media bandwidth test — {}\n\n", hestia_core::report::utc(now));
                 if let Some(wifi) = &wifi_status {
                     text.push_str(&format!("Wi-Fi during the test: {wifi}\n"));
                 }

@@ -1,6 +1,6 @@
 [package]
 name = "hestia-discovery"
-description = "mDNS discovery of GameStream hosts for Hestia RS"
+description = "mDNS discovery of GameStream hosts for Hestia"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

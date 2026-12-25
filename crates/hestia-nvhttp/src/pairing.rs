@@ -25,7 +25,7 @@ use crate::{NvHttpError, Result};
 pub const PIN_ENTRY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Name the host shows for this client in its paired-devices list.
-pub const DEFAULT_DEVICE_NAME: &str = "Hestia RS";
+pub const DEFAULT_DEVICE_NAME: &str = "Hestia";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingPin(String);

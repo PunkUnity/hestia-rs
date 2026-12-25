@@ -277,7 +277,7 @@ pub struct H264DecoderState<H: DecodedHandle, P> {
     /// because multiple slices will be processed in different calls to `decode`.
     current_pic: Option<CurrentPicState<P>>,
 
-    /// Hestia RS: output every picture as soon as it is decoded (see
+    /// Hestia: output every picture as soon as it is decoded (see
     /// [`StatelessDecoder::set_low_delay`]).
     low_delay: bool,
 }
@@ -849,7 +849,7 @@ where
         *old_negotiation_info != negotiation_info
     }
 
-    /// Hestia RS: low-delay mode, for streams whose output order is their decoding order (no
+    /// Hestia: low-delay mode, for streams whose output order is their decoding order (no
     /// B-frames, as game-streaming hosts encode).
     ///
     /// Each picture goes to the ready queue as soon as it is finished, instead of waiting in the
@@ -860,7 +860,7 @@ where
         self.codec.low_delay = low_delay;
     }
 
-    /// Hestia RS: the access unit fed so far is complete. Finishes the current picture now
+    /// Hestia: the access unit fed so far is complete. Finishes the current picture now
     /// instead of when the first slice of the next one arrives.
     pub fn end_access_unit(&mut self) -> Result<(), DecodeError> {
         if let Some(cur_pic) = self.codec.current_pic.take() {
@@ -964,7 +964,7 @@ where
             self.add_to_ready_queue(pic, handle);
         }
 
-        // Hestia RS: in low-delay mode the picture just stored is output right away (it was the
+        // Hestia: in low-delay mode the picture just stored is output right away (it was the
         // only one still needed for output, as earlier ones were output the same way).
         if self.codec.low_delay {
             self.ready_queue.extend(self.codec.dpb.output_all().into_iter().flatten());

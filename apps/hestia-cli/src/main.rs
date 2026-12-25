@@ -1,4 +1,4 @@
-//! `hestia` — command-line front-end to the Hestia RS core. Shares its data
+//! `hestia` — command-line front-end to the Hestia core. Shares its data
 //! directory with the desktop app, so a host paired here shows up there.
 
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ mod stream;
 mod transport_status;
 
 #[derive(Parser)]
-#[command(name = "hestia", version, about = "Hestia RS command-line client for Hermes hosts")]
+#[command(name = "hestia", version, about = "Hestia command-line client for Hermes hosts")]
 struct Cli {
     /// Data directory (identity, hosts, settings). Defaults to the app's.
     #[arg(long, global = true, env = "HESTIA_DATA_DIR")]
@@ -619,7 +619,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::HostReport { host, output } => {
             let id = resolve(&client, &host)?.id;
-            let text = client.with_api(&id, |api| api.diagnostics_report())??;
+            let text = hestia_core::redact::redact(&client.with_api(&id, |api| api.diagnostics_report())??);
             match output {
                 Some(path) if path.as_os_str() == "-" => print!("{text}"),
                 Some(path) => {

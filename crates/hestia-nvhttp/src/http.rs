@@ -244,6 +244,7 @@ fn write_request<S: Write>(
     request: &Request<'_>,
     connection: &'static str,
 ) -> io::Result<()> {
+    // Hermes keeps connections open for agents that start with "hestia-rs/".
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: hestia-rs/{}\r\nAccept: */*\r\nConnection: {connection}\r\n",
         request.method,

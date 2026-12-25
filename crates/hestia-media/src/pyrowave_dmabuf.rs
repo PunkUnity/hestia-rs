@@ -26,8 +26,8 @@ use crate::vk_gpu::RenderDevice;
 pub(crate) type Handle = *mut c_void;
 
 /// Pictures in the ring. The renderer holds at most three (the newest, an
-/// earlier one that Smoothest pacing keeps, and one the GPU still reads);
-/// one more is being decoded into.
+/// earlier one that Balanced or Smoothest pacing keeps, and one the GPU
+/// still reads); one more is being decoded into.
 const RING: usize = 4;
 /// How long a decode may take before the GPU counts as stuck.
 pub(crate) const DECODE_TIMEOUT_NS: u64 = 1_000_000_000;

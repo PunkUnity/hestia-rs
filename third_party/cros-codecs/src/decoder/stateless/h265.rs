@@ -413,7 +413,7 @@ pub struct H265DecoderState<H: DecodedHandle, P> {
 
     pending_pps: Vec<Nalu<'static>>,
 
-    /// Hestia RS: output every picture as soon as it is decoded (see
+    /// Hestia: output every picture as soon as it is decoded (see
     /// [`StatelessDecoder::set_low_delay`]).
     low_delay: bool,
 }
@@ -463,7 +463,7 @@ where
     B: StatelessH265DecoderBackend,
     B::Handle: Clone,
 {
-    /// Hestia RS: low-delay mode, for streams whose output order is their decoding order (no
+    /// Hestia: low-delay mode, for streams whose output order is their decoding order (no
     /// B-frames, as game-streaming hosts encode).
     ///
     /// Each picture goes to the ready queue as soon as it is finished, whatever
@@ -474,7 +474,7 @@ where
         self.codec.low_delay = low_delay;
     }
 
-    /// Hestia RS: the access unit fed so far is complete. Finishes the current picture now
+    /// Hestia: the access unit fed so far is complete. Finishes the current picture now
     /// instead of when the first slice segment of the next one arrives.
     pub fn end_access_unit(&mut self) -> Result<(), DecodeError> {
         if let Some(cur_pic) = self.codec.current_pic.take() {
@@ -1002,7 +1002,7 @@ where
         let bumped = bumped.into_iter().map(|p| p.1).collect::<Vec<_>>();
         self.ready_queue.extend(bumped);
 
-        // Hestia RS: in low-delay mode every picture still needed for output (the one just
+        // Hestia: in low-delay mode every picture still needed for output (the one just
         // stored) is output right away.
         if self.codec.low_delay {
             while let Some(entry) = self.codec.dpb.bump(false) {

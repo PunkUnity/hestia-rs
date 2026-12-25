@@ -112,6 +112,8 @@ pub struct AssembledFrame {
     pub keyframe: bool,
     pub host_latency_100us: u16,
     pub received_at: Instant,
+    /// The RTP timestamp of its packets.
+    pub timestamp: u32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +280,7 @@ impl Block {
 struct FrameState {
     number: u32,
     received_at: Instant,
+    timestamp: u32,
     blocks: [Option<Block>; 4],
     last_block: usize,
     result: Option<Option<AssembledFrame>>,
@@ -418,6 +421,7 @@ impl FrameAssembler {
                     FrameState {
                         number: info.frame,
                         received_at: now,
+                        timestamp: info.timestamp,
                         blocks: Default::default(),
                         last_block: usize::from(info.last_block),
                         result: None,
@@ -450,6 +454,7 @@ impl FrameAssembler {
                             &payloads,
                             self.codec,
                             frame.received_at,
+                            frame.timestamp,
                             &self.pool,
                         ));
                         Self::recycle_blocks(&mut frame.blocks, &mut self.shard_pool);
@@ -673,9 +678,24 @@ impl FrameAssembler {
     }
 }
 
+/// Tells the host's frame times from the ones on repeated pictures.
+#[derive(Default)]
+struct HostTimes {
+    reports_latency: bool,
+}
+
+impl HostTimes {
+    /// Hermes and Sunshine send no latency (0) with a picture they encoded
+    /// again: it has no capture time, and its timestamp is when it was sent.
+    fn of(&mut self, frame: &AssembledFrame) -> Option<u32> {
+        self.reports_latency |= frame.host_latency_100us > 0;
+        (frame.host_latency_100us > 0 || !self.reports_latency).then_some(frame.timestamp)
+    }
+}
+
 /// Joins shard payloads into an access unit and strips the frame header.
 pub fn depacketize(frame: u32, payloads: &[Vec<u8>], codec: VideoCodec) -> Option<AssembledFrame> {
-    depacketize_at(frame, payloads, codec, Instant::now(), &BufferPool::default())
+    depacketize_at(frame, payloads, codec, Instant::now(), 0, &BufferPool::default())
 }
 
 fn depacketize_at(
@@ -683,6 +703,7 @@ fn depacketize_at(
     payloads: &[impl AsRef<[u8]>],
     codec: VideoCodec,
     received_at: Instant,
+    timestamp: u32,
     pool: &BufferPool,
 ) -> Option<AssembledFrame> {
     let first = payloads.first()?.as_ref();
@@ -716,6 +737,7 @@ fn depacketize_at(
             keyframe: true,
             host_latency_100us: latency,
             received_at,
+            timestamp,
         });
     }
 
@@ -746,6 +768,7 @@ fn depacketize_at(
         keyframe,
         host_latency_100us: latency,
         received_at,
+        timestamp,
     })
 }
 
@@ -1590,6 +1613,7 @@ fn receive_loop(
     let session = cfg.decrypt_key.as_ref().map(gcm_session);
     let mut activity = VideoActivity::new(Instant::now());
     let mut first_frame = false;
+    let mut host_times = HostTimes::default();
     let mut check_hdr10plus = cfg.hdr10plus;
     let has_hdr10plus = match cfg.format.codec {
         VideoCodec::Av1 => contains_av1_hdr10plus,
@@ -1743,6 +1767,7 @@ fn receive_loop(
                             .fetch_add(u64::from(frame.host_latency_100us) * 100, Ordering::Relaxed);
                         counters.host_latency_frames.fetch_add(1, Ordering::Relaxed);
                     }
+                    let host_time = host_times.of(&frame);
                     let encoded = EncodedFrame {
                         frame_number: frame.frame,
                         keyframe: frame.keyframe,
@@ -1751,6 +1776,7 @@ fn receive_loop(
                         idr_requested_at: recovered_request,
                         loss_detected_at: recovered_loss,
                         host_latency: Some(Duration::from_micros(frame.host_latency_100us as u64 * 100)),
+                        host_time,
                     };
                     let honour = cfg.format.codec != VideoCodec::PyroWave;
                     if gate.offer(sink.as_mut(), encoded, honour) == Offered::NeedKeyframe {
@@ -2082,6 +2108,7 @@ mod tests {
             idr_requested_at: None,
             loss_detected_at: None,
             host_latency: None,
+            host_time: None,
         }
     }
 
@@ -2222,6 +2249,39 @@ mod tests {
         assert_eq!(asm.stats.dropped_waiting_idr, 1);
         let out = feed(&mut asm, 4, true, 0);
         assert!(matches!(&out[..], [AssemblerOutput::Frame(f)] if f.keyframe && f.frame == 4));
+    }
+
+    #[test]
+    fn a_frame_keeps_the_hosts_time_even_when_recovered() {
+        let mut asm = FrameAssembler::new(PACKET_SIZE as u32, VideoCodec::H264);
+        let mut feed = |number: u32, timestamp: u32, lost: usize| {
+            let mut packets = packetize(number, &h264_frame(5000, number == 1), PACKET_SIZE, 50, 0, number == 1);
+            for packet in &mut packets {
+                packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+            }
+            let mut out: Vec<_> = packets.iter().skip(lost).flat_map(|p| asm.add(p)).collect();
+            match out.remove(0) {
+                AssemblerOutput::Frame(frame) => frame,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(feed(1, 0xffff_fc18, 0).timestamp, 0xffff_fc18);
+        assert_eq!(feed(2, 500, 1).timestamp, 500, "the first packet was lost");
+    }
+
+    #[test]
+    fn a_repeated_frame_has_no_host_time() {
+        let mut frame = depacketize(1, &[vec![1; 64]], VideoCodec::H264).unwrap();
+        let mut times = HostTimes::default();
+        let mut time = |latency, timestamp| {
+            frame.host_latency_100us = latency;
+            frame.timestamp = timestamp;
+            times.of(&frame)
+        };
+        assert_eq!(time(0, 1), Some(1), "a host that reports no latency at all");
+        assert_eq!(time(50, 2), Some(2));
+        assert_eq!(time(0, 3), None);
+        assert_eq!(time(50, 4), Some(4));
     }
 
     #[test]

@@ -73,6 +73,11 @@ pub struct Store {
     dir: PathBuf,
 }
 
+/// Reports and logs that get shared leave these out.
+fn note_host_names(hosts: &[HostRecord]) {
+    crate::redact::note_host_names(hosts.iter().flat_map(|h| h.known_addresses()).map(|a| a.address));
+}
+
 impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
@@ -123,10 +128,13 @@ impl Store {
     }
 
     pub fn load_hosts(&self) -> io::Result<Vec<HostRecord>> {
-        Ok(self.read::<StoredHosts>("hosts.json")?.unwrap_or_default().hosts)
+        let hosts = self.read::<StoredHosts>("hosts.json")?.unwrap_or_default().hosts;
+        note_host_names(&hosts);
+        Ok(hosts)
     }
 
     pub fn save_hosts(&self, hosts: &[HostRecord]) -> io::Result<()> {
+        note_host_names(hosts);
         self.write("hosts.json", &StoredHosts { hosts: hosts.to_vec() })
     }
 

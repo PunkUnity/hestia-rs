@@ -493,7 +493,7 @@ impl<T: Clone> Dpb<T> {
         }
     }
 
-    /// Hestia RS: outputs every picture still needed for output, lowest POC first, keeping
+    /// Hestia: outputs every picture still needed for output, lowest POC first, keeping
     /// the reference pictures in the DPB (low-delay mode).
     pub fn output_all(&mut self) -> Vec<Option<T>> {
         let mut pics = vec![];
@@ -506,7 +506,7 @@ impl<T: Clone> Dpb<T> {
 
     /// Bumps the DPB if needed, as described in C.4.5.3.
     pub fn bump_as_needed(&mut self, current_pic: &PictureData) -> Vec<Option<T>> {
-        // Hestia RS: adaptive reference marking may have retired a picture
+        // Hestia: adaptive reference marking may have retired a picture
         // already output in low-delay mode. It can be removed without bumping.
         self.remove_unused();
         let mut pics = vec![];

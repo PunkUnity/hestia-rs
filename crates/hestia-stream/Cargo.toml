@@ -1,6 +1,6 @@
 [package]
 name = "hestia-stream"
-description = "Pure-Rust GameStream data plane (RTSP, control, video, audio, input) for Hestia RS"
+description = "Pure-Rust GameStream data plane (RTSP, control, video, audio, input) for Hestia"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

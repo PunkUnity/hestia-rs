@@ -31,7 +31,7 @@ check_launch() {
         sleep 1
     done
     printf '%s\n' "$logs"
-    echo "::error::Hestia RS did not start its picture-in-picture activity"
+    echo "::error::Hestia did not start its picture-in-picture activity"
     return 1
 }
 

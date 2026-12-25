@@ -119,9 +119,9 @@ struct Renderer {
     #[cfg(target_os = "linux")]
     glass: Option<WindowSurface>,
     /// The picture drawn for the frame being rendered: its stream, when its
-    /// first packet arrived and when it was drawn.
+    /// first packet arrived, when it was drawn and the host's time for it.
     #[cfg(target_os = "linux")]
-    drawn: Option<(Arc<Presentation>, Instant, Instant)>,
+    drawn: Option<(Arc<Presentation>, Instant, Instant, Option<u32>)>,
     /// 10-bit pictures shown as HDR below the window (Linux).
     #[cfg(target_os = "linux")]
     hdr: HdrVideo,
@@ -628,7 +628,7 @@ impl Renderer {
         if presentation.gpu_waiting()
             && let Some(ui) = self.weak.upgrade()
         {
-            // Smoothest kept an earlier picture: the newer one takes the next refresh.
+            // The pacing kept an earlier picture: the newer one takes the next refresh.
             ui.window().request_redraw();
         }
         let Some(result) = self.draw(&frame) else { return };
@@ -656,7 +656,7 @@ impl Renderer {
                 {
                     // An 8-bit or tone-mapped picture: the window shows it.
                     self.hide_hdr();
-                    self.drawn = Some((presentation.clone(), frame.received_at, now));
+                    self.drawn = Some((presentation.clone(), frame.received_at, now, frame.host_time));
                 }
                 #[cfg(target_os = "linux")]
                 if matches!(frame.buffer, FrameBuffer::Native(NativePicture::Dmabuf(_)))
@@ -712,8 +712,8 @@ impl Renderer {
     #[cfg(target_os = "linux")]
     fn after_rendering(&mut self) {
         let drawn = self.drawn.take();
-        if let (Some(glass), Some((stream, received_at, drawn_at))) = (&mut self.glass, drawn) {
-            glass.watch_next_commit(stream, received_at, drawn_at);
+        if let (Some(glass), Some((stream, received_at, drawn_at, host_time))) = (&mut self.glass, drawn) {
+            glass.watch_next_commit(stream, received_at, drawn_at, host_time);
             glass.dispatch();
         }
     }

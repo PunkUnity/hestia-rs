@@ -1,4 +1,4 @@
-# Hestia RS
+# Hestia
 
 A game-streaming client for [Hermes](https://github.com/Open-Pantheon/Hermes), written
 in Rust: a modular core with the whole protocol stack in pure Rust, a UI in
@@ -6,13 +6,13 @@ in Rust: a modular core with the whole protocol stack in pure Rust, a UI in
 replaced), and Linux on Wayland and Android (phones, tablets, Android TV) as
 the first targets.
 
-Hestia RS is made for Hermes. It speaks GameStream because that is what
+Hestia is made for Hermes. It speaks GameStream because that is what
 Hermes speaks today, and uses Hermes' **Hestia protocol v1** extensions on
 top of it: capabilities, session preparation, virtual displays, diagnostics,
 clipboard and server commands. A protocol of its own, sturdier and faster
 over WAN, is a goal for the distant future; until then, GameStream it is.
 
-Sunshine and Apollo speak GameStream too, so Hestia RS may connect to them,
+Sunshine and Apollo speak GameStream too, so Hestia may connect to them,
 but only as a side effect: they aren't a target, nothing is tested against
 them, and features are designed around what Hermes offers. Likewise on the
 desktop, the target is **Wayland**; X11 isn't one.
@@ -29,31 +29,37 @@ Every push to `main` that passes CI replaces the **`nightly`** pre-release
 
 | File | For |
 | --- | --- |
-| `hestia-rs-android-universal.apk` | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
-| `hestia-rs-android-<abi>.apk` | a smaller APK for one ABI (most phones: `arm64-v8a`) |
-| `Hestia-RS-x86_64.AppImage`, `Hestia-RS-aarch64.AppImage` | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
-| `hestia-rs-linux-x86_64.tar.gz`, `hestia-rs-linux-aarch64.tar.gz` | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
+| `hestia-android-universal.apk` | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
+| `hestia-android-<abi>.apk` | a smaller APK for one ABI (most phones: `arm64-v8a`) |
+| `Hestia-x86_64.AppImage`, `Hestia-aarch64.AppImage` | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
+| `hestia-linux-x86_64.tar.gz`, `hestia-linux-aarch64.tar.gz` | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
 | `ui-screenshots.zip` | the screens, rendered headless (phone and desktop) |
 | `SHA256SUMS` | checksums |
 
 [Download theme packs](docs/THEME-DOWNLOADS.md)
 
 On Linux, choose the download matching `uname -m` (`x86_64` or `aarch64` for ARM64).
-To launch the AppImage:
+To install the AppImage:
 
-```sh
-chmod +x "Hestia-RS-$(uname -m).AppImage"
-./Hestia-RS-$(uname -m).AppImage
-```
+1. Put it where it can stay, such as `~/Applications`.
+2. Allow it to run: in the file manager, open its Properties and turn on
+   **Executable** (or run `chmod +x Hestia-*.AppImage`).
+3. Open it once. From then on **Hestia** is in the app menu.
 
-If FUSE is unavailable, add `--appimage-extract-and-run` to the launch command.
+After an update or a move, open the new file once and the menu entry follows
+it. To remove Hestia, delete the AppImage; its menu entry goes away with it
+(after the next login at the latest). To remove only the entry, delete
+`~/.local/share/applications/hestia-rs.desktop`; Hestia does not add it again.
+
+If FUSE is unavailable, start it once from a terminal with
+`--appimage-extract-and-run`; the menu entry then does the same.
 
 Everything else is optional and only enables a feature when present: VA-API
 (libva) and, on ARM boards, GStreamer for hardware decoding; EGL/OpenGL for
 GPU drawing. Without a working OpenGL driver the GUI restarts itself once
 with Slint's software renderer (setting `SLINT_BACKEND` picks one yourself).
 
-With the tarball, extract the entire directory and launch `./hestia-rs/hestia-app`.
+With the tarball, extract the entire directory and launch `./hestia/hestia-app`.
 Keep its sibling `lib/` directory with the binaries when moving them. The
 `hestia` executable is the CLI.
 
@@ -332,7 +338,8 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **Live diagnosis**: every second the client works out whether the network,
   the decoder, the display or the host is the bottleneck (Hestia's
   classifier). The overlay says which and how often it happened in the last
-  five minutes; the report marks each bad second.
+  five minutes; the report marks each bad second. A host that sends fewer
+  frames than asked for is stated as a fact, since the game may be capped.
 - **Stream reports**: every session, including one that fails to start,
   writes a report with the client, host and launch details, what was
   negotiated, events, decoder and video latency figures, per-second
@@ -344,6 +351,12 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   `~/.local/share/hestia-rs/reports/` on Linux (the CLI writes there too).
 - **App log** (Settings → Diagnostics): everything logged since the app
   started, with the hosts' last known state, shared the same way.
+- **Addresses** are masked in reports and the app log: public and Tailscale
+  IPs, and your hosts' domain names, become placeholders such as
+  `[public IPv6 1]`, the same one for the same address. Local addresses stay.
+  The raw logs the app keeps next to them (`app-current.log`,
+  `app-previous.log`) aren't masked, nor are report files saved by older
+  versions, except the latest once you open it in the app.
 - **Debug options**: tap Settings → About seven times (as with Android's
   developer options) to show a Debug section at the end of Settings. It
   keeps every library's Debug lines in the app log and

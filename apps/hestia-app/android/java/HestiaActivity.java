@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
 import android.util.Rational;
@@ -15,6 +16,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
 import android.view.View;
+import android.view.WindowManager;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -29,6 +31,22 @@ public final class HestiaActivity extends NativeActivity {
     private boolean resumed;
     // Kept through a possible mode-changed(false) callback during dismissal.
     private boolean pipSession;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Slint takes the cutout's inset from the window metrics, which
+            // are for a window that covers the cutout. By default Android
+            // moves the window beside it in landscape, and the pages would
+            // leave room for it twice. Slint does not see the cutout on
+            // Android 9 and 10, so the default is right there.
+            WindowManager.LayoutParams attrs = getWindow().getAttributes();
+            attrs.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            getWindow().setAttributes(attrs);
+        }
+        super.onCreate(state);
+    }
 
     // Registered by Rust before enabling the offline tester. The native
     // queue remains a fallback for events that bypass Activity dispatch.

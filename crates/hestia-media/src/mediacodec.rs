@@ -721,7 +721,7 @@ impl Running {
         self.pending.clear();
         self.rendered.clear();
         if let Some((_, schedule)) = &mut self.pacing {
-            *schedule = ReleaseSchedule::default();
+            schedule.flushed();
         }
         Ok(())
     }
@@ -957,8 +957,8 @@ impl Running {
     }
 
     /// Direct output. Balanced pacing always drains: the newest decoded
-    /// picture is released at the next free refresh, and a taken slot
-    /// advances instead of holding codec buffers back. Smoothest keeps the
+    /// picture is released at once, for the next free refresh (see
+    /// [`ReleaseSchedule::next`]). Smoothest keeps the
     /// queued design — each ready picture its own refresh, oldest first,
     /// within the mode's queue limit. Unpaced releases the newest picture
     /// now.
@@ -976,9 +976,10 @@ impl Running {
         }
         let mut paced = None;
         if visible
-            && let Some((clock, schedule)) = &self.pacing
+            && let Some((clock, schedule)) = &mut self.pacing
             && let Some((now, vsync, period)) = clock.latest()
         {
+            learn_renders(self.direct_measurement.as_ref(), schedule, vsync, period);
             if let Some(stats) = stats {
                 stats.display_refresh_ns.store(period as u64, Ordering::Relaxed);
             }
@@ -1067,13 +1068,21 @@ impl Running {
                 self.discard_older(older, visible, stats)?;
             }
             slot = Some(first);
+        } else if visible && let Some((_, schedule)) = &self.pacing {
+            slot = Some(schedule.unpaced(monotonic_ns()));
         }
+        let released: Vec<i64> = ready
+            .iter()
+            .filter(|_| paced.is_some())
+            .map(|(buffer, _)| buffer.info().presentation_time_us())
+            .collect();
+        let first = slot;
         let Some(&(_, timing)) = ready.front() else {
             return Ok(None);
         };
         let mut last = None;
-        while let Some((buffer, _)) = ready.pop_front() {
-            if let Err(e) = self.release_direct(buffer, visible, slot) {
+        while let Some((buffer, timing)) = ready.pop_front() {
+            if let Err(e) = self.release_direct(buffer, timing.host_time, visible, slot) {
                 for (buffer, _) in ready {
                     let _ = self.codec.release_output_buffer(buffer, false);
                 }
@@ -1085,6 +1094,12 @@ impl Running {
         // Later output waits for the refresh after the last one taken.
         if let (Some(taken), Some((_, schedule))) = (last, &mut self.pacing) {
             schedule.released(taken);
+            if let (Some((now, _, _)), Some(mut slot)) = (paced, first) {
+                for pts in released {
+                    schedule.expect_render(pts, now, slot);
+                    slot = slot.following();
+                }
+            }
         }
         out.width = self.width as u32;
         out.height = self.height as u32;
@@ -1093,27 +1108,14 @@ impl Running {
     }
 
     /// Balanced pacing: always drain the codec, releasing the newest
-    /// decoded picture at the next free refresh. A taken slot advances to
-    /// the next free one instead of holding output in the codec, and a
-    /// timeline that drifted a whole burst into the future re-anchors from
-    /// now instead of being chased, so pictures are never presented a
-    /// burst late.
+    /// decoded picture for the next free refresh, or in place of the last
+    /// one when that is too far away (see [`ReleaseSchedule::next`]).
     fn drain_direct_balanced(
         &mut self,
         out: &mut DecodedFrame,
         stats: Option<&DecodeStats>,
         visible: bool,
     ) -> Result<Option<FrameTiming>, String> {
-        let mut slot = None;
-        if visible
-            && let Some((clock, schedule)) = &mut self.pacing
-            && let Some((now, vsync, period)) = clock.latest()
-        {
-            if let Some(stats) = stats {
-                stats.display_refresh_ns.store(period as u64, Ordering::Relaxed);
-            }
-            slot = schedule.next(now, vsync, period);
-        }
         let mut newest = None;
         loop {
             match self.codec.dequeue_output_buffer(Duration::ZERO) {
@@ -1184,6 +1186,27 @@ impl Running {
         let Some((buffer, timing)) = newest else {
             return Ok(None);
         };
+        let mut slot = None;
+        let mut released_at = 0;
+        if visible
+            && let Some((clock, schedule)) = &mut self.pacing
+            && let Some((now, vsync, period)) = clock.latest()
+        {
+            learn_renders(self.direct_measurement.as_ref(), schedule, vsync, period);
+            let release = schedule.next(now, vsync, period);
+            if let Some(stats) = stats {
+                stats.display_refresh_ns.store(period as u64, Ordering::Relaxed);
+                let later = release.is_some_and(|release| release.later);
+                stats.paced_later.fetch_add(u64::from(later), Ordering::Relaxed);
+                let replaces = release.is_some_and(|release| release.replaces);
+                stats.paced_catch_up.fetch_add(u64::from(replaces), Ordering::Relaxed);
+            }
+            slot = release.map(|release| release.slot);
+            released_at = now;
+        } else if visible && let Some((_, schedule)) = &self.pacing {
+            released_at = monotonic_ns();
+            slot = Some(schedule.unpaced(released_at));
+        }
         let pts = buffer.info().presentation_time_us();
         // Visible buffers need a timestamp on the display clock. Use the
         // scheduled slot for Balanced, or the current time for immediate
@@ -1191,7 +1214,7 @@ impl Running {
         let release = if visible {
             let target_ns = slot.map_or_else(monotonic_ns, |slot| slot.timestamp_ns);
             if let Some(measurement) = &self.direct_measurement {
-                measurement.expect_callback(pts, target_ns);
+                measurement.expect_callback(pts, target_ns, timing.host_time);
             }
             self.codec.release_output_buffer_at_time(buffer, target_ns)
         } else {
@@ -1203,6 +1226,7 @@ impl Running {
         release.map_err(|e| format!("release output: {e:?}"))?;
         if let (Some(slot), Some((_, schedule))) = (slot, &mut self.pacing) {
             schedule.released(slot);
+            schedule.expect_render(pts, released_at, slot);
         }
         out.width = self.width as u32;
         out.height = self.height as u32;
@@ -1231,7 +1255,13 @@ impl Running {
 
     /// Releases a Direct picture: to the display at `slot` (or now when
     /// unpaced) while visible, otherwise unrendered.
-    fn release_direct(&self, buffer: OutputBuffer<'_>, visible: bool, slot: Option<DisplaySlot>) -> Result<(), String> {
+    fn release_direct(
+        &self,
+        buffer: OutputBuffer<'_>,
+        host_time: Option<u32>,
+        visible: bool,
+        slot: Option<DisplaySlot>,
+    ) -> Result<(), String> {
         let pts = buffer.info().presentation_time_us();
         // Visible buffers need a timestamp on the display clock. Use the
         // scheduled slot when paced, or the current time for immediate
@@ -1239,7 +1269,7 @@ impl Running {
         let release = if visible {
             let target_ns = slot.map_or_else(monotonic_ns, |slot| slot.timestamp_ns);
             if let Some(measurement) = &self.direct_measurement {
-                measurement.expect_callback(pts, target_ns);
+                measurement.expect_callback(pts, target_ns, host_time);
             }
             self.codec.release_output_buffer_at_time(buffer, target_ns)
         } else {
@@ -1377,6 +1407,21 @@ fn record_input_stall(stalls: &mut VecDeque<Instant>, now: Instant) -> bool {
         return true;
     }
     false
+}
+
+/// Hands the render times that came in since the last call to the pacing.
+fn learn_renders(
+    measurement: Option<&crate::direct_video::Measurement>,
+    schedule: &mut ReleaseSchedule,
+    vsync: i64,
+    period: i64,
+) {
+    for (pts, render_ns) in measurement
+        .into_iter()
+        .flat_map(crate::direct_video::Measurement::take_rendered)
+    {
+        schedule.rendered(pts, render_ns, vsync, period);
+    }
 }
 
 fn record_superseded(stats: Option<&DecodeStats>, count: u64) {

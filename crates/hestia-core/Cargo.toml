@@ -1,6 +1,6 @@
 [package]
 name = "hestia-core"
-description = "UI-agnostic client facade for Hestia RS: identity, host registry, pairing, apps and launch"
+description = "UI-agnostic client facade for Hestia: identity, host registry, pairing, apps and launch"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

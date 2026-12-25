@@ -224,9 +224,39 @@ pub fn device_summary() -> Option<String> {
     None
 }
 
+/// Whether the display has the minimal picture processing (a TV's game or low
+/// latency mode) that [`set_stream_mode`] asks for. None off Android.
+pub(crate) fn minimal_processing_support() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        let mut support = None;
+        let result = with_helper(|env, activity, helper| {
+            use jni::objects::{JString, JValue};
+            let value = env
+                .call_static_method(
+                    helper,
+                    "minimalProcessingSupport",
+                    "(Landroid/app/Activity;)Ljava/lang/String;",
+                    &[JValue::Object(activity)],
+                )?
+                .l()?;
+            support = Some(env.get_string(&JString::from(value))?.into());
+            Ok(())
+        });
+        match (&support, result) {
+            (_, Err(e)) => log::warn!("asking about minimal picture processing failed: {e}"),
+            (Some(support), _) => log::info!("minimal picture processing: {support}"),
+            _ => {}
+        }
+        support
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
 /// Streaming on/off: on Android, the chosen orientation, system bars
-/// hidden, screen kept on, Wi-Fi out of power save. Nothing on desktop (the
-/// window's full screen is its own toggle).
+/// hidden, screen kept on, minimal picture processing, Wi-Fi out of power
+/// save. Nothing on desktop (the window's full screen is its own toggle).
 pub fn set_stream_mode(on: bool, orientation: hestia_core::StreamOrientation) {
     #[cfg(target_os = "android")]
     {

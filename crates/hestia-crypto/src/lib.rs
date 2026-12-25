@@ -1,4 +1,4 @@
-//! Cryptography for Hestia RS: the client identity (RSA key + self-signed
+//! Cryptography for Hestia: the client identity (RSA key + self-signed
 //! certificate) and the primitives of the GameStream pairing handshake.
 //!
 //! Everything here is pure Rust so the same code builds for Linux and Android

@@ -4083,7 +4083,7 @@ impl Parser {
                 hdr.offset_len_minus1 = r.read_ue_max(31)?;
                 for i in 0..hdr.num_entry_point_offsets as usize {
                     let num_bits = usize::from(hdr.offset_len_minus1 + 1);
-                    // Hestia RS: wavefront streams with 32x32 CTBs (x265's
+                    // Hestia: wavefront streams with 32x32 CTBs (x265's
                     // default) have more entry points than this array holds
                     // from 1080p up. Nothing reads the offsets, so the rest
                     // are parsed and dropped instead of indexing past it.

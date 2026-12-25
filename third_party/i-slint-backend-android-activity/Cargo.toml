@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
 #
 # Vendored from slint v1.19.0 (internal/backends/android-activity) for
-# Hestia RS, with two changes (see PATCHES.md): an application input hook
+# Hestia, with two changes (see PATCHES.md): an application input hook
 # and mouse-wheel support. Used through [patch.crates-io] in the root
 # Cargo.toml; keep the version equal to the slint version pinned there.
 
 [package]
 name = "i-slint-backend-android-activity"
-description = "Android backend for Slint (Hestia RS patches)"
+description = "Android backend for Slint (Hestia patches)"
 categories = ["gui", "os::android-apis"]
 keywords = ["android", "mobile", "gui", "ui", "native-activity"]
 authors = ["Slint Developers <info@slint.dev>"]

@@ -1,6 +1,6 @@
 # Roadmap
 
-Where Hestia RS stands, milestone by milestone. **Now:** it streams from
+Where Hestia stands, milestone by milestone. **Now:** it streams from
 Hermes hosts on Linux and Android, with noticeable lag; finding where that
 lag comes from is the current priority.
 
@@ -103,4 +103,4 @@ not a goal: no item here exists for them.
 ## Later (no timeline)
 
 - [ ] Hestia's own streaming protocol, sturdier and faster over WAN. Until
-      then Hestia RS uses GameStream, which is what Hermes speaks today.
+      then Hestia uses GameStream, which is what Hermes speaks today.

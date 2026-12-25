@@ -1,12 +1,12 @@
-# Make a Hestia RS theme pack
+# Make a Hestia theme pack
 
 ## Install a pack
 
 1. Download a starter ZIP or choose a pack someone shared. Keep the ZIP intact. [Theme downloads](THEME-DOWNLOADS.md)
-2. In Hestia RS, open **Settings → Appearance → Theme → Load Theme Pack from File** and select the ZIP.
+2. In Hestia, open **Settings → Appearance → Theme → Load Theme Pack from File** and select the ZIP.
 3. Preview the result and tap **Save** to add it to the theme list and use it on this device. **Back** discards the preview. If you import a new revision with the same pack ID, Save replaces that entry.
 
-To remove themes from your list, open **Settings → Appearance → Theme → Manage themes**, check any built-in or imported themes, and choose **Remove selected**. If the active theme is removed, Hestia RS selects an available theme. An empty list uses the default appearance. Choose **Restore built-in themes** in the same menu to bring back the built-ins, or load a ZIP again to bring back an imported pack.
+To remove themes from your list, open **Settings → Appearance → Theme → Manage themes**, check any built-in or imported themes, and choose **Remove selected**. If the active theme is removed, Hestia selects an available theme. An empty list uses the default appearance. Choose **Restore built-in themes** in the same menu to bring back the built-ins, or load a ZIP again to bring back an imported pack.
 
 **Settings → Loading screen** offers Flame, Pulse, Orbit and Still. Each uses the current theme palette. Frosted Glass adds ice and glints, and Electric sends arcs around the progress bar. With Dark Rainbow, the rings carry color outward in Pulse, the lights change hue as they travel in Orbit, and the Flame colors rise with the embers. Still pauses the artwork and theme effects. Preview any combination in Settings without connecting to a host.
 
@@ -45,4 +45,4 @@ This example changes the buttons and focus glow.
 
 Use `#RRGGBB` for colors. The `surface`, `card`, `card-hover`, `glow`, and `scrim` roles also accept `#RRGGBBAA` for transparency. Check text against its surface, and check accent text against all three accent button states. [Full starter manifest](../tools/theme-packs/harbor/manifest.json)
 
-Hestia RS accepts ZIPs up to 256 KB containing a single `manifest.json` at the archive root. The file may be stored or deflated. Version 1 packs carry palette data, and the app supplies the visual effects and loading animations.
+Hestia accepts ZIPs up to 256 KB containing a single `manifest.json` at the archive root. The file may be stored or deflated. Version 1 packs carry palette data, and the app supplies the visual effects and loading animations.

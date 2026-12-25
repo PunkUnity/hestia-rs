@@ -1,6 +1,6 @@
 # Video pipeline
 
-How a frame travels from the host to the screen in Hestia RS, what each
+How a frame travels from the host to the screen in Hestia, what each
 platform does differently, which settings change it, and how to tell from a
 stream report where time goes.
 
@@ -93,7 +93,7 @@ brightness to the client display** for that app in Hermes. The Android
 switch is on by default and can be turned off for the device. The feature
 uses HDR10 output. The HDR10+ and Dolby Vision modes have separate controls.
 
-Hestia RS checks for a hardware HDR decoder at the requested resolution and
+Hestia checks for a hardware HDR decoder at the requested resolution and
 frame rate and selects direct playback for the session. HDR10+ also needs
 a compatible display and decoder, support on the host, and a shared
 10-bit HEVC or AV1 mode. Playback can fall back to HDR10 or SDR. The stream
@@ -131,7 +131,7 @@ luminance of this screen".
 ### HDR on Linux (beta)
 
 In **Settings → High Definition Media**, **HDR (beta)** asks the host for
-HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
+HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia offers
 10-bit only when all of these hold when the stream starts:
 
 * the VA-API driver decodes the codec in 10 bits (for PyroWave, see
@@ -292,11 +292,11 @@ run time, so GStreamer stays optional.
 
 ### MediaCodec Direct video (Android)
 
-For HEVC Main 10 in Direct video, Hestia RS uses the vendor's
+For HEVC Main 10 in Direct video, Hestia uses the vendor's
 `vdec-lowlatency` option on Realtek Codec2 decoders. Android's standard
 `low-latency` option can leave some TCL TVs waiting for frames.
 
-If this Realtek decoder fails to start or stalls, Hestia RS tries once with
+If this Realtek decoder fails to start or stalls, Hestia tries once with
 its low-latency options disabled. Three input timeouts within ten seconds
 also trigger recovery on this path.
 
@@ -348,9 +348,9 @@ installing `nasm`, rebuild it: `cargo clean -p openh264-sys2`.
 ## 4. Presentation
 
 The decoder thread hands each picture to a presenter (`presentation.rs` in
-`hestia-frontend`), which keeps only the newest one in a `PictureMailbox`
-shared with the UI thread. A newer picture replaces one that was not shown
-yet (counted as "replaced before handoff" / "replaced before draw"). The
+`hestia-frontend`), which keeps the newest one in a `PictureMailbox`
+shared with the UI thread. By default a newer picture replaces one that was
+not shown yet (counted as "replaced before handoff" / "replaced before draw"). The
 renderers below belong to the Slint shell (`apps/hestia-app`); another UI
 toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
 
@@ -358,7 +358,7 @@ toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
   them into an image on the event loop, then creates a texture for that image
   and uploads it, every frame.
 * **Native pictures** only request a redraw. The window's GPU renderer takes
-  the newest one inside Slint's rendering notifier, with Slint's GL context
+  the next one inside Slint's rendering notifier, with Slint's GL context
   current, and draws it into one RGBA texture that the stream view keeps
   showing as a borrowed texture. Every bit of GL state it changes is put
   back afterwards.
@@ -401,6 +401,67 @@ each one reaches the screen up to a refresh sooner. KWin does this for a
 full-screen window when Display settings → "Allow tearing in full screen"
 is on; elsewhere the hint changes nothing. The report counts the frames the
 compositor showed that way.
+
+Settings → **Video frame pacing** decides which native picture a refresh
+draws (Direct video on Android has its own schedule, `pacing.rs`):
+
+* *Prefer lowest latency* (default): the newest. When a picture is late, one
+  refresh repeats the old picture and the next drops one of the two that
+  arrived together.
+* *Smoothest*: keeps one earlier picture and draws it first, so two that
+  arrive together take successive refreshes. Unless the display is faster
+  than the stream, the pictures then stay one refresh behind until another
+  late one uses that up.
+* *Balanced*: like Smoothest, but when every picture of two seconds had to
+  wait for the display (4 ms or more), it drops one to return to the lowest
+  delay (*of these, dropped to catch up* in the report). When that did not
+  help, because the window is slow or the pictures arrive just too late for a
+  refresh, it waits twice as long before the next try, up to 64 seconds. With
+  a picture late about once a second it behaves like Smoothest, delay
+  included; the rarer late pictures are, the closer it gets to the lowest
+  latency, in delay and in drops. It can drop more than the lowest latency
+  when the stream is slightly faster than the display. On displays of 120 Hz
+  and more a wait is often shorter than 4 ms, so it catches up less often. A
+  stream much faster than the display (90 fps on 60 Hz) stays behind, as with
+  Smoothest: a drop would not shorten that queue.
+
+Pictures converted on the CPU are not paced: the newest one is shown.
+
+A simulation (not a measurement) in `picture_mailbox.rs` compares the three:
+`cargo test -p hestia-media costs_less_delay -- --nocapture`.
+
+Direct video on Android has no window that draws; there the pacing decides
+which refresh a decoded picture is released for (`pacing.rs`):
+
+* *Prefer lowest latency* releases the newest picture for right now. Of two
+  released within one refresh, the display shows only the newer one.
+* *Balanced* also releases the newest picture at once, but for a refresh of its
+  own: the next one a picture can still make, or the one after it when that is
+  taken. If that is taken too, as in a burst, the picture replaces the last
+  one, and so does the first picture after a burst, so its delay doesn't stay.
+  When every picture of two seconds had to wait for an earlier one, one is
+  replaced to bring the delay down. When that lasted less than a second, the
+  next try waits twice as long, up to 64 seconds. When clearly more pictures
+  come than the display has refreshes, as with 120 fps at 60 Hz, none waits:
+  each refresh gets the newest. Nothing stays in the codec, and a release is
+  never timed before an earlier one.
+* *Smoothest* shows pictures oldest first, one per refresh, in a queue of up to
+  50 ms. While it is full, output waits in the codec; of more pictures than
+  fit, the oldest are dropped.
+
+*The next refresh a picture can make* depends on the device. A phone may need a
+few milliseconds from the release to the refresh, a TV about a whole refresh.
+Balanced and Smoothest start with half a refresh before the vsync timestamps
+and then learn both the real refreshes and the time needed from the system's
+render times (Android 13+). The time stays between a quarter of a refresh and
+two refreshes. It grows only when more pictures missed a refresh than made it
+with less time, and a longer time is forgotten within half a minute or so.
+Without render times the start values stay. When no time within the bounds
+explains them, the start values apply for 2 seconds and learning starts over;
+each time in a row doubles that, up to 64 seconds. The same happens when
+pictures also appear halfway between the refreshes Android reports, as on a
+120 Hz display that gives the app 60 Hz. Render times that are off
+by a constant few milliseconds can't be told apart from refreshes that are.
 
 ## 5. Cost per 1080p frame (desktop)
 
@@ -446,19 +507,81 @@ The report's video sections, from the network to the screen:
   many were replaced before being shown; on Wayland, how many frames with a
   new picture the compositor showed, discarded (a newer one replaced them),
   showed without a copy, or showed without waiting for a refresh (tearing).
+  *Replaced before draw* includes the pictures dropped to catch up.
+  *Variable refresh* is what the compositor reported, not proof that the
+  panel's rate changed: *reported for 1180 of 1200 pictures* counts the ones
+  shown without a constant refresh rate, *not reported (fixed 60.0 Hz)* means
+  every one had a constant rate (the latest is shown), and *cannot tell* means
+  there was no feedback, or gamescope, which always reports a fixed rate.
+  Pictures on the HDR surface have no feedback and are named separately.
+  *Refreshes between new pictures, estimated from timing* leaves out pictures
+  without a constant rate, and says so when there were any.
+* **Frame rhythm**: where motion becomes uneven. The host puts a time on each
+  picture (the RTP timestamp, 90 kHz). For each picture and the one before it,
+  the report compares the gap between the host's times with the gap between
+  the same two pictures when they arrived (first packet), were decoded and
+  were shown. Only gaps are compared, so the clocks need not agree.
+  * *Uneven motion* is the short answer: *already in the host's times*, *added
+    after the host's times* (and at which of those stages it can be seen), both,
+    *little*, or *cannot tell* with the reason. More than one uneven gap in a
+    hundred counts.
+  * *Host's frame times* counts gaps that differ from the gap before by more
+    than half a frame (8.5 ms at 60 fps). A game that runs below the stream's
+    rate, or a desktop that only changes now and then, has many.
+  * *As pictures arrive* / *as they are decoded* / *as they are shown* count
+    gaps that are more than half a frame off the host's, and say by how much
+    (p50/p95/p99). One late picture makes two: a long gap and a short one. A
+    display that isn't at a multiple of the stream's rate is off by up to one
+    of its refreshes. That can stay under the limit and show only in the
+    percentiles: 40 fps on a 60 Hz display is always off by 8.3 ms.
+  * Pictures the pacing skipped or the network lost are no error by themselves:
+    the next one shown is compared with the last one shown, by both clocks.
+    They still make motion coarser, so *uneven motion* adds how many of the
+    pictures that arrived have no time on screen, when that is more than one
+    in a hundred. Pictures the host repeated are passed over, and so are gaps
+    over 250 ms (pauses, restarts).
+  * **The host's times are not the game's.** Hermes takes them at capture, and
+    0.8.1 and older move one within a quarter of a frame of a steady beat onto
+    that beat. An even host line doesn't prove that the game was even.
+  * The shown times come from the compositor (Wayland, not for pictures on the
+    HDR surface) or, on Android 13+, from direct video's render callbacks.
+    Without them the line stops at the decoder and says so. *Cannot tell*
+    about the host means its times stand still, run backwards or don't run at
+    90 kHz, as with hosts that don't send any.
 * **Direct video** (Android): releases to the surface and the system's
   render callbacks (Android 13+). *Visible buffer release to render (system
   clock)* is the time from a picture's release to the refresh that showed
   it, as the system reports it; *… to callback arrival* adds the callback's
   own delivery. Pictures are released for the current system time, which
   lets the window replace one still waiting for the screen with a newer one
-  instead of queuing both.
-* **Settings**: whether hardware decoding and the GPU path were on.
+  instead of queuing both; *Balanced* and *Smoothest* time them half a refresh
+  before the one they are meant for.
+  *Released but not confirmed on screen* counts the releases whose callback
+  hadn't come after 5 seconds. Most of them were replaced by a newer picture for
+  the same refresh, but a callback can also get lost. *Pictures queued for a
+  later refresh* and *pictures dropped to catch up* are the pacing's own
+  decisions; the latter includes the pictures Balanced replaced in a burst or
+  because the stream is faster than the display.
+* **Settings**: whether hardware decoding and the GPU path were on, and the
+  frame pacing (on Android only where it takes effect).
 
 The live diagnosis (stats overlay, and per second in the report) blames
-**decode** when decoding plus conversion takes more than 60% of the frame
-time, and **display** when decoded pictures are replaced before being shown
-(more than 2%).
+**decode** when fewer pictures come out of the decoder than went in for two
+seconds, and **client frame drops** when the client discards more than 5% of
+the decoded pictures (at least three in a second) instead of showing them. A
+picture discarded now and then is only counted.
+
+**Fewer frames from the host** states that the host averaged less than 90% of
+the requested frame rate over five seconds, at least three of them below it,
+while the picture was moving and nothing was lost on the way. It isn't an error, so it has no warning sign and isn't
+counted as a spike: a game capped at 30 fps looks like this. When it isn't
+intended, look at the game, the capture or the encoder on the host. It says
+nothing while the picture stands still, when Hermes only repeats it now and
+then (told by the bitrate; PyroWave spends as much on still pictures, so it is
+never judged). Any other verdict goes first.
+
+The summary's *Frames* line adds up a session: what the host sent of what was
+asked for, what the network lost, and what the client skipped or discarded.
 
 ### Chasing lag
 

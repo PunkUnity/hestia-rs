@@ -9,7 +9,7 @@ import unittest
 from native_media import pair_error, read_report
 
 
-REPORT = """Hestia RS stream report — Test app on 192.0.2.17
+REPORT = """Hestia stream report — Test app on 192.0.2.17
 == Summary
   Result: stopped after 1 s
 == Settings

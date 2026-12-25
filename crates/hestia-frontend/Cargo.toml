@@ -1,6 +1,6 @@
 [package]
 name = "hestia-frontend"
-description = "Hestia RS's graphical client without a UI toolkit: app logic, input, system services and video presentation behind a toolkit-neutral port"
+description = "Hestia's graphical client without a UI toolkit: app logic, input, system services and video presentation behind a toolkit-neutral port"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
