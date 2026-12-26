@@ -575,15 +575,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           short=${GITHUB_SHA::7}
+          link() { echo "[$1]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/nightly/$2)"; }
           {
-            echo "Automatic build of \`main\` at ${GITHUB_SHA} ($(date -u '+%Y-%m-%d %H:%M UTC'))."
+            echo "### Download"
+            echo "- **Android** phones, tablets, TVs, Chromebooks: $(link hestia-android-universal.apk hestia-android-universal.apk)"
+            echo "- **Linux PC** (x86_64): $(link Hestia-x86_64.AppImage Hestia-x86_64.AppImage)"
+            echo "- **Linux on ARM64** (aarch64): $(link Hestia-aarch64.AppImage Hestia-aarch64.AppImage)"
             echo
-            echo "- **Android:** \`hestia-android-universal.apk\` (phones, tablets, Android TV, Chromebooks: every ABI built in this run: $(cd dist && ls hestia-android-*.apk 2>/dev/null | grep -v universal | sed 's/hestia-android-//; s/\.apk//' | paste -sd ' ' -)), or the smaller per-ABI \`hestia-android-<abi>.apk\` (most phones: arm64-v8a)"
+            echo "Other files:"
+            echo "- Smaller APKs for one kind of processor (most phones: arm64-v8a): $(cd dist && for apk in hestia-android-*.apk; do
+              abi=${apk#hestia-android-}; abi=${abi%.apk}
+              [ "$abi" = universal ] || link "$abi" "$apk"
+            done | paste -sd ' ' -)"
             for arch in x86_64 aarch64; do
-              echo "- **Linux GUI ($arch):** \`Hestia-$arch.AppImage\` (GUI and PyroWave in one file)"
-              echo "- **Linux GUI and CLI ($arch):** \`hestia-linux-$arch.tar.gz\` (needs libopus, ALSA, libva, libgbm and a recent glibc)"
+              echo "- Linux app and command line ($arch): $(link "hestia-linux-$arch.tar.gz" "hestia-linux-$arch.tar.gz") (needs libopus, ALSA, libva, libgbm and a recent glibc)"
             done
-            echo "- **Screenshots:** \`ui-screenshots.zip\` (phone and desktop, rendered headless)"
+            echo "- Screenshots, rendered headless: $(link ui-screenshots.zip ui-screenshots.zip)"
+            echo
+            echo "Automatic build of \`main\` at ${GITHUB_SHA} ($(date -u '+%Y-%m-%d %H:%M UTC'))."
             echo
             if git rev-parse -q --verify refs/tags/nightly >/dev/null; then
               echo "### Changes since the previous nightly"

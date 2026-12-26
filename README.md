@@ -1,5 +1,13 @@
 # Hestia
 
+**Download the newest version:**
+
+[![Download for Android (APK)](https://img.shields.io/badge/Android-APK-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-universal.apk)
+[![Download for Linux PCs (x86_64 AppImage)](https://img.shields.io/badge/Linux%20PC-AppImage-1793D1?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-x86_64.AppImage)
+[![Download for Linux on ARM64 (aarch64 AppImage)](https://img.shields.io/badge/Linux%20ARM64-AppImage-1793D1?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-aarch64.AppImage)
+
+Other files, checksums and how to install: [Download](#download).
+
 A game-streaming client for [Hermes](https://github.com/Open-Pantheon/Hermes), written
 in Rust: a modular core with the whole protocol stack in pure Rust, a UI in
 [Slint](https://slint.dev) that sits behind a port (so the toolkit can be
@@ -24,17 +32,17 @@ desktop, the target is **Wayland**; X11 isn't one.
 
 ## Download
 
-Every push to `main` that passes CI replaces the **`nightly`** pre-release
-(Releases page) with:
+Every push to `main` that passes CI replaces the **[`nightly`](https://github.com/Open-Pantheon/hestia/releases/tag/nightly)**
+pre-release. These links always give the newest files:
 
 | File | For |
 | --- | --- |
-| `hestia-android-universal.apk` | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
-| `hestia-android-<abi>.apk` | a smaller APK for one ABI (most phones: `arm64-v8a`) |
-| `Hestia-x86_64.AppImage`, `Hestia-aarch64.AppImage` | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
-| `hestia-linux-x86_64.tar.gz`, `hestia-linux-aarch64.tar.gz` | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
-| `ui-screenshots.zip` | the screens, rendered headless (phone and desktop) |
-| `SHA256SUMS` | checksums |
+| [`hestia-android-universal.apk`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-universal.apk) | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
+| Android only: [`arm64-v8a`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-arm64-v8a.apk), [`armeabi-v7a`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-armeabi-v7a.apk), [`x86_64`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-x86_64.apk), [`x86`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-x86.apk) | a smaller APK for one ABI (most phones: `arm64-v8a`) |
+| [`Hestia-x86_64.AppImage`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-x86_64.AppImage), [`Hestia-aarch64.AppImage`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-aarch64.AppImage) | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
+| [`hestia-linux-x86_64.tar.gz`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-linux-x86_64.tar.gz), [`hestia-linux-aarch64.tar.gz`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-linux-aarch64.tar.gz) | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
+| [`ui-screenshots.zip`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/ui-screenshots.zip) | the screens, rendered headless (phone and desktop) |
+| [`SHA256SUMS`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/SHA256SUMS) | checksums |
 
 [Download theme packs](docs/THEME-DOWNLOADS.md)
 
