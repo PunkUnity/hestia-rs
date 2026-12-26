@@ -459,8 +459,9 @@ export component StreamView inherits Rectangle {
         // Cursor mode: the host's cursor, drawn locally from the state
         // messages the host publishes. Placed against the video rectangle so
         // it tracks the picture through resizes, zoom and pan; the arrow's
-        // tip (its hotspot) lands on the host's cursor position.
-        if root.cursor-visible: Image {
+        // tip (its hotspot) lands on the host's cursor position. The menu has
+        // the device's own pointer.
+        if root.cursor-visible && !root.menu-open: Image {
             width: root.cursor-size;
             height: root.cursor-size;
             x: video.x + root.cursor-nx * video.width - root.cursor-size * root.cursor-hotspot;

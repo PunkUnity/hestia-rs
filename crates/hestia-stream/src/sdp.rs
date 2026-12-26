@@ -413,9 +413,9 @@ pub fn build_announce(p: &AnnounceParams) -> String {
     a("x-nv-video[0].dynamicRangeMode", u8::from(p.format.ten_bit).to_string());
     // Always state the cursor preference: "1" = the client draws the host
     // cursor from cursor-state messages, "0" = the host burns it into video.
-    // Sending it explicitly makes this session authoritative, so the host's
-    // global default (for clients that express no preference, e.g. Moonlight)
-    // can never override the user's choice here.
+    // Without it the host's default for clients that express no preference
+    // (e.g. Moonlight) would apply. "1" is only a request: a host that can't
+    // or won't leave the cursor out of the video keeps it there.
     a(
         "x-hermes-video[0].cursorMode",
         if p.cursor_mode { "1" } else { "0" }.into(),

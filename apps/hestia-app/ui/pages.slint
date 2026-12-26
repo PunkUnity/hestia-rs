@@ -2403,7 +2403,7 @@ export component SettingsPage inherits Page {
                         }
                         SwitchRow {
                             label: "Draw host cursor locally";
-                            hint: "On: this device draws the host's cursor as a crisp overlay that tracks it over the control channel — sharper and smoother than video. Off: the host's cursor is burned into the video instead. Your choice is sent to the host and always wins; apps without this setting follow the host's default. Needs a host that supports cursor mode";
+                            hint: "On: this device draws the host's cursor as a crisp overlay that tracks it over the control channel — sharper and smoother than video. Off: the host's cursor is burned into the video instead. Your choice is sent to the host. Needs a host that supports cursor mode and has it turned on; otherwise the cursor stays in the video";
                             checked <=> root.draw-host-cursor;
                             want-focus: root.at(root.cursor-row);
                             nav(k) => { return root.move(root.cursor-row, k); }

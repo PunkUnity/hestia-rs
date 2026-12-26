@@ -364,50 +364,122 @@ struct Totals {
     direct_surface_generation: Option<u64>,
 }
 
-/// The newest cursor state the host published (cursor mode), normalized
-/// against the captured output so the overlay can position it against the
-/// frame the app shows. `visible` already folds in position validity.
-#[derive(Debug, Default, Clone, Copy)]
-struct CursorSlot {
+/// For how long, on top of the round trip, a local position wins over the
+/// host's: a state the host sent before it saw the input would pull the arrow
+/// back. Covers the host's own delay until its cursor has moved.
+const LOCAL_CURSOR_HOLD: Duration = Duration::from_millis(250);
+
+/// The largest hotspot expected, in pixels of the host's output. A settled
+/// host position further from the local one means the cursor was moved.
+const MAX_HOTSPOT: f32 = 64.0;
+
+/// The host repeats its cursor state every second. Without one for this long
+/// the channel died, or the cursor went back into the video.
+const CURSOR_STALE: Duration = Duration::from_secs(3);
+
+/// What the cursor overlay shows (cursor mode), decided from the local
+/// absolute input and the host's cursor states. Local input positions the
+/// arrow at once, without a round trip through the host. Shortly after it the
+/// host's position counts again, so the arrow also follows a game, another
+/// person, trackpad motion and a captured mouse. Whether there is a cursor to
+/// draw is always the host's call.
+#[derive(Debug, Default)]
+struct CursorState {
+    /// Normalized against the captured output.
     nx: f32,
     ny: f32,
-    visible: bool,
+    /// The position means something (the host's cursor can be off-screen).
+    placed: bool,
+    host_visible: bool,
+    /// When the newest host state arrived. `None` before the first one and
+    /// after they stopped: the video may carry the cursor then, and an arrow
+    /// drawn here would double it.
+    host_at: Option<Instant>,
+    /// When the last local absolute input arrived. `None` once a host
+    /// position took over from it.
+    local_at: Option<Instant>,
+    /// From the host's position to the cursor's tip, in the host's pixels.
+    /// Hosts may report the corner of the cursor image and don't know its
+    /// hotspot, so it is measured after each local input.
+    hotspot: (f32, f32),
+    round_trip: Duration,
+    /// The stream is over; late events change nothing any more.
+    ended: bool,
 }
 
-/// The cursor overlay's state for one stream (cursor mode), shared by the
-/// session listener and the active stream. Drawn the Moonlight way: local
-/// absolute input positions the overlay directly — the position never makes
-/// a round trip through the host, so the arrow moves with the pointer
-/// instead of chasing it over the network. The host's `CursorState` is the
-/// fallback for pointers we do not drive (trackpad motion, pointer capture,
-/// another device's mouse) and keeps a still cursor on screen through its
-/// keepalive.
+impl CursorState {
+    /// A local absolute input at `point` in a video of `size`. False when the
+    /// host doesn't leave the cursor to us.
+    fn local(&mut self, point: (f32, f32), size: (f32, f32), now: Instant) -> bool {
+        if self.ended || self.host_at.is_none() || size.0 < 1.0 || size.1 < 1.0 {
+            return false;
+        }
+        // The same clamp the absolute pointer packet gets: the overlay must
+        // sit where the host puts its cursor, at the video's edge.
+        self.nx = (point.0 / size.0).clamp(0.0, 1.0);
+        self.ny = (point.1 / size.1).clamp(0.0, 1.0);
+        self.placed = true;
+        self.local_at = Some(now);
+        true
+    }
+
+    /// The host's cursor state: `position` in an output of `size`, `None`
+    /// when the host has none.
+    fn host(&mut self, position: Option<(i32, i32)>, size: (u32, u32), visible: bool, now: Instant) -> bool {
+        if self.ended {
+            return false;
+        }
+        self.host_at = Some(now);
+        self.host_visible = visible;
+        let hold = LOCAL_CURSOR_HOLD + self.round_trip;
+        let held = self.local_at.is_some_and(|at| now.saturating_duration_since(at) < hold);
+        // Without a size nothing sane to normalize against.
+        if !held && size.0 >= 1 && size.1 >= 1 {
+            self.placed = position.is_some();
+            if let Some((x, y)) = position {
+                let (x, y) = (x as f32, y as f32);
+                let (width, height) = (size.0 as f32, size.1 as f32);
+                if self.local_at.take().is_some() {
+                    // Where the input put the tip, seen from the host's
+                    // position. Both are rounded, hence a pixel below zero.
+                    let tip = (self.nx * width - x, self.ny * height - y);
+                    let near = |d: f32| (-1.0..=MAX_HOTSPOT).contains(&d);
+                    self.hotspot = if near(tip.0) && near(tip.1) { tip } else { (0.0, 0.0) };
+                }
+                self.nx = (x + self.hotspot.0) / width;
+                self.ny = (y + self.hotspot.1) / height;
+            }
+        }
+        true
+    }
+
+    /// Hides the arrow when the host went quiet. True when that changed
+    /// something on screen.
+    fn expire(&mut self, now: Instant) -> bool {
+        let stale = |at| now.saturating_duration_since(at) > CURSOR_STALE;
+        if !self.host_at.is_some_and(stale) {
+            return false;
+        }
+        let shown = self.visible();
+        self.host_at = None;
+        shown
+    }
+
+    fn visible(&self) -> bool {
+        !self.ended && self.host_at.is_some() && self.host_visible && self.placed
+    }
+}
+
+/// The cursor overlay of one stream (cursor mode), shared by the session
+/// listener and the active stream.
 #[derive(Default)]
 struct CursorShared {
-    /// The newest position for the overlay, normalized against the captured
-    /// output. `visible` already folds in validity.
-    slot: Mutex<CursorSlot>,
+    state: Mutex<CursorState>,
     /// True while a UI callback for the cursor is in flight: a burst of
     /// positions coalesces into one redraw, and the one in flight picks up
     /// whatever arrived since, so a fast-moving pointer never queues a
     /// redraw per message.
     ui_pending: AtomicBool,
-    /// When the newest position arrived, local or host. The Stats tick hides
-    /// an overlay whose cursor channel went quiet (the host stopped
-    /// publishing: the channel died, or the cursor went back into video), so
-    /// it would otherwise sit on a position that is no longer real.
-    at: Mutex<Option<Instant>>,
-    /// When the last local absolute input arrived. Once the user drives the
-    /// pointer locally, host states stop positioning the overlay; they only
-    /// keep it alive. `None` until the first local input of the stream.
-    local_at: Mutex<Option<Instant>>,
-    /// True once the host published any cursor state: proof it is in cursor
-    /// mode (the video carries no cursor), so the overlay may draw. Without
-    /// it, a locally drawn cursor would double a burned-in one.
-    mode: AtomicBool,
-    /// The overlay's on-screen visibility. When it flips, the platform's own
-    /// pointer hides or returns so only one cursor is ever visible.
-    shown: AtomicBool,
     /// How many host cursor states arrived this stream. The report counts
     /// them: zero means the cursor channel never reached the client, the
     /// first thing to check when the overlay does not draw.
@@ -418,31 +490,19 @@ struct CursorShared {
 }
 
 impl CursorShared {
-    /// Positions the overlay from a local absolute input: `point` relative to
-    /// the video, `size` the video's size in the same units. No-ops until the
-    /// host confirms cursor mode, so the overlay never doubles a cursor that
-    /// is still burned into the video.
-    fn local(self: &Arc<Self>, controller: &Shared, point: (f32, f32), size: (f32, f32)) {
-        if size.0 < 1.0 || size.1 < 1.0 || !self.mode.load(Ordering::Relaxed) {
-            return;
-        }
-        let now = Instant::now();
-        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = CursorSlot {
-            // The same clamp the absolute pointer packet gets: the overlay
-            // must sit where the host puts its cursor, at the video's edge.
-            nx: (point.0 / size.0).clamp(0.0, 1.0),
-            ny: (point.1 / size.1).clamp(0.0, 1.0),
-            visible: true,
-        };
-        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
-        *self.local_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
-        self.schedule(controller);
+    fn state(&self) -> MutexGuard<'_, CursorState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The host's newest cursor state: proof of cursor mode, a position only
-    /// while the user has not driven the pointer locally (once they have, the
-    /// local position is authoritative and a late host state would drag the
-    /// overlay backwards), and a keepalive that holds a still cursor visible.
+    /// Positions the overlay from a local absolute input: `point` relative to
+    /// the video, `size` the video's size in the same units.
+    fn local(self: &Arc<Self>, controller: &Shared, point: (f32, f32), size: (f32, f32)) {
+        if self.state().local(point, size, Instant::now()) {
+            self.schedule(controller);
+        }
+    }
+
+    /// The host's newest cursor state.
     fn host(
         self: &Arc<Self>,
         controller: &Shared,
@@ -453,31 +513,35 @@ impl CursorShared {
         visible: bool,
         position_valid: bool,
     ) {
-        self.mode.store(true, Ordering::Relaxed);
         let n = self.received.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 {
             info!(
                 "cursor: host state #1 (x {x}, y {y} of {width}x{height}, visible {visible}, position valid {position_valid})"
             );
         }
-        let driven_locally = self.local_at.lock().unwrap_or_else(|p| p.into_inner()).is_some();
-        // A degenerate dimension means nothing sane to normalize against;
-        // ignore the position, keep the keepalive.
-        if !driven_locally && width >= 1 && height >= 1 {
-            *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = CursorSlot {
-                nx: x as f32 / width as f32,
-                ny: y as f32 / height as f32,
-                visible: visible && position_valid,
-            };
+        let position = position_valid.then_some((x, y));
+        if self.state().host(position, (width, height), visible, Instant::now()) {
+            self.schedule(controller);
         }
-        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-        self.schedule(controller);
     }
 
-    /// Publishes the newest position to the UI. When the overlay's visibility
-    /// flips, the platform's own pointer hides or returns: while the client
-    /// draws the host's cursor, the system arrow would be a second cursor on
-    /// top of it.
+    /// Once a second: the measured round trip, and whether the host still
+    /// publishes states.
+    fn tick(self: &Arc<Self>, controller: &Shared, round_trip: Duration) {
+        let expired = {
+            let mut state = self.state();
+            state.round_trip = round_trip;
+            state.expire(Instant::now())
+        };
+        if expired {
+            info!("cursor: hiding overlay — no host state for 3 s (channel quiet, or the cursor went back into video)");
+            self.schedule(controller);
+        }
+    }
+
+    /// Publishes the newest state to the UI. The platform's own pointer stays
+    /// hidden whatever the overlay does: a hidden cursor belongs to a game, or
+    /// the video carries it again.
     fn schedule(self: &Arc<Self>, controller: &Shared) {
         if self.ui_pending.swap(true, Ordering::Relaxed) {
             return;
@@ -485,34 +549,27 @@ impl CursorShared {
         let shared = self.clone();
         controller.ui(move |ui| {
             // Clear the flag first: a position arriving between here and the
-            // slot read schedules its own callback, so no update is lost.
+            // state read schedules its own callback, so no update is lost.
             shared.ui_pending.store(false, Ordering::Relaxed);
-            let slot = *shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-            if shared.shown.swap(slot.visible, Ordering::Relaxed) != slot.visible {
-                platform::set_pointer_hidden(slot.visible);
-                if slot.visible {
-                    shared.ever_shown.store(true, Ordering::Relaxed);
+            let (visible, nx, ny) = {
+                let state = shared.state();
+                if state.ended {
+                    return; // the overlay may be the next stream's already
                 }
+                (state.visible(), state.nx, state.ny)
+            };
+            if visible {
+                shared.ever_shown.store(true, Ordering::Relaxed);
             }
-            ui.set_stream_cursor(slot.visible, slot.nx, slot.ny);
+            ui.set_stream_cursor(visible, nx, ny);
         });
     }
 
-    /// Hides an overlay the Stats tick found stale: the host stopped
-    /// publishing states, so its position is no longer real.
-    fn hide_stale(self: &Arc<Self>, controller: &Shared) {
-        info!("cursor: hiding overlay — no host state for 3 s (channel quiet, or the cursor went back into video)");
-        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        self.shown.store(false, Ordering::Relaxed);
-        platform::set_pointer_hidden(false);
-        controller.ui(|ui| ui.set_stream_cursor(false, 0.0, 0.0));
-    }
-
     /// The stream ended: give the platform's pointer back and clear the
-    /// overlay, whatever its last state was.
-    fn finish(self: &Arc<Self>, controller: &Shared) {
-        self.mode.store(false, Ordering::Relaxed);
-        self.shown.store(false, Ordering::Relaxed);
+    /// overlay, whatever its last state was. Under the stream lock, so that
+    /// it can't undo what the next stream sets.
+    fn finish(&self, controller: &Shared) {
+        self.state().ended = true;
         platform::set_pointer_hidden(false);
         controller.ui(|ui| ui.set_stream_cursor(false, 0.0, 0.0));
     }
@@ -560,8 +617,8 @@ struct Listener {
     display: Arc<platform::DisplayRates>,
     hdr: Arc<Mutex<HdrStatus>>,
     /// The stream's cursor overlay state (cursor mode): local absolute input
-    /// positions it, host states are the fallback, and the Stats tick hides
-    /// it when the channel goes quiet.
+    /// and host states position it (see [`CursorState`]), and the Stats tick
+    /// hides it when the channel goes quiet.
     cursor: Arc<CursorShared>,
 }
 
@@ -862,22 +919,8 @@ impl SessionListener for Listener {
                     report::lock(&self.report).sample(sample);
                     self.controller.ui(move |ui| ui.set_stream_stats(line));
                 }
-                // A cursor overlay left on screen while the host stops
-                // publishing states would sit on a stale position (the cursor
-                // channel died, or the cursor went back into video). Three
-                // seconds covers the host's one-second keepalive with room.
-                let stale = self
-                    .cursor
-                    .at
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-                    .is_some_and(|at| at.elapsed() > Duration::from_secs(3));
-                if stale {
-                    let controller = self.controller.clone();
-                    let cursor = self.cursor.clone();
-                    cursor.hide_stale(&controller);
-                }
+                self.cursor
+                    .tick(&self.controller, Duration::from_millis(stats.rtt_ms.into()));
             }
             StreamEvent::FirstFrame => {
                 self.first_frame.store(true, Ordering::Relaxed);
@@ -901,13 +944,8 @@ impl SessionListener for Listener {
                 visible,
                 position_valid,
             } => {
-                // The overlay is positioned locally wherever the user drives
-                // the pointer (see [`CursorShared::local`]); a host state only
-                // positions it while nothing local has, and keeps it alive
-                // through the keepalive otherwise.
-                let controller = self.controller.clone();
                 self.cursor
-                    .host(&controller, x, y, width, height, visible, position_valid);
+                    .host(&self.controller, x, y, width, height, visible, position_valid);
             }
             StreamEvent::DolbyVisionMetadata => {
                 let message = "received in-band Dolby Vision Profile 8.1 metadata";
@@ -1268,12 +1306,18 @@ impl Controller {
         // The stream supplies the cursor either way — the host's burned into
         // the video, or the overlay drawing it from cursor-state messages —
         // so the Android system pointer would be a second cursor on top of
-        // it. Hide it for the whole stream; end_stream's cursor.finish()
-        // hands it back. Burned-in mode has no overlay whose schedule() would
-        // otherwise hide it, so this is what keeps that mode to one cursor.
+        // it. Hide it for the whole stream, except in the menu; end_stream's
+        // cursor.finish() hands it back.
         // (After the guard above: a cancelled launch never reaches
         // end_stream's cursor.finish(), so hiding here would strand the
         // pointer hidden.)
+        if let Some(previous) = streams.as_ref() {
+            previous.cursor.finish(self);
+            // That clears the overlay, and this stream may have drawn its
+            // arrow already. Queue it again, also when a callback is in flight.
+            cursor.ui_pending.store(false, Ordering::Relaxed);
+            cursor.schedule(self);
+        }
         platform::set_pointer_hidden(true);
         let microphone = session.microphone();
         if ask_microphone && microphone.is_none() {
@@ -1479,6 +1523,9 @@ impl Controller {
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
             let active = if stale { None } else { guard.take() };
             let Some(active) = active else { return false };
+            // Cursor mode: clear the overlay and give the platform's pointer
+            // back before another stream can start.
+            active.cursor.finish(self);
             // Reserved under the stream's lock: a disconnect finds either the
             // stream or the resume that follows it, and stops that one.
             let resume = Resume::wanted(dropped, active.revealed.load(Ordering::Relaxed), &active.launch)
@@ -1506,9 +1553,6 @@ impl Controller {
                 }
             });
         }
-        // Cursor mode: the stream is over — clear the overlay and give the
-        // platform's pointer back before the shared state goes with it.
-        active.cursor.finish(self);
         active.controller_mouse.pause(|event| active.out.send(&event));
         active.present.close();
         let c = self.clone();
@@ -1615,11 +1659,7 @@ impl Controller {
                             "no"
                         },
                     );
-                    let age = cursor
-                        .at
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .map(|at| at.elapsed().as_millis());
+                    let age = cursor.state().host_at.map(|at| at.elapsed().as_millis());
                     r.field(
                         "Cursor mode",
                         "last state age at end",
@@ -2595,6 +2635,8 @@ impl Controller {
         let timer = {
             let mut guard = self.active_stream();
             let Some(active) = guard.as_mut() else { return };
+            // The menu needs the platform's pointer, which the stream hides.
+            platform::set_pointer_hidden(!open);
             let send = |event| active.out.send(&event);
             if open {
                 active.pad_menu.open(send);
@@ -2835,6 +2877,146 @@ fn vulkan_decode_notice(requested: bool, hdr: bool, decoder: &str) -> Option<Str
 
 #[cfg(test)]
 mod tests {
+    use super::{CursorState, Duration, Instant};
+
+    /// Drives a [`CursorState`] over time, in milliseconds.
+    struct Cursor(CursorState, Instant);
+
+    impl Cursor {
+        fn new() -> Self {
+            Self(CursorState::default(), Instant::now())
+        }
+        fn at(&self, ms: u64) -> Instant {
+            self.1 + Duration::from_millis(ms)
+        }
+        fn local(&mut self, ms: u64, x: f32) -> Option<f32> {
+            let now = self.at(ms);
+            self.0.local((x, 50.0), (100.0, 100.0), now);
+            self.shown()
+        }
+        fn host(&mut self, ms: u64, position: Option<i32>, visible: bool) -> Option<f32> {
+            let now = self.at(ms);
+            self.0.host(position.map(|x| (x * 10, 500)), (1000, 1000), visible, now);
+            self.shown()
+        }
+        /// A host position in pixels of a 1000×1000 output, and where the
+        /// arrow is then.
+        fn host_px(&mut self, ms: u64, position: (i32, i32)) -> (f32, f32) {
+            let now = self.at(ms);
+            self.0.host(Some(position), (1000, 1000), true, now);
+            ((self.0.nx * 1000.0).round(), (self.0.ny * 1000.0).round())
+        }
+        fn tick(&mut self, ms: u64) -> Option<f32> {
+            let now = self.at(ms);
+            self.0.expire(now);
+            self.shown()
+        }
+        /// Where the arrow is, in percent of the width.
+        fn shown(&self) -> Option<f32> {
+            self.0.visible().then_some((self.0.nx * 100.0).round())
+        }
+    }
+
+    #[test]
+    fn a_local_input_holds_the_arrow_only_for_a_moment() {
+        let mut cursor = Cursor::new();
+        assert_eq!(cursor.host(0, Some(10), true), Some(10.0));
+        assert_eq!(cursor.local(1000, 40.0), Some(40.0));
+        // Sent before the host saw the input: it must not pull the arrow back.
+        assert_eq!(cursor.host(1050, Some(10), true), Some(40.0));
+        // Later a game or another person moved the cursor.
+        assert_eq!(cursor.host(1600, Some(80), true), Some(80.0));
+        assert_eq!(cursor.local(1700, 30.0), Some(30.0));
+    }
+
+    /// The host reports the corner of its cursor image: the pointer minus the
+    /// hotspot, here 12 and 9 pixels.
+    #[test]
+    fn a_settled_host_position_does_not_move_the_arrow_by_the_hotspot() {
+        let mut cursor = Cursor::new();
+        cursor.host_px(0, (100, 100));
+        cursor.local(1000, 40.0);
+        assert_eq!(cursor.host_px(1030, (388, 491)), (400.0, 500.0));
+        // The mouse rests, the host repeats its state.
+        assert_eq!(cursor.host_px(2030, (388, 491)), (400.0, 500.0));
+        assert_eq!(cursor.host_px(3030, (388, 491)), (400.0, 500.0));
+        // A game moves it: the tip stays on the pointer.
+        assert_eq!(cursor.host_px(3500, (688, 191)), (700.0, 200.0));
+        // Another cursor image by the next input, with its hotspot at 0, 0.
+        cursor.local(4000, 50.0);
+        assert_eq!(cursor.host_px(5000, (500, 500)), (500.0, 500.0));
+        assert_eq!(cursor.host_px(5100, (600, 500)), (600.0, 500.0));
+        // Moved far away meanwhile: that is no hotspot.
+        cursor.local(6000, 50.0);
+        assert_eq!(cursor.host_px(7000, (300, 400)), (300.0, 400.0));
+        // Nor does a hotspot lie outside of the image.
+        cursor.local(8000, 50.0);
+        assert_eq!(cursor.host_px(9000, (520, 500)), (520.0, 500.0));
+    }
+
+    #[test]
+    fn a_long_round_trip_holds_the_arrow_longer() {
+        let mut cursor = Cursor::new();
+        cursor.0.round_trip = Duration::from_millis(400);
+        cursor.host(0, Some(10), true);
+        cursor.local(1000, 40.0);
+        assert_eq!(cursor.host(1600, Some(10), true), Some(40.0));
+        assert_eq!(cursor.host(1700, Some(80), true), Some(80.0));
+    }
+
+    #[test]
+    fn the_host_always_decides_whether_there_is_a_cursor() {
+        let mut cursor = Cursor::new();
+        cursor.host(0, Some(10), true);
+        cursor.local(1000, 40.0);
+        // A game hides it, right after the input.
+        assert_eq!(cursor.host(1010, Some(40), false), None);
+        assert_eq!(cursor.local(1100, 45.0), None);
+        assert_eq!(cursor.host(2100, Some(45), false), None);
+        assert_eq!(cursor.local(2990, 60.0), None);
+        // It is back where the pointer went meanwhile.
+        assert_eq!(cursor.host(3000, Some(45), true), Some(60.0));
+        assert_eq!(cursor.local(3100, 65.0), Some(65.0));
+    }
+
+    #[test]
+    fn a_host_cursor_without_a_position_is_not_drawn() {
+        let mut cursor = Cursor::new();
+        assert_eq!(cursor.host(0, None, true), None);
+        // The input puts it on the captured output.
+        assert_eq!(cursor.local(100, 40.0), Some(40.0));
+        assert_eq!(cursor.host(150, None, true), Some(40.0));
+        assert_eq!(cursor.host(1100, None, true), None);
+        // No size to normalize against: the position stays as it was.
+        cursor.host(1200, Some(20), true);
+        let now = cursor.at(1300);
+        cursor.0.host(Some((70, 50)), (0, 0), true, now);
+        assert_eq!(cursor.shown(), Some(20.0));
+    }
+
+    #[test]
+    fn local_input_never_draws_an_arrow_the_host_does_not_ask_for() {
+        let mut cursor = Cursor::new();
+        // The video carries the cursor until the host says otherwise.
+        assert_eq!(cursor.local(0, 40.0), None);
+        assert_eq!(cursor.host(100, Some(10), true), Some(10.0));
+        // It went quiet, and moving the pointer is no sign of life from it.
+        assert_eq!(cursor.local(3000, 40.0), Some(40.0));
+        assert_eq!(cursor.tick(3050), Some(40.0));
+        assert_eq!(cursor.tick(3200), None);
+        assert_eq!(cursor.local(3300, 50.0), None);
+        assert_eq!(cursor.host(4000, Some(50), true), Some(50.0));
+    }
+
+    #[test]
+    fn late_cursor_events_of_an_ended_stream_draw_nothing() {
+        let mut cursor = Cursor::new();
+        cursor.host(0, Some(10), true);
+        cursor.0.ended = true;
+        assert_eq!(cursor.shown(), None);
+        assert_eq!(cursor.host(10, Some(20), true), None);
+        assert_eq!(cursor.local(20, 40.0), None);
+    }
 
     #[test]
     fn another_codec_than_the_chosen_one_is_explained() {
