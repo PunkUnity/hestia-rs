@@ -61,7 +61,7 @@ const DIRECT_SURFACE_WAIT: Duration = Duration::from_millis(1500);
 const HDR_STATIC_INFO_KEY: &str = "hdr-static-info";
 
 /// The system clock MediaCodec renders on (`System.nanoTime`), in ns.
-fn monotonic_ns() -> i64 {
+pub(crate) fn monotonic_ns() -> i64 {
     // SAFETY: an all-zero timespec is valid, and the call only writes it.
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
@@ -1429,6 +1429,9 @@ fn learn_renders(
         .flat_map(crate::direct_video::Measurement::take_rendered)
     {
         schedule.rendered(pts, render_ns, vsync, period);
+    }
+    if measurement.is_some_and(crate::direct_video::Measurement::repeats_requested_times) {
+        schedule.forget_renders();
     }
 }
 

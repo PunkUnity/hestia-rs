@@ -261,6 +261,11 @@ impl ReleaseSchedule {
         }
     }
 
+    /// The render times turned out not to be real: back to the start values.
+    pub(crate) fn forget_renders(&mut self) {
+        self.display.start_over();
+    }
+
     /// The codec was flushed. Released pictures may still be on their way to
     /// the display, so the timeline goes on.
     pub(crate) fn flushed(&mut self) {

@@ -158,6 +158,11 @@ impl Measurement {
     pub(crate) fn take_rendered(&self) -> std::collections::VecDeque<(i64, i64)> {
         self.stats.direct_video.take_rendered(self.id)
     }
+
+    /// See [`DirectVideoStats::repeats_requested_times`].
+    pub(crate) fn repeats_requested_times(&self) -> bool {
+        self.stats.direct_video.repeats_requested_times()
+    }
 }
 
 impl Drop for Measurement {
@@ -206,6 +211,9 @@ fn codec_pointer(codec: &MediaCodec) -> Option<*mut ndk_sys::AMediaCodec> {
 pub(crate) fn measure(codec: &MediaCodec, stats: Arc<DecodeStats>, fps: u32) -> Measurement {
     let id = NEXT_CODEC_ID.fetch_add(1, Ordering::Relaxed);
     stats.direct_video.begin_codec(id, fps, Instant::now());
+    stats
+        .direct_video
+        .set_clock(Instant::now(), crate::mediacodec::monotonic_ns());
     let measurement = Measurement { id, stats };
     static SET: OnceLock<Option<SetCallback>> = OnceLock::new();
     let set = SET.get_or_init(|| {

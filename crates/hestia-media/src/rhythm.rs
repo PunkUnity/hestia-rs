@@ -75,6 +75,11 @@ impl GapStats {
         }
     }
 
+    /// Forgets every gap: the times they came from were wrong.
+    pub fn clear(&self) {
+        self.off_host.clear();
+    }
+
     /// How many gaps were off by more than `limit` (a multiple of 250 µs, at
     /// most 64 ms), and how many were compared.
     pub fn over(&self, limit: Duration) -> (u64, u64) {

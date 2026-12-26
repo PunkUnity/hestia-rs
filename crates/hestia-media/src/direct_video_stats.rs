@@ -23,6 +23,11 @@ const HITCH_INTERVAL: Duration = Duration::from_millis(100);
 /// A render time further than this from its release time is on another
 /// clock (some devices' codecs report one), not a measurement.
 const PLAUSIBLE_RENDER_DELAY: Duration = Duration::from_secs(1);
+/// A render time this close to the requested one repeats it. A real one never
+/// stays within a microsecond of it for long.
+const REPEAT_TOLERANCE_NS: i64 = 1_000;
+/// This many repeats in a row are looked at together.
+const ENOUGH_REPEATS: usize = 30;
 
 /// A visible release awaiting its render callback.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +64,18 @@ struct State {
     period_ns: u64,
     output_transfer: Option<i32>,
     pending: VecDeque<Pending>,
+    /// The same moment on this module's clock and on CLOCK_MONOTONIC.
+    clock: Option<(Instant, i64)>,
+    /// The latest render times when they all repeat the requested ones, kept
+    /// back until it is clear whether they are real.
+    repeats: VecDeque<(Pending, i64)>,
+    /// One of `repeats` can't be real.
+    impossible: bool,
+    /// The render times only repeat the requested ones.
+    repeating: bool,
+    /// Some render time differed from the requested one.
+    differed: bool,
+    repeated: u64,
     /// Pictures and their render times since the pacing last asked.
     rendered: VecDeque<(i64, i64)>,
     outputs: u64,
@@ -102,6 +119,8 @@ impl State {
         self.expire(now);
         self.retired += self.pending.len() as u64;
         self.pending.clear();
+        self.repeats.clear();
+        self.impossible = false;
         self.rendered.clear();
     }
 
@@ -110,6 +129,48 @@ impl State {
         self.last_output = None;
         self.last_visible_release = None;
         self.reset_render(now);
+    }
+
+    /// Whether a picture can't have been on screen at `render_ns`: not before
+    /// it was released, and not after the system reported it.
+    fn cannot_be_real(&self, pending: &Pending, render_ns: i64, arrival: Instant) -> bool {
+        self.clock.is_some_and(|(at, at_ns)| {
+            let ns = |time: Instant| at_ns + time.saturating_duration_since(at).as_nanos() as i64;
+            render_ns <= ns(pending.released_at) || render_ns >= ns(arrival)
+        })
+    }
+
+    /// The render times that can be used now that this one came. Android's
+    /// codecs may call back as soon as a picture is queued and give the time
+    /// it was released for (AOSP does unless `render_metrics_enabled` is set).
+    /// Such times say nothing about the display. A run of them counts as that
+    /// only when at least one can't be real. Until then the 31st and later ones
+    /// are passed on; [`DirectVideoStats::callback`] takes them back.
+    fn real_times(&mut self, pending: Pending, render_ns: i64, arrival: Instant) -> VecDeque<(Pending, i64)> {
+        let repeats = pending.target_ns > 0 && (render_ns - pending.target_ns).abs() <= REPEAT_TOLERANCE_NS;
+        if !repeats {
+            self.differed = true;
+            self.repeating = false;
+            self.impossible = false;
+            let mut real = std::mem::take(&mut self.repeats);
+            real.push_back((pending, render_ns));
+            return real;
+        }
+        if self.repeating {
+            self.repeated += 1;
+            return VecDeque::new();
+        }
+        self.impossible |= self.cannot_be_real(&pending, render_ns, arrival);
+        self.repeats.push_back((pending, render_ns));
+        if self.repeats.len() < ENOUGH_REPEATS {
+            return VecDeque::new();
+        }
+        if self.impossible {
+            self.repeating = true;
+            self.repeated += self.repeats.len() as u64;
+            self.repeats.clear();
+        }
+        self.repeats.pop_front().into_iter().collect()
     }
 
     fn expire(&mut self, now: Instant) {
@@ -152,6 +213,11 @@ impl DirectVideoStats {
             s.callbacks = true;
             s.ever_measured = true;
         }
+    }
+
+    /// `now` is `now_ns` on CLOCK_MONOTONIC, the clock of the render times.
+    pub(crate) fn set_clock(&self, now: Instant, now_ns: i64) {
+        self.lock().clock = Some((now, now_ns));
     }
 
     pub(crate) fn surface_changed(&self, id: usize, now: Instant) {
@@ -284,10 +350,42 @@ impl DirectVideoStats {
         if render_ns <= 0 {
             return;
         }
+        let repeating = s.repeating;
+        for (pending, render_ns) in s.real_times(pending, render_ns, arrival) {
+            self.shown(&mut s, pending, render_ns);
+        }
+        if s.repeating && !repeating {
+            self.take_back(&mut s);
+        }
+    }
+
+    /// The render times turned out to be repeats. Some may have been used
+    /// already, when the first ones looked possible.
+    fn take_back(&self, s: &mut State) {
+        s.rendered.clear();
+        // The next real time is not compared with one from before.
+        s.last_render_ns = None;
+        s.last_new = None;
+        if s.differed {
+            // Real times are among them.
+            return;
+        }
+        s.repeated = s.matched;
+        s.intervals.clear();
+        s.interval_count = 0;
+        s.uneven = 0;
+        s.worst = Duration::ZERO;
+        s.release_to_render.clear();
+        s.implausible_render_times = 0;
+        self.rendered.clear();
+    }
+
+    /// The system says `pending` was on screen at `render_ns`.
+    fn shown(&self, s: &mut State, pending: Pending, render_ns: i64) {
         if s.rendered.len() == MAX_RENDERED {
             s.rendered.pop_front();
         }
-        s.rendered.push_back((pts, render_ns));
+        s.rendered.push_back((pending.pts, render_ns));
         if pending.target_ns > 0 {
             let delay = render_ns - pending.target_ns;
             if (0..=PLAUSIBLE_RENDER_DELAY.as_nanos() as i64).contains(&delay) {
@@ -325,6 +423,21 @@ impl DirectVideoStats {
             return VecDeque::new();
         }
         std::mem::take(&mut s.rendered)
+    }
+
+    /// Whether the render times only repeat the times pictures were released
+    /// for. [`Self::take_rendered`] then leaves them out.
+    pub(crate) fn repeats_requested_times(&self) -> bool {
+        self.lock().repeating
+    }
+
+    /// Why [`Self::rendered`] has nothing to tell, when it hasn't.
+    pub fn not_shown(&self) -> &'static str {
+        if self.lock().repeated > 0 {
+            "this device doesn't report when pictures were really shown"
+        } else {
+            "no render times from the system"
+        }
     }
 
     /// Snapshot decoder outputs, releases, and explicit discards together.
@@ -374,12 +487,26 @@ impl DirectVideoStats {
             ));
         }
         if s.ever_measured {
+            if s.repeated > 0 {
+                rows.push((
+                    "real display times",
+                    format!(
+                        "not reported by this device for {} of {} pictures: their callbacks only repeat the time \
+                         they were released for",
+                        s.repeated, s.matched
+                    ),
+                ));
+            }
             rows.extend([
                 ("visible releases with callback tracking", s.tracked.to_string()),
                 ("matched render callbacks", s.matched.to_string()),
                 (
                     "released but not confirmed on screen",
-                    not_confirmed(s.aged_out, s.tracked),
+                    if s.repeated > 0 {
+                        "cannot tell (no real display times)".to_owned()
+                    } else {
+                        not_confirmed(s.aged_out, s.tracked)
+                    },
                 ),
                 ("awaiting callback", s.pending.len().to_string()),
                 ("callback tracking expired or full", s.aged_out.to_string()),
@@ -641,5 +768,124 @@ mod tests {
             Some("p50 21.00 / p95 21.00 / p99 21.00 ms (1 samples)")
         );
         assert_eq!((s.implausible_render_times, s.matched), (2, 4));
+    }
+
+    const MS: i64 = 1_000_000;
+    const PERIOD: i64 = 16 * MS;
+
+    /// 100 pictures released `ahead_ns` before their target and reported
+    /// `reported_ns` after the release, on screen `shown_ns` after the target.
+    /// Returns how many render times the pacing got.
+    fn watch(stats: &DirectVideoStats, from: i64, ahead_ns: i64, reported_ns: i64, shown_ns: i64) -> usize {
+        let (start, clock) = *stats.lock().clock.get_or_insert((Instant::now(), 1_000 * MS));
+        let mut times = 0;
+        for pts in from..from + 100 {
+            let after = Duration::from_nanos((pts * PERIOD) as u64);
+            let target = clock + pts * PERIOD + ahead_ns;
+            let released = start + after;
+            stats.expect_callback(1, pts, released, target, Some((pts * 1_440) as u32));
+            stats.release_result(1, pts, true, true, released);
+            let arrival = released + Duration::from_nanos(reported_ns as u64);
+            stats.callback(1, pts, target + shown_ns, arrival);
+            times += stats.take_rendered(1).len();
+        }
+        times
+    }
+
+    fn measured() -> DirectVideoStats {
+        let stats = DirectVideoStats::default();
+        stats.begin_codec(1, 60, Instant::now());
+        stats.enable_callbacks(1);
+        stats
+    }
+
+    #[test]
+    fn repeated_release_times_are_not_reported_as_shown() {
+        // Paced: reported before the time. Prefer lowest latency: released for
+        // right now, or a moment before the release was noted.
+        for ahead in [9 * MS, 0, -2_000] {
+            let stats = measured();
+            assert_eq!(watch(&stats, 0, ahead, MS, 0), 0, "{ahead}");
+            assert!(stats.repeats_requested_times());
+            assert_eq!(stats.rendered.over(Duration::from_millis(1)), (0, 0));
+            assert!(stats.not_shown().contains("doesn't report"));
+            let rows = stats.report(Instant::now());
+            let row = |label: &str| {
+                rows.iter()
+                    .find(|(at, _)| *at == label)
+                    .map(|(_, value)| value.as_str())
+            };
+            assert!(
+                row("real display times")
+                    .unwrap()
+                    .starts_with("not reported by this device for 100 of 100 pictures")
+            );
+            assert!(
+                row("released but not confirmed on screen")
+                    .unwrap()
+                    .starts_with("cannot tell")
+            );
+            assert_eq!(row("codec render timestamp intervals"), None);
+            assert_eq!(row("visible buffer release to render (system clock)"), None);
+            // Real times are used from the first one on.
+            assert_eq!(watch(&stats, 100, ahead, 30 * MS, 8 * MS), 100);
+            assert!(!stats.repeats_requested_times());
+        }
+    }
+
+    /// While the time asked for lies between release and callback, a repeated
+    /// one looks possible.
+    #[test]
+    fn repeats_that_looked_possible_are_taken_back() {
+        let stats = measured();
+        assert!(watch(&stats, 0, MS, 2 * MS, 0) > 0);
+        assert!(!stats.repeats_requested_times());
+        assert_eq!(watch(&stats, 100, 9 * MS, 2 * MS, 0), 0);
+        assert!(stats.repeats_requested_times());
+        assert_eq!(stats.rendered.over(Duration::from_millis(1)), (0, 0));
+        let rows = stats.report(Instant::now());
+        assert!(
+            rows.iter()
+                .any(|(at, value)| *at == "real display times" && value.contains("for 200 of 200 pictures"))
+        );
+        for label in [
+            "codec render timestamp intervals",
+            "visible buffer release to render (system clock)",
+            "render times on another clock than the release",
+        ] {
+            assert!(!rows.iter().any(|(at, _)| *at == label), "{label}");
+        }
+        // Real times stay, and the gap over the repeats is not one of theirs.
+        let stats = measured();
+        watch(&stats, 0, 9 * MS, 30 * MS, 8 * MS);
+        watch(&stats, 100, 9 * MS, MS, 0);
+        watch(&stats, 200, 9 * MS, 30 * MS, 8 * MS);
+        let s = stats.lock();
+        assert_eq!((s.interval_count, s.worst), (198, Duration::from_nanos(PERIOD as u64)));
+    }
+
+    #[test]
+    fn a_real_display_is_never_taken_for_one_that_repeats() {
+        // On screen some time after the release, in both kinds of pacing.
+        for (ahead, shown) in [(9 * MS, 8 * MS), (9 * MS, 2_000), (0, 4 * MS), (0, 300_000)] {
+            let stats = measured();
+            assert_eq!(watch(&stats, 0, ahead, 30 * MS, shown), 100);
+            assert!(!stats.repeats_requested_times());
+        }
+        // Always exactly when asked, but reported afterwards: possible.
+        let stats = measured();
+        let times = watch(&stats, 0, 9 * MS, 30 * MS, 0);
+        assert!(!stats.repeats_requested_times());
+        assert_eq!(times + ENOUGH_REPEATS - 1, 100);
+        // The next one that differs releases those kept back.
+        assert_eq!(watch(&stats, 100, 9 * MS, 30 * MS, MS), 100 + ENOUGH_REPEATS - 1);
+        assert_eq!(stats.lock().interval_count, 199);
+        assert_eq!(stats.not_shown(), "no render times from the system");
+        assert!(
+            !stats
+                .report(Instant::now())
+                .iter()
+                .any(|(label, _)| *label == "real display times")
+        );
     }
 }

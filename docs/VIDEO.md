@@ -476,12 +476,17 @@ and then learn both the real refreshes and the time needed from the system's
 render times (Android 13+). The time stays between a quarter of a refresh and
 two refreshes. It grows only when more pictures missed a refresh than made it
 with less time, and a longer time is forgotten within half a minute or so.
-Without render times the start values stay. When no time within the bounds
-explains them, the start values apply for 2 seconds and learning starts over;
-each time in a row doubles that, up to 64 seconds. The same happens when
+Without render times the start values stay. They also stay on devices whose
+render times aren't real: Android's codecs may call back as soon as a picture
+is queued and just repeat the time it was released for. Pacing ignores such
+times once 30 in a row match the requested ones to the microsecond and at least
+one of them is impossible: not after the release, or not yet reached when the
+callback came. A later time that differs ends that. When no time within the
+bounds explains them, the start values apply for 2 seconds and learning starts
+over; each time in a row doubles that, up to 64 seconds. The same happens when
 pictures also appear halfway between the refreshes Android reports, as on a
-120 Hz display that gives the app 60 Hz. Render times that are off
-by a constant few milliseconds can't be told apart from refreshes that are.
+120 Hz display that gives the app 60 Hz. Render times that are off by a constant
+few milliseconds can't be told apart from refreshes that are.
 
 ## 5. Cost per 1080p frame (desktop)
 
@@ -565,7 +570,8 @@ The report's video sections, from the network to the screen:
     that beat. An even host line doesn't prove that the game was even.
   * The shown times come from the compositor (Wayland, not for pictures on the
     HDR surface) or, on Android 13+, from direct video's render callbacks.
-    Without them the line stops at the decoder and says so. *Cannot tell*
+    Without them, or when they only repeat the release times (see *direct
+    video* below), the line stops at the decoder and says so. *Cannot tell*
     about the host means its times stand still, run backwards or don't run at
     90 kHz, as with hosts that don't send any.
 * **Direct video** (Android): releases to the surface and the system's
@@ -576,6 +582,10 @@ The report's video sections, from the network to the screen:
   lets the window replace one still waiting for the screen with a newer one
   instead of queuing both; *Balanced* and *Smoothest* time them half a refresh
   before the one they are meant for.
+  *Real display times: not reported by this device* means the render times only
+  repeat the times the pictures were released for. The report then leaves out
+  everything it would take from them: the time to the screen, the gaps between
+  shown pictures and what was not confirmed.
   *Released but not confirmed on screen* counts the releases whose callback
   hadn't come after 5 seconds. Most of them were replaced by a newer picture for
   the same refresh, but a callback can also get lost. *Pictures queued for a
@@ -644,8 +654,8 @@ picture's way into parts that can be compared:
   the toolkit.
 
 After the draw, *GPU draw submission to on screen* (Wayland) and *visible
-buffer release to render* (Android direct video) carry the way to the
-refresh that showed the picture.
+buffer release to render* (Android direct video, on devices that report real
+display times) carry the way to the refresh that showed the picture.
 
 What the report doesn't see: one-way network delay (only the round trip),
 input's way back to the host, the display's delay where the window can't

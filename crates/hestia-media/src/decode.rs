@@ -300,6 +300,13 @@ impl LatencyHistogram {
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Forgets every sample: they turned out not to be measurements.
+    pub fn clear(&self) {
+        for bucket in &self.buckets {
+            bucket.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// How many samples were longer than `limit` (a multiple of 250 µs, at
     /// most 64 ms), and how many there are.
     pub(crate) fn over(&self, limit: Duration) -> (u64, u64) {

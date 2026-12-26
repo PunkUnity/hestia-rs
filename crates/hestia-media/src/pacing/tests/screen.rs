@@ -3,8 +3,10 @@
 //! and reports afterwards when it was on screen.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use super::super::*;
+use crate::direct_video_stats::DirectVideoStats;
 
 const MS: i64 = 1_000_000;
 const PERIOD: i64 = 16_666_667;
@@ -156,4 +158,73 @@ fn render_times_that_explain_nothing_are_ignored() {
             "{shown:?}, {without:?}"
         );
     }
+}
+
+/// A codec that calls back at once with the time it was given (AOSP's default)
+/// must not move the releases. It comes through the same accounting as on a
+/// device. Five minutes at 60 fps, each picture `after_vsync(pts)` after a
+/// vsync timestamp; then real times. Returns how many pictures were not
+/// released by the start values.
+fn moved_by_repeats(after_vsync: impl Fn(i64) -> i64) -> i32 {
+    let begin = Instant::now();
+    let stats = DirectVideoStats::default();
+    stats.begin_codec(1, 60, begin);
+    stats.enable_callbacks(1);
+    stats.set_clock(begin, 1_000 * MS);
+    let mut schedule = ReleaseSchedule::default();
+    let mut moved = 0;
+    let mut show = |pts: i64, repeats: bool| {
+        let now = 1_000 * MS + pts * PERIOD + after_vsync(pts);
+        let vsync = now - (now - 1_000 * MS).rem_euclid(PERIOD);
+        for (pts, render_ns) in stats.take_rendered(1) {
+            schedule.rendered(pts, render_ns, vsync, PERIOD);
+        }
+        if stats.repeats_requested_times() {
+            schedule.forget_renders();
+        }
+        let slot = schedule.next(now, vsync, PERIOD).unwrap().slot;
+        schedule.released(slot);
+        schedule.expect_render(pts, now, slot);
+        let at = |ns: i64| begin + Duration::from_nanos((ns - 1_000 * MS) as u64);
+        stats.expect_callback(1, pts, at(now), slot.timestamp_ns, Some((pts * 1_500) as u32));
+        // Refreshes are 3 ms after the vsync timestamps.
+        let real = slot.timestamp_ns + (vsync + 3 * MS - slot.timestamp_ns).rem_euclid(PERIOD);
+        let (render_ns, arrival) = if repeats {
+            (slot.timestamp_ns, now + MS)
+        } else {
+            (real, real + MS)
+        };
+        stats.callback(1, pts, render_ns, at(arrival));
+        schedule.display.timing(PERIOD)
+    };
+    for pts in 0..5 * PICTURES {
+        moved += i32::from(show(pts, true) != (0, PERIOD / 2));
+    }
+    // None of the repeated times is left in the statistics.
+    let kept = stats.report(begin + Duration::from_secs(300));
+    let kept = |label: &str| kept.iter().any(|(at, _)| *at == label);
+    assert!(kept("real display times"));
+    assert!(!kept("codec render timestamp intervals"));
+    assert!(!kept("visible buffer release to render (system clock)"));
+    assert_eq!(stats.rendered.over(Duration::from_millis(1)), (0, 0));
+    // Real ones that come later are learned from.
+    let mut timing = (0, 0);
+    for pts in 5 * PICTURES..5 * PICTURES + 100 {
+        timing = show(pts, false);
+    }
+    assert!((timing.0 - 3 * MS).abs() < MS / 10, "{timing:?}");
+    moved
+}
+
+#[test]
+fn render_times_that_repeat_the_release_time_teach_nothing() {
+    assert_eq!(moved_by_repeats(|pts| 5 * MS + pts * 7 % 6 * MS), 0);
+    // Soon after a vsync a wrong offset would stay: the times it leads to are
+    // before the release, and those are not learned from.
+    for after in [MS, 3 * MS] {
+        assert_eq!(moved_by_repeats(|_| after), 0);
+    }
+    // The time asked for is just after the release, so the first repeats look
+    // possible and are learned from. That moves one picture and gives them away.
+    assert_eq!(moved_by_repeats(|pts| 7_600_000 + pts * 7 % 5 * 100_000), 1);
 }

@@ -1848,7 +1848,7 @@ impl Controller {
                 );
                 // Only direct video gets render times from the system.
                 #[cfg(target_os = "android")]
-                let (shown, not_shown) = (&decode.direct_video.rendered, "no render times from the system");
+                let (shown, not_shown) = (&decode.direct_video.rendered, decode.direct_video.not_shown());
                 for (label, value) in decode.rhythm.report(shown, not_shown) {
                     r.field("Frame rhythm", label, value);
                 }

@@ -4,8 +4,9 @@
 //! The vsync clock alone is not enough. Its timestamps can be milliseconds
 //! away from the refreshes pictures appear on, and the time a picture needs
 //! ranges from a few milliseconds on a phone to about a whole refresh on some
-//! TVs. Without render callbacks both keep their start values: refreshes at
-//! the vsync timestamps, half a refresh of lead.
+//! TVs. Without render callbacks, or when those only repeat the time asked for
+//! (`direct_video_stats.rs` keeps such times back), both keep their start
+//! values: refreshes at the vsync timestamps, half a refresh of lead.
 
 use std::collections::VecDeque;
 
@@ -82,6 +83,15 @@ impl Display {
                 ..Self::default()
             };
         }
+    }
+
+    /// Nothing learned holds. Pictures on their way may still teach something.
+    pub(super) fn start_over(&mut self) {
+        *self = Self {
+            period_ns: self.period_ns,
+            pending: std::mem::take(&mut self.pending),
+            ..Self::default()
+        };
     }
 
     pub(super) fn forget_pending(&mut self) {
