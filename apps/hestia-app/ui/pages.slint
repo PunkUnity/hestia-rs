@@ -1524,6 +1524,8 @@ export component SettingsPage inherits Page {
     in-out property <int> audio;
     // 0 SDR, 1 HDR, 2 HDR10+, 3 Dolby Vision
     in-out property <int> video-range;
+    // The HDR switch. Linux has no HDR10+ or Dolby Vision: those mean HDR there.
+    private property <bool> standard-hdr: root.video-range == 1 || (!root.android && root.video-range > 1);
     in-out property <bool> hdr-game-mapping;
     in-out property <bool> virtual-display;
     in-out property <bool> prefer-vulkan-video;
@@ -2266,7 +2268,7 @@ export component SettingsPage inherits Page {
                         SwitchRow {
                             label: root.android ? "HDR" : "HDR (beta)";
                             hint: root.android ? "Standard HDR. Turn all video modes off for SDR." : "HDR10 when a screen is in HDR mode. Turn off for SDR.";
-                            checked: root.video-range == 1 || (!root.android && root.video-range > 1);
+                            checked: root.standard-hdr;
                             controlled: true;
                             want-focus: root.at(6);
                             nav(k) => { return root.move(6, k); }
@@ -2295,7 +2297,10 @@ export component SettingsPage inherits Page {
                         }
                         SwitchRow {
                             label: "HDR10 game tone mapping";
-                            hint: "Use standard HDR with HEVC and enable tone mapping for the app in Hermes.";
+                            hint: root.standard-hdr ? "Use standard HDR with HEVC and enable tone mapping for the app in Hermes."
+                                : root.video-range == 0 ? "Turn on HDR to use this."
+                                : "Works only with HDR, not with HDR10+ or Dolby Vision.";
+                            enabled: root.standard-hdr;
                             checked <=> root.hdr-game-mapping;
                             want-focus: root.at(root.hdr-game-mapping-row);
                             nav(k) => { return root.move(root.hdr-game-mapping-row, k); }

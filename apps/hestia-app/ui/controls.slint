@@ -88,6 +88,7 @@ export component SwitchRow inherits RowBase {
 
     accessible-role: checkbox;
     accessible-label: root.label;
+    accessible-enabled: root.enabled;
     accessible-checkable: true;
     accessible-checked: root.checked;
     height: body.preferred-height;
@@ -96,7 +97,7 @@ export component SwitchRow inherits RowBase {
     }
     key(k) => {
         if (k == Key.RightArrow || k == Key.LeftArrow) {
-            if ((k == Key.RightArrow) != root.checked) {
+            if (root.enabled && (k == Key.RightArrow) != root.checked) {
                 root.change-checked(k == Key.RightArrow);
             }
             return true;
@@ -114,10 +115,13 @@ export component SwitchRow inherits RowBase {
             horizontal-stretch: 1;
             label: root.label;
             hint: root.hint;
+            tone: root.enabled ? Theme.text : Theme.faint;
+            hint-tone: root.enabled ? Theme.muted : Theme.faint;
         }
         VerticalLayout {
             alignment: center;
             Toggle {
+                opacity: root.enabled ? 1 : 0.4;
                 on: root.checked;
             }
         }

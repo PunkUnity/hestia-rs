@@ -355,8 +355,14 @@ fn hdr_switches_share_one_selection_and_leave_audio_independent() {
     check(0);
     let mapping = control("HDR10 game tone mapping");
     assert_eq!(mapping.accessible_checked(), Some(true));
-    mapping.mock_single_click(PointerEventButton::Left);
-    assert!(!ui.get_cfg_hdr_game_mapping());
+    // Grey without standard HDR, and it keeps its value.
+    for (range, enabled) in [(0, false), (2, false), (3, false), (1, true)] {
+        ui.set_cfg_video_range(range);
+        assert_eq!(mapping.accessible_enabled(), Some(enabled), "range {range}");
+        mapping.mock_single_click(PointerEventButton::Left);
+        assert_eq!(ui.get_cfg_hdr_game_mapping(), !enabled, "range {range}");
+    }
+    ui.set_cfg_video_range(0);
     check(0);
     for (switch, range) in [
         ("HDR", 1),
@@ -403,16 +409,18 @@ fn linux_reaches_game_tone_mapping_between_hdr_and_speakers() {
     press(Key::UpArrow);
     press(Key::RightArrow);
     assert_eq!(ui.get_cfg_audio(), 1, "Speakers");
+    // The focus stops on the grey row, which nothing changes.
     press(Key::UpArrow);
     press(Key::Return);
-    assert!(!ui.get_cfg_hdr_game_mapping());
+    press(Key::LeftArrow);
+    assert!(ui.get_cfg_hdr_game_mapping());
     press(Key::UpArrow);
     press(Key::Return);
     assert_eq!(ui.get_cfg_video_range(), 1, "HDR");
     // And down again.
     press(Key::DownArrow);
     press(Key::Return);
-    assert!(ui.get_cfg_hdr_game_mapping());
+    assert!(!ui.get_cfg_hdr_game_mapping());
     press(Key::DownArrow);
     press(Key::LeftArrow);
     assert_eq!(ui.get_cfg_audio(), 0, "Speakers");
