@@ -164,6 +164,9 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
           export LP_NATIVE_VECTOR_WIDTH=512
+          # LLVM 19 crashes on this shader with AVX-512, which only some runners
+          # have. This leaves it out everywhere.
+          export GALLIUM_OVERRIDE_CPU_CAPS=avx
           cargo test -p hestia-media --no-default-features decodes_reference_frame_on_vulkan -- --ignored
 
   interop:
