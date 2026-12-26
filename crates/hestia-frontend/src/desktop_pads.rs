@@ -159,6 +159,18 @@ fn steam_virtual(identity: Option<&libc::input_id>, name: &str) -> bool {
         || name.to_ascii_lowercase().starts_with("steam virtual gamepad")
 }
 
+/// 8BitDo's controllers with Xbox buttons, as the kernel's generic driver
+/// shows them. They number the buttons by name. So do 8BitDo's
+/// Nintendo-style ones, but there X is the top button. Taken from SDL's and
+/// the community's controller lists.
+const EIGHTBITDO_XBOX_STYLE: [u16; 10] = [
+    0x3011, 0x3012, 0x3013, // Ultimate
+    0x3015, 0x3016, 0x3017, // Ultimate C
+    0x301b, 0x301d, // Ultimate 2C
+    0x6012, // Ultimate 2
+    0x901b, // Ultimate 3
+];
+
 /// Whether the controller names X and Y instead of placing them, see
 /// [`Layout::xy_by_name`]. Xbox and Valve drivers do, Steam's virtual
 /// controller and any other brand on the Xbox driver (`xpad`) included.
@@ -169,6 +181,7 @@ fn xy_by_name(identity: Option<&libc::input_id>, name: &str, driver: Option<&str
         || identity.is_some_and(|id| match (id.vendor, id.product) {
             // The first Bluetooth Xbox One controller has an order of its own.
             (0x045e, 0x02e0) => false,
+            (0x2dc8, product) => EIGHTBITDO_XBOX_STYLE.contains(&product),
             (vendor, _) => vendor == 0x045e || vendor == 0x28de,
         })
 }
@@ -953,6 +966,13 @@ mod tests {
             (id(0x045e, 0x028e), "Microsoft X-Box 360 pad", Some("xpad"), true),
             (id(0x045e, 0x0b13), "Xbox Wireless Controller", Some("microsoft"), true),
             (id(0x2dc8, 0x3106), "8BitDo Ultimate", Some("xpad"), true),
+            (
+                id(0x2dc8, 0x301b),
+                "8BitDo Ultimate 2C Wireless",
+                Some("hid-generic"),
+                true,
+            ),
+            (id(0x2dc8, 0x6006), "8BitDo Pro 2", Some("hid-generic"), false),
             (id(0x045e, 0x02e0), "Xbox Wireless Controller", Some("microsoft"), false),
             (id(0x054c, 0x09cc), "Wireless Controller", Some("playstation"), false),
             (
