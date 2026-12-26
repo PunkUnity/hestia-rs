@@ -242,9 +242,11 @@ impl StreamSession {
                     let mut last_loss_sent = None;
                     let mut last_lost_reported = 0u64;
                     let mut last_recovered_reported = 0u64;
-                    // Frames seen at the last stats tick — the stall gate's
-                    // comparison point (see the adaptive-bitrate block).
+                    // Frames and packets seen at the last stats tick — the
+                    // stall gate's comparison point (see the adaptive-bitrate
+                    // block).
                     let mut last_frames_seen = counters.frames.load(Ordering::Relaxed);
+                    let mut last_packets_seen = counters.packets.load(Ordering::Relaxed);
                     let mut bitrate_controller = adaptive_bitrate;
                     let mut last_stats = Instant::now();
                     // Latest input-echo round trip (chain-audit P8), microseconds.
@@ -414,46 +416,50 @@ impl StreamSession {
                             // encoder and resyncs with a keyframe) and into the
                             // report as a flight-recorder entry.
                             //
-                            // Stream-stall gate: a second in which no frames
-                            // advanced describes a pipeline that is not
+                            // Stream-stall gate: a second in which no packet
+                            // arrived describes a pipeline that is not
                             // producing — a network outage, a host pause, a
-                            // hidden app, an encoder-restart gap — rather than
-                            // the link. Hold the tick instead: stale or
+                            // still desktop, an encoder-restart gap — rather
+                            // than the link. Hold the tick instead: stale or
                             // artifact measurements must not drift the baseline
-                            // or steer the rate, and the deltas accumulate for
-                            // the next evaluated second.
+                            // or steer the rate. Packets without a single
+                            // frame to show are the opposite, a link that
+                            // cannot carry the rate, and count as loss.
                             let frames_now = counters.frames.load(Ordering::Relaxed);
-                            let frames_advanced = frames_now != last_frames_seen;
+                            let frames_delta = frames_now.wrapping_sub(last_frames_seen);
                             last_frames_seen = frames_now;
-                            if frames_advanced {
-                                if let Some(controller) = bitrate_controller.as_mut() {
-                                    let recovered = counters.recovered.load(Ordering::Relaxed);
-                                    let recovered_delta = recovered.wrapping_sub(last_recovered_reported);
-                                    last_recovered_reported = recovered;
-                                    let sample = bitrate::BitrateSample {
-                                        rtt_ms: rtt,
-                                        rtt_variance_ms: rtt_var,
-                                        lost_frames_delta: lost_delta,
-                                        recovered_packets_delta: recovered_delta,
-                                    };
-                                    if let Some(change) = controller.tick(&sample) {
-                                        info!(
-                                            "adaptive bitrate: {} -> {} kbps ({}, rtt {} ms)",
-                                            change.from_kbps,
-                                            change.to_kbps,
-                                            change.trigger.as_str(),
-                                            change.rtt_ms
-                                        );
-                                        if let Err(e) = control.report_bitrate(change.to_kbps) {
-                                            warn!("could not send the recommended bitrate: {e}");
-                                        }
-                                        listener.on_event(StreamEvent::BitrateAdaptation {
-                                            from_kbps: change.from_kbps,
-                                            to_kbps: change.to_kbps,
-                                            trigger: change.trigger.as_str(),
-                                            rtt_ms: change.rtt_ms,
-                                        });
+                            let packets_delta = packets.wrapping_sub(last_packets_seen);
+                            last_packets_seen = packets;
+                            if let Some(controller) = bitrate_controller.as_mut() {
+                                let recovered = counters.recovered.load(Ordering::Relaxed);
+                                let recovered_delta = recovered.wrapping_sub(last_recovered_reported);
+                                last_recovered_reported = recovered;
+                                let sample = bitrate::BitrateSample {
+                                    rtt_ms: rtt,
+                                    rtt_variance_ms: rtt_var,
+                                    lost_frames_delta: lost_delta,
+                                    recovered_packets_delta: recovered_delta,
+                                };
+                                if let Some(change) = sample
+                                    .for_second(frames_delta, packets_delta)
+                                    .and_then(|sample| controller.tick(&sample))
+                                {
+                                    info!(
+                                        "adaptive bitrate: {} -> {} kbps ({}, rtt {} ms)",
+                                        change.from_kbps,
+                                        change.to_kbps,
+                                        change.trigger.as_str(),
+                                        change.rtt_ms
+                                    );
+                                    if let Err(e) = control.report_bitrate(change.to_kbps) {
+                                        warn!("could not send the recommended bitrate: {e}");
                                     }
+                                    listener.on_event(StreamEvent::BitrateAdaptation {
+                                        from_kbps: change.from_kbps,
+                                        to_kbps: change.to_kbps,
+                                        trigger: change.trigger.as_str(),
+                                        rtt_ms: change.rtt_ms,
+                                    });
                                 }
                             }
                             listener.on_event(StreamEvent::Stats(StreamStats {
@@ -885,6 +891,53 @@ mod tests {
         let (reason, dropped) = ended_after(|_, session| session.control.block_socket());
         assert!(reason.starts_with("control socket failed: "), "{reason}");
         assert!(!dropped);
+    }
+
+    #[test]
+    fn a_frozen_picture_lowers_the_adaptive_bitrate() {
+        /// Always asks for a key frame, and the host never sends another one,
+        /// so packets keep coming while no more frames can be shown.
+        struct Frozen;
+        impl VideoSink for Frozen {
+            fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+                SubmitResult::NeedKeyframe(crate::sink::KeyframeCause::Error)
+            }
+        }
+
+        let key = [0x13; 16];
+        // The host sends one every 5 ms: more than the wait below.
+        let frames = (0..4000).map(|i| frame(i, 300)).collect();
+        let host = MockHost::stall_video(key, frames, 1392);
+        let mut config = test_config(&host, key);
+        config.bitrate_kbps = 0;
+        let start = bitrate::auto_start(&config.video_formats[0], config.width, config.height, config.fps);
+        let session = StreamSession::start(
+            config,
+            Box::new(Frozen),
+            Box::new(NoAudio),
+            Arc::new(Events(Mutex::default())),
+        )
+        .expect("session starts");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let asked = loop {
+            let asked = host
+                .control_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(ty, _)| *ty == crate::control::PT_BITRATE)
+                .map(|(_, payload)| u32::from_le_bytes(payload[..4].try_into().unwrap()));
+            if let Some(asked) = asked {
+                break asked;
+            }
+            assert!(Instant::now() < deadline, "the rate should have been lowered");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        session.stop();
+        assert!(asked < start, "{asked} of {start} kbps");
     }
 
     #[test]

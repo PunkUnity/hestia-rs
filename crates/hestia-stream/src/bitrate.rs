@@ -11,12 +11,23 @@
 //!
 //! - Bursty loss is absorbed by FEC and keyframe recovery, so a lost frame on
 //!   its own never changes the rate. Only loss that persists for many seconds
-//!   straight, or loss that arrives with a rising round trip, counts.
+//!   straight, or loss that arrives with a rising round trip, counts. A second
+//!   in which packets arrive but no frame can be shown is a second of loss; a
+//!   second without any packet is not judged at all.
 //! - A single round-trip spike is noise; the rate moves only when the delay
-//!   stays above the session's own baseline for consecutive ticks.
+//!   stays above the session's own baseline for consecutive ticks. The
+//!   baseline falls to a clearly lower round trip at once, so a session that
+//!   starts on a congested link does not take the congestion for normal.
 //! - Going down is fast (×0.7), going up is slow (×1.1 per clean window) with
 //!   a cooldown after every change, so a contested link is not sawed up and
 //!   down.
+//! - Every change costs a keyframe and an encoder restart on the host, so a
+//!   rate that failed is not tried again right away. The rate climbs to one
+//!   step below it and waits there, 30 seconds at first and twice as long each
+//!   time the next try fails too, up to four minutes. If the step below fails
+//!   as well, the rate goes one step lower and the wait stays as long as it
+//!   was. A link that got better is still used in the end, and a one-off dip
+//!   costs only the short wait.
 //!
 //! PyroWave has no band here yet: it is intra-only, its bit costs are nothing
 //! like the inter-frame codecs', and guessing a ceiling for it would be worse
@@ -133,6 +144,26 @@ pub struct BitrateSample {
     pub recovered_packets_delta: u64,
 }
 
+impl BitrateSample {
+    /// Judges the second this sample is from by what arrived in it, given how
+    /// many frames could be shown and how many video packets came in.
+    ///
+    /// Without a single packet the second says nothing about the link: the
+    /// host paused, has no new picture, restarts its encoder, or the network
+    /// is gone. The controller must not see it, so this returns `None`. When
+    /// packets came in but no frame could be shown, the picture is frozen,
+    /// and that counts as loss even if no frame was given up on yet.
+    pub fn for_second(mut self, frames_delta: u64, packets_delta: u64) -> Option<Self> {
+        if frames_delta == 0 {
+            if packets_delta == 0 {
+                return None;
+            }
+            self.lost_frames_delta = self.lost_frames_delta.max(1);
+        }
+        Some(self)
+    }
+}
+
 /// Why the rate moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdaptationTrigger {
@@ -190,6 +221,14 @@ const RTT_BASELINE_MARGIN_MS: f64 = 15.0;
 /// sustained mild worsening cannot drag "normal" up toward itself and hide
 /// the congestion that follows.
 const BASELINE_TRACK_FACTOR: f64 = 1.25;
+/// Ticks the rate stays below one that failed. Trying it again too early
+/// doubles the wait, up to the maximum.
+const HOLD_TICKS: u64 = 30;
+const MAX_HOLD_TICKS: u64 = 240;
+/// A rate that lasted this many ticks without loss was not too high for the
+/// link. When frames are lost later while the round trip stays normal,
+/// something else happened, such as interference.
+const STEADY_TICKS: u64 = 10;
 
 /// Steers the adaptive bitrate from per-second link measurements.
 ///
@@ -203,6 +242,12 @@ pub struct BitrateController {
     /// the session's own notion of "normal", so a cellular baseline of 60 ms
     /// is not congestion and a 5 ms LAN baseline trippling is.
     baseline_rtt: f64,
+    /// The rate the link last failed to carry. Until `retry_tick` the rate
+    /// only climbs to one step below it.
+    failed_kbps: u32,
+    retry_tick: u64,
+    /// How long the current or last wait is.
+    hold_ticks: u64,
     rtt_streak: u64,
     loss_streak: u64,
     clean_streak: u64,
@@ -227,6 +272,9 @@ impl BitrateController {
             floor_kbps: band.floor_kbps,
             ceiling_kbps,
             baseline_rtt: 0.0,
+            failed_kbps: 0,
+            retry_tick: 0,
+            hold_ticks: 0,
             rtt_streak: 0,
             loss_streak: 0,
             clean_streak: 0,
@@ -237,6 +285,39 @@ impl BitrateController {
 
     pub fn current_kbps(&self) -> u32 {
         self.current_kbps
+    }
+
+    /// The highest rate a step below the one that failed.
+    fn below_failed_kbps(&self) -> u32 {
+        round_to_kbps(f64::from(self.failed_kbps) / UP_FACTOR)
+    }
+
+    /// Remembers that the link did not carry the current rate.
+    fn note_failure(&mut self) {
+        let recent = self.tick < self.retry_tick + self.hold_ticks;
+        let limit_kbps = self.below_failed_kbps();
+        // A rate above the limit is a second try of the one that failed, and
+        // it failed again. When the limit itself fails, it was still a step
+        // too high, and the wait stays as long as it was. Anything else is
+        // news about the link and starts over with a short wait.
+        self.hold_ticks = if recent && self.current_kbps > limit_kbps {
+            (self.hold_ticks * 2).min(MAX_HOLD_TICKS)
+        } else if recent && self.current_kbps == limit_kbps {
+            self.hold_ticks
+        } else {
+            HOLD_TICKS
+        };
+        // Interference that comes and goes must not lower the limit a step
+        // each time. It shows as loss only: a round trip that rises late is
+        // a queue that filled slowly, because the rate is a little too high.
+        let steady = self.loss_streak >= LOSS_SUSTAINED_TICKS
+            && self.tick - self.last_change_tick >= STEADY_TICKS + self.loss_streak;
+        self.failed_kbps = if recent && steady {
+            self.failed_kbps.max(self.current_kbps)
+        } else {
+            self.current_kbps
+        };
+        self.retry_tick = self.tick + self.hold_ticks;
     }
 
     /// Feed one second of measurements. Returns the change to apply, if any.
@@ -263,9 +344,14 @@ impl BitrateController {
 
         // The baseline follows only samples at or below the tracking multiple
         // of itself, and slowly, so a long congestion episode does not drag
-        // "normal" up toward itself.
-        if f64::from(sample.rtt_ms) < baseline * BASELINE_TRACK_FACTOR {
-            self.baseline_rtt = 0.9 * baseline + 0.1 * f64::from(sample.rtt_ms);
+        // "normal" up toward itself. A clearly lower sample is taken over at
+        // once: the link was never as slow as the baseline said, so the
+        // session must have started on a congested link.
+        let rtt = f64::from(sample.rtt_ms);
+        if rtt * BASELINE_TRACK_FACTOR < baseline {
+            self.baseline_rtt = rtt;
+        } else if rtt < baseline * BASELINE_TRACK_FACTOR {
+            self.baseline_rtt = 0.9 * baseline + 0.1 * rtt;
         }
 
         // No prior change yet: the first adaptation is never in cooldown.
@@ -284,6 +370,7 @@ impl BitrateController {
                 // Already at the floor; congestion continues but nothing can move.
                 return None;
             }
+            self.note_failure();
             let trigger = if self.rtt_streak >= 1 && self.loss_streak >= LOSS_WITH_RTT_TICKS {
                 AdaptationTrigger::RttWithLoss
             } else if self.loss_streak >= LOSS_SUSTAINED_TICKS && self.rtt_streak == 0 {
@@ -302,8 +389,13 @@ impl BitrateController {
             if self.clean_streak < CLEAN_TICKS || !cooldown_ok || self.current_kbps >= self.ceiling_kbps {
                 return None;
             }
+            let limit_kbps = if self.tick < self.retry_tick {
+                self.below_failed_kbps().clamp(self.floor_kbps, self.ceiling_kbps)
+            } else {
+                self.ceiling_kbps
+            };
             let target = f64::from(self.current_kbps) * UP_FACTOR;
-            let to_kbps = round_to_kbps(target).clamp(self.floor_kbps, self.ceiling_kbps);
+            let to_kbps = round_to_kbps(target).clamp(self.floor_kbps, limit_kbps);
             if to_kbps <= self.current_kbps {
                 return None;
             }
@@ -715,5 +807,320 @@ mod tests {
             .is_none()
         );
         assert_eq!(ctl.baseline_rtt, 552.0);
+    }
+
+    /// A small model of a session: a host that encodes at the asked rate, one
+    /// bottleneck with a drop-tail queue, and a client that needs a key frame
+    /// after every lost frame. One step is one frame time and nothing is
+    /// random from run to run, so the numbers can be compared.
+    struct Link<'a> {
+        /// Line rate in kbps at a given second.
+        kbps: &'a dyn Fn(u32) -> u32,
+        /// Round trip of the empty link.
+        rtt_ms: f64,
+        /// How much longer a single round trip can take, in ms.
+        jitter_ms: u64,
+        /// How much delay the queue holds before it drops, in ms.
+        queue_ms: f64,
+        /// Whether the radio loses everything it sends in this frame time.
+        burst: fn(u64) -> bool,
+        /// Whether the host has a picture to send in this frame time.
+        picture: fn(u64) -> bool,
+    }
+
+    const FAST: Link = Link {
+        kbps: &|_| 200_000,
+        rtt_ms: 3.0,
+        jitter_ms: 1,
+        queue_ms: 100.0,
+        burst: |_| false,
+        picture: |_| true,
+    };
+
+    #[derive(Debug)]
+    struct Run {
+        changes: u32,
+        drops: u32,
+        /// Seconds of pictures the client did not get to show: lost, held
+        /// back until a key frame, or never made while the encoder restarted.
+        frozen_s: f64,
+        mean_kbps: u32,
+        /// The rate at the end of every second.
+        rates: Vec<u32>,
+    }
+
+    const SIM_FPS: u64 = 60;
+    const PACKET_BITS: f64 = 1392.0 * 8.0;
+    /// A key frame in units of an ordinary frame.
+    const KEY_FRAME_COST: f64 = 5.0;
+    /// The part of a frame's packets that parity can replace.
+    const PARITY: f64 = 0.2;
+    /// Frame times without a picture while the host restarts its encoder.
+    const RESTART_FRAMES: u64 = 18;
+
+    /// Scatters without being random.
+    fn hash(value: u64) -> u64 {
+        value.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40
+    }
+
+    fn simulate(link: &Link, seconds: u32) -> Run {
+        let mut ctl = controller(VideoCodec::Hevc, 2560, 1440, 60);
+        let mut run = Run {
+            changes: 0,
+            drops: 0,
+            frozen_s: 0.0,
+            mean_kbps: 0,
+            rates: Vec::new(),
+        };
+        let mut queue_bits = 0.0f64;
+        let mut control_rtt = link.rtt_ms;
+        let mut waiting_for_key = false;
+        let mut key_frame_at = Some(0u64);
+        let mut encoder_back_at = 0u64;
+        let mut frozen_frames = 0u64;
+        for second in 0..seconds {
+            let line = f64::from((link.kbps)(second));
+            let (mut shown, mut packets, mut lost) = (0u64, 0u64, 0u64);
+            for step in 0..SIM_FPS {
+                let now = u64::from(second) * SIM_FPS + step;
+                queue_bits = (queue_bits - line * 1000.0 / SIM_FPS as f64).max(0.0);
+                // The control stream measures ten times a second and smooths
+                // like ENet, by an eighth of the difference.
+                if step % 6 == 0 {
+                    let jitter = (hash(now) % link.jitter_ms) as f64;
+                    control_rtt += (link.rtt_ms + jitter + queue_bits / line - control_rtt) / 8.0;
+                }
+                if now < encoder_back_at {
+                    frozen_frames += 1;
+                    continue;
+                }
+                let key = key_frame_at.is_some_and(|at| now >= at);
+                if !key && !(link.picture)(now) {
+                    continue;
+                }
+                let cost = if key { KEY_FRAME_COST } else { 1.0 };
+                let bits = f64::from(ctl.current_kbps()) * 1000.0 / SIM_FPS as f64 * cost;
+                let sent = (bits / PACKET_BITS).ceil() as u64;
+                let mut arrived = 0;
+                for _ in 0..sent {
+                    if queue_bits + PACKET_BITS > line * link.queue_ms {
+                        continue;
+                    }
+                    queue_bits += PACKET_BITS;
+                    arrived += u64::from(!(link.burst)(now));
+                }
+                packets += arrived;
+                if key {
+                    key_frame_at = None;
+                }
+                let complete = (sent - arrived) as f64 <= sent as f64 * PARITY;
+                if !complete {
+                    lost += 1;
+                    waiting_for_key = true;
+                } else if key {
+                    waiting_for_key = false;
+                }
+                if waiting_for_key {
+                    frozen_frames += 1;
+                    // The request and the key frame take a round trip.
+                    let round_trip = link.rtt_ms + queue_bits / line;
+                    key_frame_at.get_or_insert(now + 1 + (round_trip * SIM_FPS as f64 / 1000.0) as u64);
+                } else {
+                    shown += 1;
+                }
+            }
+            let sample = BitrateSample {
+                rtt_ms: control_rtt.round() as u32,
+                lost_frames_delta: lost,
+                ..Default::default()
+            };
+            if let Some(change) = sample.for_second(shown, packets).and_then(|sample| ctl.tick(&sample)) {
+                run.changes += 1;
+                run.drops += u32::from(change.to_kbps < change.from_kbps);
+                encoder_back_at = u64::from(second + 1) * SIM_FPS + RESTART_FRAMES;
+                key_frame_at = Some(encoder_back_at);
+            }
+            run.rates.push(ctl.current_kbps());
+        }
+        run.frozen_s = frozen_frames as f64 / SIM_FPS as f64;
+        run.mean_kbps = (run.rates.iter().map(|&rate| u64::from(rate)).sum::<u64>() / u64::from(seconds)) as u32;
+        run
+    }
+
+    #[test]
+    fn sim_a_fast_link_climbs_to_the_ceiling_and_stays() {
+        // Also with a cellular round trip that varies a lot.
+        let cellular = Link {
+            kbps: &|_| 25_000,
+            rtt_ms: 60.0,
+            jitter_ms: 80,
+            queue_ms: 300.0,
+            ..FAST
+        };
+        for link in [FAST, cellular] {
+            let run = simulate(&link, 120);
+            assert_eq!((run.changes, run.drops), (2, 0), "{run:?}");
+            assert_eq!(run.rates[15], 17_700, "{run:?}");
+            assert_eq!(run.rates[119], 17_700, "{run:?}");
+        }
+    }
+
+    #[test]
+    fn sim_a_slow_link_gets_a_rate_it_can_carry_and_is_left_alone() {
+        for (kbps, rtt_ms, queue_ms) in [
+            (12_000, 3.0, 100.0),
+            (16_500, 3.0, 100.0),
+            // Cellular.
+            (14_000, 60.0, 300.0),
+        ] {
+            let link = Link {
+                kbps: &|_| kbps,
+                rtt_ms,
+                queue_ms,
+                ..FAST
+            };
+            let run = simulate(&link, 600);
+            // It used to be frozen all the time, or changed 11 times a minute.
+            assert!(run.frozen_s < 20.0, "{run:?}");
+            assert!(run.changes <= 30, "{run:?}");
+            assert!(f64::from(run.mean_kbps) > f64::from(kbps) * 0.85, "{run:?}");
+        }
+    }
+
+    #[test]
+    fn sim_no_slow_link_changes_the_rate_all_the_time() {
+        // With a long queue a rate only a little too high takes many seconds
+        // to fail, and some link rates sit right between two steps.
+        for (rtt_ms, queue_ms) in [(60.0, 300.0), (100.0, 400.0)] {
+            for kbps in (9_050..17_700).step_by(100) {
+                let link = Link {
+                    kbps: &|_| kbps,
+                    rtt_ms,
+                    queue_ms,
+                    ..FAST
+                };
+                let run = simulate(&link, 600);
+                assert!(run.changes <= 50, "{kbps} kbps, {rtt_ms} ms: {} changes", run.changes);
+                assert!(
+                    run.frozen_s < 35.0,
+                    "{kbps} kbps, {rtt_ms} ms: {} s frozen",
+                    run.frozen_s
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sim_a_late_dip_does_not_cost_the_long_wait() {
+        // The wait has grown to minutes when the link gets bad for 15 seconds.
+        let link = Link {
+            kbps: &|s| if (1200..1215).contains(&s) { 8_000 } else { 14_000 },
+            ..FAST
+        };
+        let run = simulate(&link, 1300);
+        assert!(run.rates[1214] < 9_000, "{run:?}");
+        assert!(run.rates[1290] > 11_000, "{run:?}");
+    }
+
+    #[test]
+    fn sim_a_link_that_drops_and_recovers_is_used_again() {
+        // 40 seconds, and a one-off dip that must cost less.
+        let links: [(&dyn Fn(u32) -> u32, usize); 2] = [
+            (&|s| if (60..100).contains(&s) { 10_000 } else { 60_000 }, 160),
+            (&|s| if (60..65).contains(&s) { 10_000 } else { 60_000 }, 105),
+        ];
+        for (kbps, back_by) in links {
+            let run = simulate(&Link { kbps, ..FAST }, 180);
+            assert!(run.frozen_s < 15.0, "{run:?}");
+            assert!(run.changes <= 20, "{run:?}");
+            assert_eq!(run.rates[59], 17_700, "{run:?}");
+            assert_eq!(run.rates[back_by], 17_700, "{run:?}");
+        }
+    }
+
+    #[test]
+    fn sim_bursty_wifi_does_not_wear_the_rate_down() {
+        // Short bursts all the time: absorbed, as before.
+        let bursts = Link {
+            kbps: &|_| 60_000,
+            burst: |now| {
+                let start = hash(now / 90) % 80;
+                (start..start + 3).contains(&(now % 90))
+            },
+            ..FAST
+        };
+        let run = simulate(&bursts, 600);
+        assert_eq!(run.drops, 0, "{run:?}");
+
+        // Ten bad seconds in every 40 do lower the rate, but the limit must
+        // not go down another step each time.
+        let interference = Link {
+            burst: |now| now % 2400 < 600 && now % 45 < 3,
+            ..bursts
+        };
+        let run = simulate(&interference, 600);
+        assert!(run.mean_kbps > 12_500, "{run:?}");
+    }
+
+    #[test]
+    fn sim_a_still_desktop_is_not_congestion() {
+        // A small change now and then, and ten seconds without any picture.
+        let link = Link {
+            picture: |now| now / 600 % 3 != 1 && now % 100 == 0,
+            ..FAST
+        };
+        let run = simulate(&link, 600);
+        assert_eq!(run.drops, 0, "{run:?}");
+    }
+
+    #[test]
+    fn a_second_is_judged_by_what_arrived() {
+        let sample = clean(3);
+        // Nothing arrived: nothing to learn about the link.
+        assert!(sample.for_second(0, 0).is_none());
+        assert_eq!(sample.for_second(60, 900).unwrap().lost_frames_delta, 0);
+        // Packets but no picture: loss, even if no frame was given up on.
+        assert_eq!(sample.for_second(0, 900).unwrap().lost_frames_delta, 1);
+    }
+
+    #[test]
+    fn a_congested_start_does_not_hide_later_congestion() {
+        let mut ctl = controller(VideoCodec::Hevc, 2560, 1440, 60);
+        ctl.tick(&clean(552));
+        for _ in 0..3 {
+            assert!(ctl.tick(&clean(5)).is_none());
+        }
+        assert!(ctl.tick(&clean(80)).is_none());
+        let change = ctl.tick(&clean(80)).expect("80 ms is far above 5 ms");
+        assert_eq!(change.trigger, AdaptationTrigger::RttSustained);
+    }
+
+    #[test]
+    fn a_rate_that_fails_again_waits_longer() {
+        let mut ctl = controller(VideoCodec::Hevc, 2560, 1440, 60);
+        ctl.tick(&clean(3));
+        // The link carries less than the 15.5 Mbit/s the session starts at.
+        let fail = |ctl: &mut BitrateController| {
+            while ctl.tick(&clean(100)).is_none() {}
+            ctl.tick
+        };
+        let mut failed_at = fail(&mut ctl);
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            while ctl.current_kbps() < 15_500 {
+                ctl.tick(&clean(3));
+            }
+            waits.push(ctl.tick - failed_at);
+            failed_at = fail(&mut ctl);
+        }
+        assert_eq!(waits, [30, 60, 120, 240, 240]);
+        // The rate then holds for longer than it had to wait: the next
+        // failure is a new one.
+        while ctl.tick < failed_at + 2 * MAX_HOLD_TICKS {
+            ctl.tick(&clean(3));
+        }
+        assert_eq!(ctl.current_kbps(), 17_700);
+        fail(&mut ctl);
+        assert_eq!(ctl.hold_ticks, HOLD_TICKS);
     }
 }
