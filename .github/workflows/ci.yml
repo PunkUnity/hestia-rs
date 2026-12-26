@@ -167,7 +167,9 @@ jobs:
           # LLVM 19 crashes on this shader with AVX-512, which only some runners
           # have. This leaves it out everywhere.
           export GALLIUM_OVERRIDE_CPU_CAPS=avx
-          cargo test -p hestia-media --no-default-features decodes_reference_frame_on_vulkan -- --ignored
+          # One at a time: Lavapipe now and then crashes or decodes a picture
+          # wrong when several tests start it at once.
+          cargo test -p hestia-media --no-default-features decodes_reference_frame_on_vulkan -- --ignored --test-threads=1
 
   interop:
     name: Interop (ENet vs cgutman/enet)

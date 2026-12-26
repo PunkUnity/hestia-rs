@@ -741,7 +741,7 @@ For a local Linux build, run `scripts/build-pyrowave.sh linux target/debug/lib`
 the decoder with the encoded test picture on Linux (CI uses Mesa 26 Lavapipe with `LP_NATIVE_VECTOR_WIDTH=512`):
 
 ```sh
-LD_LIBRARY_PATH="$PWD/target/debug/lib" cargo test -p hestia-media decodes_reference_frame_on_vulkan -- --ignored
+LD_LIBRARY_PATH="$PWD/target/debug/lib" cargo test -p hestia-media decodes_reference_frame_on_vulkan -- --ignored --test-threads=1
 ```
 
 For local Android packaging, set `ANDROID_NDK_HOME` to the app's NDK, then
