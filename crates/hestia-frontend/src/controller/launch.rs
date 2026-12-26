@@ -29,6 +29,17 @@ const RESUME_WINDOW: Duration = Duration::from_secs(30);
 /// nobody connects to after 10 s, so a later answer is no use.
 pub(super) const RESUME_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
+/// How long a resume keeps to the address the stream used. Wi-Fi that is gone
+/// for a moment must not move a stream at home to the VPN for good.
+const SAME_ADDRESS_FIRST: Duration = Duration::from_secs(5);
+
+/// Whether a resume that failed with `error` should look for the host at its
+/// other addresses: only when nothing answered, and not right away.
+pub(super) fn other_addresses_due(error: &CoreError, first_try: Instant, now: Instant) -> bool {
+    matches!(error, CoreError::Host(NvHttpError::Io(_)))
+        && now.saturating_duration_since(first_try) >= SAME_ADDRESS_FIRST
+}
+
 /// The one automatic restart of an app whose stream dropped.
 pub(super) struct Resume {
     /// The launch reserved when the stream dropped, so Back cancels at once.
@@ -218,6 +229,18 @@ mod tests {
         ] {
             assert_eq!(resume.retry_after(&error, 0, now), None, "{error}");
         }
+    }
+
+    #[test]
+    fn a_resume_keeps_to_its_address_before_it_tries_others() {
+        let start = Instant::now();
+        let lost = CoreError::Host(NvHttpError::Io(std::io::ErrorKind::TimedOut.into()));
+        assert!(!other_addresses_due(&lost, start, start));
+        assert!(!other_addresses_due(&lost, start, start + Duration::from_millis(4999)));
+        assert!(other_addresses_due(&lost, start, start + SAME_ADDRESS_FIRST));
+        // The host answered, so its address is right.
+        let busy = CoreError::Host(NvHttpError::HttpStatus(503));
+        assert!(!other_addresses_due(&busy, start, start + RESUME_WINDOW));
     }
 
     #[test]

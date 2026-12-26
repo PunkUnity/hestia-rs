@@ -106,7 +106,10 @@ impl Controller {
         spawn("hestia-media-bandwidth-test", move || {
             let (settings, _) = core.settings_for_host(&id);
             #[cfg(target_os = "android")]
-            let bitrate = settings.bitrate_for_network(platform::stream_network_metered().unwrap_or(false));
+            let bitrate = {
+                let target = core.host(&id).ok().and_then(|host| host.address.parse().ok());
+                settings.bitrate_for_network(platform::stream_network_metered(target).unwrap_or(false))
+            };
             #[cfg(not(target_os = "android"))]
             let bitrate = settings.bitrate_kbps;
             let packet_size = hestia_core::stream::StreamConfig::WAN_PACKET_SIZE;

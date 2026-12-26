@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use hestia_core::stream::mock_host::MockHost;
-use hestia_core::{CodecPreference, HestiaClient, HostRecord, Store, StreamSettings};
+use hestia_core::{CodecPreference, HestiaClient, HostAddress, HostRecord, Store, StreamSettings};
 use hestia_crypto::ClientIdentity;
 
 use super::launch::{RESUME_STATUS, Resume};
@@ -181,6 +181,8 @@ struct HostState {
     running: u32,
     /// The next HTTPS connections closed without an answer.
     https_down: u32,
+    /// Until then every connection is closed without an answer.
+    down_until: Option<Instant>,
     /// Codes for the next `/resume` requests, before one succeeds.
     refusals: Vec<u32>,
     /// The next `/resume` requests that get no answer for a while.
@@ -193,6 +195,12 @@ struct HostState {
     requests: Vec<(String, usize)>,
     https_dropped: u32,
     stream: Option<MockHost>,
+}
+
+impl HostState {
+    fn is_down(&self) -> bool {
+        self.down_until.is_some_and(|until| Instant::now() < until)
+    }
 }
 
 struct FakeHost {
@@ -266,8 +274,12 @@ fn server_info(state: &HostState, https: u16, paired: bool) -> String {
 
 impl FakeHost {
     fn start(reports: PathBuf) -> Self {
-        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let https = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        Self::listen(reports, Ipv4Addr::LOCALHOST, 0, 0)
+    }
+
+    fn listen(reports: PathBuf, ip: Ipv4Addr, http: u16, https: u16) -> Self {
+        let http = TcpListener::bind((ip, http)).unwrap();
+        let https = TcpListener::bind((ip, https)).unwrap();
         let state = Arc::new(Mutex::new(HostState::default()));
         let host = Self {
             http: http.local_addr().unwrap().port(),
@@ -278,6 +290,9 @@ impl FakeHost {
         let plain = state.clone();
         std::thread::spawn(move || {
             for socket in http.incoming().flatten() {
+                if plain.lock().unwrap().is_down() {
+                    continue;
+                }
                 let _ = serve(socket, |_| server_info(&plain.lock().unwrap(), https_port, false));
             }
         });
@@ -297,6 +312,9 @@ impl FakeHost {
             for socket in https.incoming().flatten() {
                 {
                     let mut state = state.lock().unwrap();
+                    if state.is_down() {
+                        continue;
+                    }
                     if state.https_down > 0 {
                         state.https_down -= 1;
                         state.https_dropped += 1;
@@ -404,6 +422,11 @@ impl Drop for App {
 
 impl App {
     fn open() -> Self {
+        Self::open_at("127.0.0.1")
+    }
+
+    /// The saved host was last used at `address`; it answers at 127.0.0.1.
+    fn open_at(address: &str) -> Self {
         let streams = crate::platform::TEST_STREAMS.read().unwrap_or_else(|p| p.into_inner());
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -422,7 +445,8 @@ impl App {
             .save_hosts(&[HostRecord {
                 id: "FAKE".into(),
                 name: "fake".into(),
-                address: "127.0.0.1".into(),
+                address: address.into(),
+                addresses: vec![HostAddress::new("127.0.0.1", host.http)],
                 http_port: host.http,
                 https_port: host.https,
                 server_cert_pem: Some(identity().cert_pem()),
@@ -596,6 +620,73 @@ fn a_launch_after_a_cancelled_resume_says_why_it_waits() {
     assert_eq!(app.host.requests(), ["launch", "resume"]);
     app.controller.launch(APP);
     app.wait("the stream", |shown| shown.screen == Screen::Stream);
+}
+
+/// Resumes the app as after a drop that happened just now.
+fn resume(app: &App) {
+    app.host.state().running = APP;
+    let resume = Resume {
+        seq: app.controller.reserve_launch("FAKE").unwrap(),
+        host_id: "FAKE".into(),
+        app_id: APP,
+        dropped_at: Instant::now(),
+        reason: "lost".into(),
+        report: None,
+    };
+    app.controller.launch_after_checks(APP, false, Some(resume));
+}
+
+/// Saves a second address of the host.
+fn add_address(app: &App, address: Ipv4Addr) {
+    let core = app.controller.core().unwrap();
+    let address = format!("{address}:{}", app.host.http);
+    core.edit_host_details("FAKE", "", &address, "").unwrap();
+}
+
+#[test]
+fn a_resume_finds_the_host_at_another_address() {
+    // Nothing answers at the address in use, as after leaving the host's LAN.
+    let app = App::open_at("127.0.0.2");
+    resume(&app);
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    let host = app.controller.core().unwrap().host("FAKE").unwrap();
+    assert_eq!(host.address, "127.0.0.1");
+}
+
+#[test]
+fn a_short_outage_does_not_move_a_resume_to_another_address() {
+    let app = App::open();
+    let other = Ipv4Addr::new(127, 0, 0, 2);
+    let elsewhere = FakeHost::listen(app.dir.join("reports"), other, app.host.http, app.host.https);
+    elsewhere.state().running = APP;
+    add_address(&app, other);
+    app.host.state().down_until = Some(Instant::now() + Duration::from_millis(900));
+    resume(&app);
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["resume"]);
+    assert!(elsewhere.requests().is_empty());
+}
+
+#[test]
+fn back_does_not_wait_for_the_address_check() {
+    let app = App::open();
+    // Takes connections at the second address, and never answers.
+    let other = Ipv4Addr::new(127, 0, 0, 2);
+    let _http = TcpListener::bind((other, app.host.http)).unwrap();
+    let https = TcpListener::bind((other, app.host.https)).unwrap();
+    add_address(&app, other);
+    app.host.state().down_until = Some(Instant::now() + Duration::from_secs(60));
+    resume(&app);
+    https.set_nonblocking(true).unwrap();
+    let asked = std::cell::RefCell::new(None);
+    app.until("address check", || {
+        *asked.borrow_mut() = https.accept().ok();
+        asked.borrow().is_some()
+    });
+    let back = Instant::now();
+    app.controller.back_to_apps();
+    app.until("free launch", || app.controller.state().launching.is_none());
+    assert!(back.elapsed() < Duration::from_secs(2), "{:?}", back.elapsed());
 }
 
 #[test]

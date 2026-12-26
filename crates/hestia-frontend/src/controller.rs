@@ -1217,12 +1217,12 @@ impl Controller {
                 let configured = settings.clone();
                 #[cfg(target_os = "android")]
                 let network_metered = || {
-                    if let Ok(host) = core.host(&id)
-                        && let Ok(ip) = host.address.parse::<std::net::IpAddr>()
-                    {
+                    let target = core.host(&id).ok().and_then(|host| {
+                        let ip = host.address.parse::<std::net::IpAddr>().ok()?;
                         platform::route_for(&std::net::SocketAddr::new(ip, host.http_port));
-                    }
-                    platform::stream_network_metered()
+                        Some(ip)
+                    });
+                    platform::stream_network_metered(target)
                 };
                 #[cfg(target_os = "android")]
                 if settings.metered_bitrate_kbps != 0 {
@@ -1287,6 +1287,7 @@ impl Controller {
                         }
                     });
                 }
+                let first_try = std::time::Instant::now();
                 let mut attempt = 0;
                 let mut last_error = None;
                 let answer_within = match &resume {
@@ -1346,6 +1347,14 @@ impl Controller {
                         report::lock(&session_report).event(format!("could not resume the stream yet: {e}"));
                         attempt += 1;
                         if c.launch_waits(seq, delay) {
+                            // Away from home now, or back: the host may only
+                            // answer at another of its addresses.
+                            if launch::other_addresses_due(e, first_try, std::time::Instant::now())
+                                && core.host(&id).is_ok_and(|host| host.known_addresses().len() > 1)
+                                && !c.launch_checks_addresses(seq, &id)
+                            {
+                                break launched;
+                            }
                             // The network may be another one now, or only now be back.
                             #[cfg(target_os = "android")]
                             if configured.metered_bitrate_kbps != 0 {
@@ -1486,6 +1495,28 @@ impl Controller {
                 return true;
             }
             std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+        false
+    }
+
+    /// Asks all addresses of the host and saves the best one that answers;
+    /// false as soon as launch `seq` is cancelled. The check can't be stopped,
+    /// so it then ends by itself, without holding up the next launch.
+    fn launch_checks_addresses(&self, seq: u64, id: &str) -> bool {
+        let Some(core) = self.core() else { return false };
+        let id = id.to_owned();
+        let (done, checked) = std::sync::mpsc::channel::<()>();
+        spawn("hestia-resume-check", move || {
+            if let Err(e) = core.refresh(&id) {
+                warn!("could not check the host's addresses: {e}");
+            }
+            drop(done);
+        });
+        while self.launch_current(seq) {
+            // Nothing is sent: the channel closes when the check is over.
+            if checked.recv_timeout(Duration::from_millis(50)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return self.launch_current(seq);
+            }
         }
         false
     }

@@ -1059,10 +1059,12 @@ impl Controller {
             );
         }
         #[cfg(target_os = "android")]
-        let config = platform::configure_stream_network(config);
+        let (config, route) = platform::configure_stream_network(config);
         {
             let mut r = report::lock(&session_report);
             hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut r);
+            #[cfg(target_os = "android")]
+            r.field("Stream", "network route", route);
             r.requested_fps(config.fps);
         }
         let decoder_notice = vulkan_decode_notice(
