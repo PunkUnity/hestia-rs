@@ -9,12 +9,13 @@
 
 use std::sync::Arc;
 
-use hestia_core::StreamSettings;
+use hestia_core::{CodecCheck, StreamSettings};
+use hestia_media::benchmark::{Benchmark, Outcome};
 use hestia_media::native_picture::GpuOutput;
 #[cfg(target_os = "android")]
 use hestia_media::video_decoder::probe_android_decoder;
 use hestia_media::video_decoder::select_decoder_for_renderer;
-use hestia_media::{Colorimetry, DecoderChoice};
+use hestia_media::{Colorimetry, DecoderChoice, LiveOutput, VideoCodec, VideoFormat};
 
 use crate::presentation::GpuWindow;
 
@@ -25,16 +26,77 @@ pub(crate) struct StreamVideo {
     pub(crate) hevc_dolby_vision: bool,
 }
 
+/// How the Auto codec's order is found for one launch.
+pub(crate) enum CodecOrder {
+    /// Measured before an earlier stream, under the same conditions.
+    Kept(CodecCheck),
+    Measuring {
+        benchmark: Benchmark,
+        key: String,
+        formats: Vec<VideoFormat>,
+    },
+}
+
+impl CodecOrder {
+    /// Puts the best codec first in `formats`. A new measurement may wait for
+    /// the rest of its time; one worth keeping goes to `keep` (key, codecs
+    /// best first, summary). Returns the line for the stream report.
+    pub(crate) fn apply(self, formats: &mut [VideoFormat], keep: impl FnOnce(String, Vec<String>, String)) -> String {
+        match self {
+            Self::Kept(check) => {
+                formats.sort_by_key(|f| {
+                    check
+                        .order
+                        .iter()
+                        .position(|c| *c == codec_name(f))
+                        .unwrap_or(usize::MAX)
+                });
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(check.measured_at);
+                format!("stored, from {}: {}", hestia_core::report::utc(at), check.summary)
+            }
+            Self::Measuring {
+                benchmark,
+                key,
+                formats: measured,
+            } => {
+                let Outcome { summary, complete } = benchmark.finish(formats);
+                if !complete {
+                    return format!("new, not stored (a codec failed, fell behind or ran out of time): {summary}");
+                }
+                let order = formats
+                    .iter()
+                    .filter(|f| measured.contains(f))
+                    .map(codec_name)
+                    .collect();
+                keep(key, order, summary.clone());
+                format!("new: {summary}")
+            }
+        }
+    }
+}
+
+fn codec_name(format: &VideoFormat) -> String {
+    format!("{:?}", format.codec)
+}
+
+/// A kept result must name exactly the codecs there are to choose from.
+fn covers(check: &CodecCheck, formats: &[VideoFormat]) -> bool {
+    check.order.len() == formats.len() && formats.iter().all(|f| check.order.contains(&codec_name(f)))
+}
+
 impl StreamVideo {
-    pub(crate) fn benchmark(
+    /// The order for the Auto codec: the one `kept` has for the same
+    /// conditions, else a benchmark started now. `None` when there is nothing
+    /// to choose.
+    pub(crate) fn codec_order(
         &self,
         settings: &StreamSettings,
         window: Arc<GpuWindow>,
         host_modes: Option<u32>,
         deadline: std::time::Instant,
-    ) -> Option<hestia_media::benchmark::Benchmark> {
+        kept: impl FnOnce(&str) -> Option<CodecCheck>,
+    ) -> Option<CodecOrder> {
         use hestia_core::nvhttp::codecs::{SCM_MASK_AV1, SCM_MASK_HEVC};
-        use hestia_media::{LiveOutput, VideoCodec};
         if settings.codec != hestia_core::CodecPreference::Auto {
             return None;
         }
@@ -59,13 +121,53 @@ impl StreamVideo {
         } else {
             LiveOutput::Cpu
         };
+        let driver = self.decoder.0.driver();
+        let key = self.codec_order_key(settings, &formats, live, &driver);
+        if let Some(check) = kept(&key).filter(|check| covers(check, &formats)) {
+            return Some(CodecOrder::Kept(check));
+        }
         let settings = settings.clone();
-        hestia_media::benchmark::Benchmark::start(
+        let benchmark = Benchmark::start(
             &formats,
             (settings.width, settings.height, settings.fps),
             live,
             deadline,
-            move || Self::select(&settings, &window).map(|video| video.decoder.0),
+            move || {
+                let decoder = Self::select(&settings, &window)?.decoder.0;
+                // Never score a decoder the stream won't use.
+                if decoder.driver() != driver {
+                    return Err(format!("{} was opened instead", decoder.driver()));
+                }
+                Ok(decoder)
+            },
+        )?;
+        Some(CodecOrder::Measuring {
+            benchmark,
+            key,
+            formats,
+        })
+    }
+
+    /// All that can change which codec is fastest here. The formats include
+    /// their order, which settles close results, and their bit depth.
+    fn codec_order_key(
+        &self,
+        settings: &StreamSettings,
+        formats: &[VideoFormat],
+        live: LiveOutput,
+        driver: &str,
+    ) -> String {
+        let renderer = self.gpu.as_ref().is_some_and(|gpu| gpu.available());
+        #[cfg(target_os = "linux")]
+        let renderer = (renderer, self.gpu.as_ref().is_some_and(|gpu| gpu.dmabuf()));
+        format!(
+            "{}; {}; {driver}; {}x{}@{}; {formats:?}; {live:?}, renderer {renderer:?}, strict {}",
+            crate::view::version_text(),
+            crate::platform::system_build(),
+            settings.width,
+            settings.height,
+            settings.fps,
+            settings.strict_gpu_only,
         )
     }
 
@@ -275,7 +377,7 @@ fn select_android_hdr_video(
 mod tests {
     use super::*;
     use hestia_core::CodecPreference;
-    use hestia_media::{DecodedFrame, EncodedFrame, FrameDecoder, VideoCodec, VideoFormat};
+    use hestia_media::{DecodedFrame, EncodedFrame, FrameDecoder};
 
     struct ProbeDecoder;
 
@@ -289,6 +391,93 @@ mod tests {
         fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
             unreachable!("the launch probe never decodes a frame")
         }
+    }
+
+    #[test]
+    fn a_kept_codec_order_is_used_only_for_the_same_conditions() {
+        use hestia_core::nvhttp::codecs::{SCM_MASK_AV1, SCM_MASK_HEVC};
+        const fn format(codec: VideoCodec) -> VideoFormat {
+            VideoFormat {
+                codec,
+                ten_bit: false,
+                yuv444: false,
+            }
+        }
+        let formats = [VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1].map(format);
+        let video = StreamVideo {
+            decoder: (Box::new(ProbeDecoder), formats.to_vec()),
+            gpu: None,
+            hdr10plus_codecs: Vec::new(),
+            hevc_dolby_vision: false,
+        };
+        let settings = StreamSettings::default();
+        let host = SCM_MASK_HEVC;
+        // The deadline has passed, so nothing is ever measured here.
+        let order = |settings: &StreamSettings, host, kept: &dyn Fn(&str) -> Option<CodecCheck>| {
+            video.codec_order(settings, Arc::default(), Some(host), std::time::Instant::now(), kept)
+        };
+        let key_of = |settings: &StreamSettings, host| {
+            let key = std::cell::RefCell::new(String::new());
+            let none = order(settings, host, &|k| {
+                *key.borrow_mut() = k.to_owned();
+                None
+            });
+            assert!(none.is_none());
+            key.into_inner()
+        };
+        let key = key_of(&settings, host);
+        assert_eq!(key, key_of(&settings, host));
+        type Change = fn(&mut StreamSettings);
+        let changes: [Change; 5] = [
+            |s| s.width += 2,
+            |s| s.fps += 1,
+            |s| s.strict_gpu_only = !s.strict_gpu_only,
+            |s| s.direct_video = !s.direct_video,
+            |s| (s.direct_video, s.gpu_video) = (false, !s.gpu_video),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut changed = settings.clone();
+            changed.direct_video = false;
+            let before = key_of(&changed, host);
+            change(&mut changed);
+            assert_ne!(before, key_of(&changed, host), "change {i}");
+        }
+        assert_ne!(
+            key,
+            key_of(&settings, SCM_MASK_HEVC | SCM_MASK_AV1),
+            "the host's codecs"
+        );
+
+        let check = |codecs: &[&str]| CodecCheck {
+            key: key.clone(),
+            order: codecs.iter().map(|c| (*c).to_owned()).collect(),
+            summary: "H264 was faster".into(),
+            measured_at: 1_766_000_000,
+        };
+        let kept = order(&settings, host, &|_| Some(check(&["H264", "Hevc"]))).unwrap();
+        let mut offered = formats;
+        let line = kept.apply(&mut offered, |_, _, _| panic!("already stored"));
+        // AV1, which the host lacks, goes last, as after a measurement.
+        assert_eq!(
+            offered,
+            [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1].map(format)
+        );
+        assert_eq!(line, "stored, from 2025-12-17 19:33:20 UTC: H264 was faster");
+        // Incomplete, or not these codecs.
+        for codecs in [
+            &[][..],
+            &["H264"],
+            &["H264", "H264"],
+            &["H264", "Av1"],
+            &["H264", "Hevc", "Av1"],
+        ] {
+            assert!(order(&settings, host, &|_| Some(check(codecs))).is_none(), "{codecs:?}");
+        }
+        let forced = StreamSettings {
+            codec: CodecPreference::Hevc,
+            ..settings
+        };
+        assert!(order(&forced, host, &|_| panic!("the codec is not Auto")).is_none());
     }
 
     #[test]

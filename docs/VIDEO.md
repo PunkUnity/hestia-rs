@@ -81,6 +81,30 @@ next backlog.
 stream starts and tells the host which formats it can take. For SDR,
 turning off **Hardware decoding** selects the OpenH264 fallback.
 
+### Codec "Auto"
+
+With **Codec** on Auto and at least two SDR codecs shared with the host, Hestia
+decodes a short bundled clip in each of them and offers the fastest first. That
+runs while the host starts the app, and must end within 3 seconds of the launch
+page. A quick host can be ready earlier, so the stream may wait for it. The
+result is therefore stored (`codec-checks.json` in the data directory) and used
+for the next launches, until one of these changes: the Hestia build, the Android
+build or Linux kernel, the video driver or codec components, the resolution or
+frame rate, the codecs shared with the host, or where the decoded pictures go
+(direct video, GPU, CPU, Strict GPU-only).
+
+Nothing is measured or stored when the decoder offers 10 bits for one of these
+codecs. That is so for HDR streams, and on Linux also for SDR streams while the
+system could show HDR, for example with a screen in HDR mode (see "HDR on Linux"
+below). The decoder's own order is used then, and the stream report has no "Auto
+codec benchmark" row.
+
+Results where a codec failed, fell behind or ran out of time are not stored. A
+stored one is dropped after 7 days, because the device may have been hot or
+busy, and when a stream can't start, its decoder fails, or it ends before any
+picture was decoded. The stream report's "Auto codec benchmark" row says whether
+the result is new or stored, and from when.
+
 ### High Definition Media on Android
 
 In **Settings → High Definition Media**, choose **HDR** for standard HDR10 or
@@ -234,7 +258,7 @@ and OpenH264 decodes.
   import is refused, the device switches to decoding into the driver's own
   surfaces, the ones the DMA-BUFs were exported from, and the access unit
   is decoded again at once; the device stays in that mode for the rest of
-  the process, so the benchmark's discovery carries over to the stream.
+  the process, so a benchmark's discovery carries over to the stream.
   `HESTIA_VAAPI_SURFACES=driver` or `=imported` fixes the mode instead.
 * **Latency**: upstream cros-codecs finishes a picture only when the next
   one starts and outputs it only when its DPB needs the room (one to

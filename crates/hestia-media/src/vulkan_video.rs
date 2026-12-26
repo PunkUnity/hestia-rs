@@ -168,6 +168,7 @@ struct Device {
     /// 10-bit).
     ten_bit: Vec<VideoCodec>,
     name: String,
+    driver_version: u32,
 }
 
 // SAFETY: the raw `AVBufferRef` is only unreferenced in `Drop`, and every
@@ -270,6 +271,7 @@ impl Device {
             codecs,
             ten_bit,
             name,
+            driver_version: properties.driver_version,
         })
     }
 
@@ -982,6 +984,13 @@ impl VulkanDecoder {
 impl FrameDecoder for VulkanDecoder {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn driver(&self) -> String {
+        format!(
+            "Vulkan Video on {} (driver {:#x})",
+            self.device.name, self.device.driver_version
+        )
     }
 
     fn supports(&self, format: VideoFormat) -> bool {

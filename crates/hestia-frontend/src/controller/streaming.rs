@@ -1531,6 +1531,13 @@ impl Controller {
                 display,
                 ..
             } = active;
+            // The codec order may have led here: measure again next time.
+            let undecoded = reason.is_some() && decode.decoded.load(Ordering::Relaxed) == 0;
+            if (undecoded || decode.decoder_failed.load(Ordering::Relaxed))
+                && let Some(core) = c.core()
+            {
+                core.forget_codec_checks();
+            }
             #[cfg(target_os = "android")]
             let display = display.finish();
             drop(microphone);

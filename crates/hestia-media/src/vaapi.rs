@@ -1651,6 +1651,10 @@ impl FrameDecoder for VaapiDecoder {
         }
     }
 
+    fn driver(&self) -> String {
+        format!("VA-API on {} ({})", self.node.display(), self.vendor)
+    }
+
     fn supports(&self, format: VideoFormat) -> bool {
         self.codecs.contains(&format.codec)
             && !format.yuv444

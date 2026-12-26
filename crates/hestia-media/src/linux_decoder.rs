@@ -2,6 +2,7 @@
 //! Never feed a negotiated HEVC or AV1 stream to the H.264 decoder.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use hestia_stream::sink::HdrMetadataSource;
@@ -52,6 +53,10 @@ impl LinuxDecoder {
         let mut software = OpenH264Decoder::with_gpu_output(self.colorimetry, self.gpu.clone())?;
         if let Some(stats) = &self.stats {
             software.attach_stats(stats.clone());
+            // Without a profile for the format, there was nothing to fail.
+            if self.config.is_some_and(|(format, ..)| self.decoder.supports(format)) {
+                stats.decoder_failed.store(true, Ordering::Relaxed);
+            }
         }
         if let Some((format, width, height, fps)) = self.config {
             software.configure(format, width, height, fps)?;
@@ -74,6 +79,10 @@ impl FrameDecoder for LinuxDecoder {
 
     fn name(&self) -> &'static str {
         self.decoder.name()
+    }
+
+    fn driver(&self) -> String {
+        self.decoder.driver()
     }
 
     fn supports(&self, format: VideoFormat) -> bool {
@@ -195,6 +204,8 @@ mod tests {
             host_time: None,
         };
         let mut out = DecodedFrame::default();
+        let stats = Arc::new(DecodeStats::default());
+        decoder.attach_stats(stats.clone());
         decoder
             .configure(
                 VideoFormat {
@@ -209,9 +220,11 @@ mod tests {
         assert!(decoder.decode(&frame, &mut out).is_err());
         assert_eq!(decoder.name(), "broken");
         decoder.configure(h264, 1280, 720, 60).unwrap();
+        assert!(!stats.decoder_failed.load(Ordering::Relaxed));
         assert!(decoder.decode(&frame, &mut out).unwrap());
         assert_eq!((out.width, out.height), (1280, 720));
         assert!(decoder.name().starts_with("OpenH264"));
+        assert!(stats.decoder_failed.load(Ordering::Relaxed));
     }
 
     /// Whether a backlog reopens a decoder is asked of this wrapper, not of

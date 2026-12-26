@@ -7,7 +7,7 @@
 //! keyframe and an IDR is requested from the host.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -158,6 +158,12 @@ pub enum LiveOutput {
 pub trait FrameDecoder: Send {
     fn set_hevc_dolby_vision(&mut self, _enabled: bool) {}
     fn name(&self) -> &'static str;
+    /// What does the decoding, in more detail than the name: the driver and
+    /// its version, or the codec components. A codec benchmark holds only
+    /// while this stays the same.
+    fn driver(&self) -> String {
+        self.name().to_owned()
+    }
     fn supports(&self, format: VideoFormat) -> bool;
     /// Called once the stream's format and size are known, before the
     /// first frame (hardware decoders are created here).
@@ -344,6 +350,9 @@ pub struct DecodeStats {
     pub decoded: AtomicU64,
     pub dropped: AtomicU64,
     pub errors: AtomicU64,
+    /// The decoder could not be set up, stopped, or was replaced by another
+    /// output or by software. Damaged video alone doesn't count.
+    pub decoder_failed: AtomicBool,
     /// Sum of decode + conversion time, microseconds.
     pub decode_time_us: AtomicU64,
     pub dropped_backlog: AtomicU64,
@@ -575,7 +584,7 @@ struct Shared {
     ready: Condvar,
     stats: Arc<DecodeStats>,
     /// End the stream at the first picture copied through CPU memory.
-    strict_gpu_only: std::sync::atomic::AtomicBool,
+    strict_gpu_only: AtomicBool,
 }
 
 impl Shared {
@@ -622,7 +631,7 @@ impl DecodingSink {
                 }),
                 ready: Condvar::new(),
                 stats: Arc::new(DecodeStats::default()),
-                strict_gpu_only: std::sync::atomic::AtomicBool::new(false),
+                strict_gpu_only: AtomicBool::new(false),
             }),
         }
     }
@@ -648,7 +657,9 @@ impl DecodingSink {
             return Err(format!("{} cannot decode {format:?}", decoder.name()));
         }
         decoder.attach_stats(self.shared.stats.clone());
-        decoder.configure(format, width, height, fps)?;
+        decoder
+            .configure(format, width, height, fps)
+            .inspect_err(|_| self.shared.stats.decoder_failed.store(true, Ordering::Relaxed))?;
         self.prepared = Some(config);
         Ok(())
     }
@@ -945,6 +956,7 @@ fn decode_loop(
             let dropped = queue.invalidate();
             queue.closed = true;
             drop(queue);
+            shared.stats.decoder_failed.store(true, Ordering::Relaxed);
             shared.stats.errors.fetch_add(1, Ordering::Relaxed);
             shared.stats.dropped.fetch_add(dropped, Ordering::Relaxed);
             if let Some(report) = &failure_handler {
@@ -2363,6 +2375,7 @@ mod tests {
         let (send_error, errors) = mpsc::channel();
         let (send_idr, idrs) = mpsc::channel();
         let mut sink = DecodingSink::new(Box::new(Broken(false)), Box::new(|_: &DecodedFrame| {}));
+        let stats = sink.stats();
         sink.attach_failure_handler(Box::new(move |reason| send_error.send(reason).unwrap()));
         sink.attach_keyframe_requester(KeyframeRequester::new(move |cause| send_idr.send(cause).unwrap()));
         sink.setup(H264, 1280, 720, 60).unwrap();
@@ -2371,6 +2384,7 @@ mod tests {
             errors.recv_timeout(Duration::from_secs(1)).unwrap(),
             "no usable video output"
         );
+        assert!(stats.decoder_failed.load(Ordering::Relaxed));
         sink.submit(frame(2, true));
         sink.cleanup();
         assert!(errors.try_recv().is_err());

@@ -171,32 +171,35 @@ fn detect_display() -> Option<DisplayHint> {
     })
 }
 
+/// An Android system property, empty when it isn't set.
+#[cfg(target_os = "android")]
+fn prop(name: &str) -> String {
+    use std::ffi::{CStr, CString, c_char, c_int};
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+    let Ok(name) = CString::new(name) else {
+        return String::new();
+    };
+    // PROP_VALUE_MAX is 92 bytes, terminator included.
+    let mut value = [0 as c_char; 92];
+    // SAFETY: a NUL-terminated name and a PROP_VALUE_MAX buffer.
+    let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    if len <= 0 {
+        return String::new();
+    }
+    // SAFETY: bionic NUL-terminates the value within the buffer.
+    unsafe { CStr::from_ptr(value.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .to_owned()
+}
+
 /// The phone or tablet, for reports: "samsung SM-X710, Android 14 (SDK 34),
 /// SoC QTI SM8550 (kalama)". None off Android.
 pub fn device_summary() -> Option<String> {
     #[cfg(target_os = "android")]
     {
-        fn prop(name: &str) -> String {
-            use std::ffi::{CStr, CString, c_char, c_int};
-            unsafe extern "C" {
-                fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
-            }
-            let Ok(name) = CString::new(name) else {
-                return String::new();
-            };
-            // PROP_VALUE_MAX is 92 bytes, terminator included.
-            let mut value = [0 as c_char; 92];
-            // SAFETY: a NUL-terminated name and a PROP_VALUE_MAX buffer.
-            let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
-            if len <= 0 {
-                return String::new();
-            }
-            // SAFETY: bionic NUL-terminates the value within the buffer.
-            unsafe { CStr::from_ptr(value.as_ptr()) }
-                .to_string_lossy()
-                .trim()
-                .to_owned()
-        }
         let join = |parts: &[String]| {
             parts
                 .iter()
@@ -222,6 +225,29 @@ pub fn device_summary() -> Option<String> {
     }
     #[cfg(not(target_os = "android"))]
     None
+}
+
+/// The system build, which brings the video drivers: Android's build number,
+/// or the kernel and NVIDIA's module. Changes with every system update.
+pub(crate) fn system_build() -> String {
+    #[cfg(target_os = "android")]
+    {
+        format!(
+            "{}, build {} {}",
+            device_summary().unwrap_or_default(),
+            prop("ro.build.id"),
+            prop("ro.build.version.incremental")
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let line = |path| std::fs::read_to_string(path).unwrap_or_default().trim().to_owned();
+        format!(
+            "kernel {}, NVIDIA {}",
+            line("/proc/sys/kernel/osrelease"),
+            line("/sys/module/nvidia/version")
+        )
+    }
 }
 
 /// Whether the display has the minimal picture processing (a TV's game or low

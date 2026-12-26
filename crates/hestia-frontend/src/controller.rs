@@ -1328,13 +1328,14 @@ impl Controller {
                             if !c.launch_current(seq) {
                                 return Err(CoreError::Invalid("cancelled".into()));
                             }
-                            let benchmark = decoder.benchmark(
+                            let codec_order = decoder.codec_order(
                                 &effective,
                                 c.gpu_window.clone(),
                                 Some(info.codec_mode_support).filter(|&m| m != 0),
                                 launch.shown_at + hestia_media::benchmark::BUDGET,
+                                |key| core.codec_check(key),
                             );
-                            Ok((effective, (decoder, benchmark)))
+                            Ok((effective, (decoder, codec_order)))
                         },
                     );
                     if let (Err(e), Some(resume)) = (&launched, &resume)
@@ -1358,7 +1359,7 @@ impl Controller {
                     }
                     break launched;
                 }
-                .map(|(session, (decoder, benchmark))| (core.stream_host(&session), session, decoder, benchmark))
+                .map(|(session, (decoder, codec_order))| (core.stream_host(&session), session, decoder, codec_order))
                 .map_err(|error| error.to_string());
                 if !c.launch_current(seq) {
                     // Release the preparation before another attempt can start.
@@ -1367,9 +1368,13 @@ impl Controller {
                     return;
                 }
                 let text: Vec<String> = match launched {
-                    Ok((host, session, mut decoder, benchmark)) => {
-                        if let Some(benchmark) = benchmark {
-                            let result = benchmark.finish(&mut decoder.decoder.1);
+                    Ok((host, session, mut decoder, codec_order)) => {
+                        if let Some(codec_order) = codec_order {
+                            let result = codec_order.apply(&mut decoder.decoder.1, |key, order, summary| {
+                                // Written before the stream starts, so that a failed
+                                // start always finds it to remove.
+                                core.keep_codec_check(key, order, summary);
+                            });
                             report::lock(&session_report).field("Stream", "Auto codec benchmark", result);
                         }
                         if !c.launch_current(seq) {
@@ -1403,6 +1408,8 @@ impl Controller {
                                 return;
                             }
                             Err(e) => {
+                                // Maybe no decoder opened: measure again next time.
+                                core.forget_codec_checks();
                                 failure = format!("the stream could not start: {e}");
                                 let mut out = vec![format!(
                                     "{} on {}, but the stream could not start: {e}",

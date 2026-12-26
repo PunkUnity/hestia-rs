@@ -52,7 +52,7 @@ pub use settings::{
     AudioLayout, CodecPreference, FramePacing, LaunchMode, StatsLayout, StatsPosition, StreamOrientation,
     StreamSettings, TouchMode, VideoRange, VideoScale,
 };
-pub use store::{DebugOptions, Store};
+pub use store::{CodecCheck, DebugOptions, Store};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -878,6 +878,32 @@ impl HestiaClient {
             warn!("ignoring unreadable debug options: {e}");
             DebugOptions::default()
         })
+    }
+
+    /// The codec benchmark kept for `key`, unless it is too old or unreadable.
+    pub fn codec_check(&self, key: &str) -> Option<CodecCheck> {
+        self.store.load_codec_check(key, now_secs()).unwrap_or_else(|e| {
+            warn!("ignoring unreadable codec benchmarks: {e}");
+            None
+        })
+    }
+
+    pub fn keep_codec_check(&self, key: String, order: Vec<String>, summary: String) {
+        let check = CodecCheck {
+            key,
+            order,
+            summary,
+            measured_at: now_secs(),
+        };
+        if let Err(e) = self.store.save_codec_check(check) {
+            warn!("could not keep the codec benchmark: {e}");
+        }
+    }
+
+    pub fn forget_codec_checks(&self) {
+        if let Err(e) = self.store.clear_codec_checks() {
+            warn!("could not remove the kept codec benchmarks: {e}");
+        }
     }
 
     pub fn set_debug_options(&self, options: DebugOptions) -> Result<()> {

@@ -68,6 +68,34 @@ pub struct DebugOptions {
     pub verbose_log: bool,
 }
 
+/// The result of an Auto codec benchmark on this device, kept so that the
+/// next launches don't wait for another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodecCheck {
+    /// All that the result depends on. Used only for exactly the same.
+    pub key: String,
+    /// The codecs, best first.
+    pub order: Vec<String>,
+    /// What was measured, for the stream report.
+    pub summary: String,
+    /// Seconds since 1970.
+    pub measured_at: u64,
+}
+
+impl CodecCheck {
+    /// The device may have been hot or busy, which nothing in the key shows,
+    /// so no result stays for good.
+    pub const VALID_DAYS: u64 = 7;
+    /// One per mode, host codec list and set of decoder settings in use.
+    const KEPT: usize = 8;
+
+    /// Not too old, nor from the future (the clock was wrong then or is now).
+    fn is_valid(&self, now: u64) -> bool {
+        now.checked_sub(self.measured_at)
+            .is_some_and(|age| age < Self::VALID_DAYS * 24 * 60 * 60)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -171,6 +199,30 @@ impl Store {
 
     pub fn save_debug_options(&self, options: &DebugOptions) -> io::Result<()> {
         self.write("debug.json", options)
+    }
+
+    /// The kept codec benchmark for `key`, if it is still valid at `now`.
+    pub fn load_codec_check(&self, key: &str, now: u64) -> io::Result<Option<CodecCheck>> {
+        let checks: Vec<CodecCheck> = self.read("codec-checks.json")?.unwrap_or_default();
+        Ok(checks.into_iter().find(|c| c.key == key && c.is_valid(now)))
+    }
+
+    /// Keeps `check` in place of an older one with its key. An unreadable
+    /// file is replaced.
+    pub fn save_codec_check(&self, check: CodecCheck) -> io::Result<()> {
+        let mut checks: Vec<CodecCheck> = self.read("codec-checks.json").ok().flatten().unwrap_or_default();
+        checks.retain(|c| c.key != check.key && c.is_valid(check.measured_at));
+        checks.insert(0, check);
+        checks.truncate(CodecCheck::KEPT);
+        self.write("codec-checks.json", &checks)
+    }
+
+    /// Forgets every kept codec benchmark.
+    pub fn clear_codec_checks(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join("codec-checks.json")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        }
     }
 
     pub fn load_profiles(&self) -> io::Result<Vec<crate::profiles::StreamProfile>> {
@@ -328,6 +380,44 @@ mod tests {
             }
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codec_checks_are_kept_per_key_until_they_expire() {
+        const DAY: u64 = 24 * 60 * 60;
+        let dir = test_dir("codec-checks");
+        let store = Store::open(&dir).unwrap();
+        let check = |key: &str, measured_at| CodecCheck {
+            key: key.into(),
+            order: vec!["Hevc".into(), "H264".into()],
+            summary: "measured".into(),
+            measured_at,
+        };
+        let start = 100 * DAY;
+        assert_eq!(store.load_codec_check("a", start).unwrap(), None);
+        store.save_codec_check(check("a", start)).unwrap();
+        store.save_codec_check(check("b", start + DAY)).unwrap();
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.load_codec_check("a", start).unwrap(), Some(check("a", start)));
+        assert_eq!(store.load_codec_check("another driver", start).unwrap(), None);
+        assert_eq!(store.load_codec_check("a", start + 7 * DAY).unwrap(), None, "too old");
+        assert_eq!(store.load_codec_check("a", start - 1).unwrap(), None, "from the future");
+        // A new result replaces the old one, and only so many are kept.
+        store.save_codec_check(check("a", start + 2 * DAY)).unwrap();
+        assert!(store.load_codec_check("a", start + 8 * DAY).unwrap().is_some());
+        for n in 0..CodecCheck::KEPT {
+            store.save_codec_check(check(&n.to_string(), start + 2 * DAY)).unwrap();
+        }
+        assert_eq!(store.load_codec_check("a", start + 2 * DAY).unwrap(), None);
+        // A damaged file is an error to read, and the next result replaces it.
+        fs::write(dir.join("codec-checks.json"), br#"[{"key": "0", "ord"#).unwrap();
+        assert!(store.load_codec_check("0", start + 2 * DAY).is_err());
+        store.save_codec_check(check("0", start + 2 * DAY)).unwrap();
+        assert!(store.load_codec_check("0", start + 2 * DAY).unwrap().is_some());
+        store.clear_codec_checks().unwrap();
+        store.clear_codec_checks().unwrap();
+        assert_eq!(store.load_codec_check("0", start + 2 * DAY).unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn test_dir(tag: &str) -> PathBuf {

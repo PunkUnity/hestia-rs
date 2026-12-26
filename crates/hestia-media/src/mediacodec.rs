@@ -616,6 +616,7 @@ impl MediaCodecDecoder {
             match crate::software_h264::OpenH264Decoder::new(self.colorimetry) {
                 Ok(decoder) => {
                     warn!("MediaCodec unavailable ({error}); decoding H.264 in software");
+                    self.note_failure();
                     self.fallback = Some(decoder);
                     return Ok(());
                 }
@@ -639,8 +640,15 @@ impl MediaCodecDecoder {
         Err(fatal)
     }
 
+    fn note_failure(&self) {
+        if let Some(stats) = &self.stats {
+            stats.decoder_failed.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn fall_back(&mut self, why: &str) -> Result<(), String> {
         warn!("MediaCodec output failed: {why}");
+        self.note_failure();
         if self.dolby_parameter_sets.take().is_some() {
             info!("Falling back from Dolby Vision to the HDR10 base layer");
             self.start_output(&[Output::Direct], why)?;
@@ -1551,6 +1559,10 @@ impl FrameDecoder for MediaCodecDecoder {
             Some((Output::Images, true)) => "MediaCodec (hardware, read back, colour on the GPU)",
             _ => "MediaCodec (hardware)",
         }
+    }
+
+    fn driver(&self) -> String {
+        format!("MediaCodec {:?}", self.components)
     }
 
     fn supports(&self, format: VideoFormat) -> bool {

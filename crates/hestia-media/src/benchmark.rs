@@ -244,6 +244,8 @@ struct Score {
     codec: VideoCodec,
     outputs: usize,
     target: usize,
+    /// The pictures a trial with time to spare gets.
+    full: usize,
     p50: Duration,
     p90: Duration,
 }
@@ -258,6 +260,12 @@ impl Score {
     fn kept_up(&self) -> bool {
         self.missing() * 10 <= self.target
     }
+
+    /// Enough of a full trial to go by later: slow setup may shorten it, but
+    /// to no less than half its pictures.
+    fn holds(&self) -> bool {
+        self.kept_up() && self.target * 2 >= self.full
+    }
 }
 
 /// Latency differences this small are noise between runs, not a reason to
@@ -265,6 +273,15 @@ impl Score {
 /// before H.264).
 fn tolerance(best: Duration) -> Duration {
     (best / 5).max(Duration::from_millis(1))
+}
+
+/// What [`Benchmark::finish`] measured.
+pub struct Outcome {
+    /// For the session report.
+    pub summary: String,
+    /// Every codec was measured, kept up, and had time for it, so the order
+    /// can be used again. Otherwise the device may just have been busy.
+    pub complete: bool,
 }
 
 /// Stable: ties keep the platform's order, and formats without a score
@@ -376,7 +393,7 @@ impl Benchmark {
     /// Puts the best measured format first in `formats` and describes the
     /// measurement for the session report. Only the remaining part of the
     /// original budget may delay RTSP setup.
-    pub fn finish(self, formats: &mut [VideoFormat]) -> String {
+    pub fn finish(self, formats: &mut [VideoFormat]) -> Outcome {
         let mut scores = Vec::new();
         let mut details = Vec::new();
         let mut reported = Vec::new();
@@ -407,6 +424,10 @@ impl Benchmark {
                 .map(|codec| format!("{codec:?} not measured in time")),
         );
         order(formats, &scores);
+        let complete = self
+            .codecs
+            .iter()
+            .all(|&codec| scores.iter().any(|s| s.codec == codec && s.holds()));
         let first = formats
             .first()
             .map_or_else(|| "nothing".to_owned(), |f| format!("{:?}", f.codec));
@@ -421,7 +442,7 @@ impl Benchmark {
                 .as_millis()
         );
         info!("auto codec benchmark: {summary}");
-        summary
+        Outcome { summary, complete }
     }
 }
 
@@ -455,7 +476,8 @@ fn measure(
     // Fit the trial into its share of the budget, so that slow setup does not
     // count as pictures the decoder failed to deliver.
     let fits = (deadline.saturating_duration_since(start).as_secs_f64() / period.as_secs_f64()) as u32;
-    let target = (fps / 2).clamp(3, 60).min(fits.saturating_sub(DRAIN_PERIODS));
+    let full = (fps / 2).clamp(3, 60);
+    let target = full.min(fits.saturating_sub(DRAIN_PERIODS));
     if target < 3 {
         return Err("out of time after setup".into());
     }
@@ -516,6 +538,7 @@ fn measure(
         codec: format.codec,
         outputs: latencies.len(),
         target: target as usize,
+        full: full as usize,
         p50: percentile(50),
         p90: percentile(90),
     })
@@ -639,9 +662,22 @@ mod tests {
             codec,
             outputs,
             target: 30,
+            full: 30,
             p50,
             p90: p50 * 2,
         }
+    }
+
+    #[test]
+    fn only_a_trial_that_kept_up_and_had_time_holds() {
+        assert!(score(VideoCodec::H264, 30, 4.0).holds());
+        assert!(!score(VideoCodec::H264, 20, 4.0).holds(), "fell behind");
+        let shortened = |target| Score {
+            target,
+            ..score(VideoCodec::H264, target, 4.0)
+        };
+        assert!(shortened(15).holds());
+        assert!(!shortened(14).holds(), "cut short");
     }
 
     #[test]
@@ -746,7 +782,11 @@ mod tests {
             || Ok(Box::new(Fake::default())),
         )
         .unwrap();
-        let report = benchmark.finish(&mut formats);
+        let Outcome {
+            summary: report,
+            complete,
+        } = benchmark.finish(&mut formats);
+        assert!(!complete, "one fell behind and one failed: {report}");
         assert_eq!(
             codecs(&formats),
             [VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
@@ -899,7 +939,7 @@ mod tests {
                 probe.clone(),
             )
             .expect("VA-API offers more than one codec");
-            let report = benchmark.finish(&mut formats);
+            let report = benchmark.finish(&mut formats).summary;
             println!("{report}");
             assert!(!report.contains("failed"), "{report}");
             assert!(!report.contains("not measured"), "{report}");
