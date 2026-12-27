@@ -117,6 +117,15 @@ pub(crate) fn menu_hears_pad(ui: &crate::AppWindow, button: u32, repeat: bool) -
     ui.window().with_winit_window(Window::has_focus).unwrap_or(false) && (repeat || !menu_keys::duplicate_pad(button))
 }
 
+/// Whether the stream view may take the input. A resumed stream can start with
+/// mouse capture on, behind another window: Slint gives its view the focus all
+/// the same, and again when the window gets it. The pointer must wait for that.
+pub(crate) fn may_take_input(ui: &crate::AppWindow) -> bool {
+    use slint::ComponentHandle;
+
+    !ui.get_stream_mouse_capture() || ui.window().with_winit_window(Window::has_focus).unwrap_or(true)
+}
+
 /// Locks the pointer where it is (Wayland pointer constraints; confines it
 /// to the window where locking isn't supported) or frees it. The stream
 /// view hides the cursor itself.

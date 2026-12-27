@@ -36,6 +36,8 @@ struct Shown {
     busy: bool,
     toasts: Vec<String>,
     fullscreen: bool,
+    /// On in the menu, and the pointer is locked.
+    mouse_capture: (bool, bool),
     running_app: Option<u32>,
     microphone: Option<bool>,
 }
@@ -103,8 +105,12 @@ impl View for Window {
     fn stream_banner(&self) -> String {
         String::new()
     }
-    fn set_pointer_capture(&self, _: bool) -> bool {
-        false
+    fn set_stream_mouse_capture(&self, on: bool) {
+        self.shown().mouse_capture.0 = on;
+    }
+    fn set_pointer_capture(&self, on: bool) -> bool {
+        self.shown().mouse_capture.1 = on;
+        true
     }
     fn finish_gamepad_recording(&self, _: i32) -> bool {
         false
@@ -114,7 +120,7 @@ impl View for Window {
     }
 
     ignored! {
-        (bool) set_window_fullscreen set_starting set_debug_options set_debug_verbose_log set_scanning set_add_visible set_add_busy set_pair_visible set_pair_busy set_pair_failed set_pair_otp_mode set_host_edit_visible set_host_hermes set_apps_loading set_app_running set_report_can_send set_report_busy set_tools_loading set_tools_busy set_tools_display_allowed set_tools_commands_allowed set_tools_clipboard_allowed set_stream_show_stats set_stream_menu_open set_has_touch_input set_stream_pad_visible set_stream_clipboard set_stream_zoom_mode set_stream_keyboard_open set_stream_show_menu_button set_stream_soft_keyboard set_stream_mouse_capture set_stream_pointer_capture_available set_physical_keyboard;
+        (bool) set_window_fullscreen set_starting set_debug_options set_debug_verbose_log set_scanning set_add_visible set_add_busy set_pair_visible set_pair_busy set_pair_failed set_pair_otp_mode set_host_edit_visible set_host_hermes set_apps_loading set_app_running set_report_can_send set_report_busy set_tools_loading set_tools_busy set_tools_display_allowed set_tools_commands_allowed set_tools_clipboard_allowed set_stream_show_stats set_stream_menu_open set_has_touch_input set_stream_pad_visible set_stream_clipboard set_stream_zoom_mode set_stream_keyboard_open set_stream_show_menu_button set_stream_soft_keyboard set_stream_pointer_capture_available set_physical_keyboard;
         (String) set_starting_text set_version_text set_client_id set_data_dir set_debug_info set_add_error set_add_address set_pair_host_name set_pair_pin set_pair_status set_otp_pin set_otp_passphrase set_host_name show_shared_band_warning set_host_edit_name set_host_edit_address set_host_edit_connection_name set_host_edit_error set_host_detail set_session_title set_session_subtitle set_report_title set_report_path set_report_export_label set_tools_message set_tools_display_status set_tools_clipboard_text set_tools_permissions set_stream_stats set_stream_status set_stream_banner set_settings_host_name;
         (Vec<HostCard>) set_hosts;
         (Vec<String>) set_host_edit_connections set_host_chips set_apps_profile_options set_report_summary set_report_log_tail set_tools_diagnostics set_tools_status_lines;
@@ -603,6 +609,63 @@ fn video_that_stops_arriving_resumes_too() {
 }
 
 #[test]
+fn mouse_capture_comes_back_with_the_stream() {
+    // A host on this PC gets no input without this variable. The other tests
+    // must not see it, so the streams run in a process of their own.
+    const VARIABLE: &str = "HESTIA_SAME_PC_INPUT";
+    const TEST: &str = "controller::resume_tests::mouse_capture_comes_back_with_the_stream";
+    if std::env::var_os(VARIABLE).is_none_or(|v| v != "1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(VARIABLE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    for captured in [true, false] {
+        let app = App::streaming();
+        let mouse = |menu, locked| {
+            app.wait("mouse capture change", |shown| shown.mouse_capture == (menu, locked));
+        };
+        app.controller.stream_input_focus(true);
+        app.controller.toggle_mouse_capture();
+        mouse(true, true);
+        if !captured {
+            app.controller.toggle_mouse_capture();
+            mouse(false, false);
+        }
+
+        app.host.drop_stream();
+        app.wait_reconnecting();
+        app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+        // The pointer stays free as long as the stream has no focus.
+        app.settle();
+        assert_eq!(app.shown().mouse_capture, (captured, false));
+        app.controller.stream_input_focus(true);
+        app.settle();
+        assert_eq!(app.shown().mouse_capture, (captured, captured));
+        if !captured {
+            continue;
+        }
+
+        // A stream the user starts has it off, whatever the last one had.
+        app.controller.stream_disconnect();
+        app.wait("report", |shown| shown.screen == Screen::Report);
+        app.controller.launch(APP);
+        app.wait("the stream", |shown| shown.screen == Screen::Stream);
+        app.controller.stream_input_focus(true);
+        app.settle();
+        assert_eq!(app.shown().mouse_capture, (false, false));
+    }
+}
+
+#[test]
 fn resuming_retries_network_errors_and_a_busy_host() {
     let app = App::streaming();
     {
@@ -636,6 +699,7 @@ fn a_resume_finds_the_host_at_its_other_address() {
         seq: app.controller.reserve_launch("FAKE").unwrap(),
         host_id: "FAKE".into(),
         app_id: APP,
+        mouse_capture: false,
         dropped_at: Instant::now(),
         microphone_off: false,
         reason: "lost".into(),
@@ -754,6 +818,7 @@ fn nothing_is_asked_of_the_host_too_long_after_the_drop() {
         seq,
         host_id: "FAKE".into(),
         app_id: APP,
+        mouse_capture: false,
         dropped_at: Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
         microphone_off: false,
         reason: "lost".into(),

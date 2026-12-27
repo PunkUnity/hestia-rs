@@ -17,6 +17,8 @@ pub(super) const HDR_FALLBACK_NOTICE: &str = "The host and decoder have no compa
 pub(super) struct Launch {
     pub seq: u64,
     pub shown_at: Instant,
+    /// Resumed with mouse capture on, as it was before the drop.
+    pub mouse_capture: bool,
     pub hdr_fallback: bool,
     /// Started by itself after a drop; such a stream is not resumed again.
     pub resumed: bool,
@@ -37,6 +39,8 @@ pub(super) struct Resume {
     pub seq: u64,
     pub host_id: String,
     pub app_id: u32,
+    /// Mouse capture was on when the stream dropped.
+    pub mouse_capture: bool,
     pub dropped_at: Instant,
     /// Muted when the stream dropped, or not working.
     pub microphone_off: bool,
@@ -148,6 +152,7 @@ mod tests {
         let launch = Launch {
             seq: 1,
             shown_at: start,
+            mouse_capture: false,
             hdr_fallback: false,
             resumed: false,
             microphone_off: false,
@@ -176,6 +181,7 @@ mod tests {
         let first = Launch {
             seq: 1,
             shown_at: now,
+            mouse_capture: false,
             hdr_fallback: false,
             resumed: false,
             microphone_off: false,
@@ -189,6 +195,7 @@ mod tests {
             seq: 2,
             host_id: "host".into(),
             app_id: 1,
+            mouse_capture: false,
             dropped_at: now,
             microphone_off: false,
             reason: "lost".into(),
@@ -243,6 +250,7 @@ mod tests {
         let mut launch = Launch {
             seq: 1,
             shown_at: Instant::now(),
+            mouse_capture: false,
             hdr_fallback: false,
             resumed: false,
             microphone_off: false,

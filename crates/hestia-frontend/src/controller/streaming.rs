@@ -1241,6 +1241,8 @@ impl Controller {
         input.resize(view.0, view.1, scale);
         input.set_video(video);
         input.focused = false; // StreamView takes focus when the first picture is revealed.
+        input.capture = launch.mouse_capture && !view_only; // Starts with that focus.
+        let capture = input.capture;
         input.pen_and_touch = details.pen_and_touch();
         let view = input.view_size();
         // Hermes host offering clipboard sync (the menu's actions, and the
@@ -1356,7 +1358,7 @@ impl Controller {
             ui.set_stream_zoom(1.0);
             ui.set_stream_pan_x(0.0);
             ui.set_stream_pan_y(0.0);
-            ui.set_stream_mouse_capture(false);
+            ui.set_stream_mouse_capture(capture);
             ui.set_stream_view_only(view_only);
             ui.set_pointer_capture(false);
             if !launch.resumed {
@@ -1493,6 +1495,7 @@ impl Controller {
                     seq,
                     host_id: active.host_id.clone(),
                     app_id: active.app_id,
+                    mouse_capture: active.input.capture,
                     dropped_at: Instant::now(),
                     microphone_off: active.microphone.state() == Some(false),
                     reason: reason.clone().unwrap_or_default(),

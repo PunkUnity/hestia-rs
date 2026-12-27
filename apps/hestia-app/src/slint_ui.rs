@@ -870,7 +870,16 @@ pub(crate) fn wire(ui: &AppWindow, controller: &Arc<Controller>) {
     let c = controller.clone();
     ui.on_stream_view_geometry(move |x, y, w, h| c.stream_view_geometry(x, y, w, h));
     let c = controller.clone();
-    ui.on_stream_input_focus(move |on| c.stream_input_focus(on));
+    #[cfg(not(target_os = "android"))]
+    let window = ui.as_weak();
+    ui.on_stream_input_focus(move |on| {
+        #[cfg(not(target_os = "android"))]
+        let on = on
+            && window
+                .upgrade()
+                .is_some_and(|ui| crate::desktop_input::may_take_input(&ui));
+        c.stream_input_focus(on);
+    });
     let c = controller.clone();
     ui.on_stream_menu_changed(move |open| c.stream_menu_changed(open));
     let c = controller.clone();
