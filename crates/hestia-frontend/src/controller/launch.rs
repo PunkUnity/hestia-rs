@@ -20,6 +20,8 @@ pub(super) struct Launch {
     pub hdr_fallback: bool,
     /// Started by itself after a drop; such a stream is not resumed again.
     pub resumed: bool,
+    /// Resumed with the microphone off, as it was before the drop.
+    pub microphone_off: bool,
 }
 
 pub(super) const RESUME_STATUS: &str = "The connection to the host was lost. Reconnecting…";
@@ -36,6 +38,8 @@ pub(super) struct Resume {
     pub host_id: String,
     pub app_id: u32,
     pub dropped_at: Instant,
+    /// Muted when the stream dropped, or not working.
+    pub microphone_off: bool,
     /// Why the stream dropped, and where its report was saved.
     pub reason: String,
     pub report: Option<PathBuf>,
@@ -146,6 +150,7 @@ mod tests {
             shown_at: start,
             hdr_fallback: false,
             resumed: false,
+            microphone_off: false,
         };
         let early = start + Duration::from_millis(450);
         assert_eq!(
@@ -173,6 +178,7 @@ mod tests {
             shown_at: now,
             hdr_fallback: false,
             resumed: false,
+            microphone_off: false,
         };
         assert!(Resume::wanted(true, true, &first));
         assert!(!Resume::wanted(false, true, &first), "the user or the host ended it");
@@ -184,6 +190,7 @@ mod tests {
             host_id: "host".into(),
             app_id: 1,
             dropped_at: now,
+            microphone_off: false,
             reason: "lost".into(),
             report: None,
         };
@@ -238,6 +245,7 @@ mod tests {
             shown_at: Instant::now(),
             hdr_fallback: false,
             resumed: false,
+            microphone_off: false,
         };
 
         let host = |codec_mode_support| ServerInfo {

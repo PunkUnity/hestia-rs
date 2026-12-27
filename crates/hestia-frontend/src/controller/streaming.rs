@@ -1332,7 +1332,12 @@ impl Controller {
             self.end_stream(Some(generation), Some(reason), false);
             return Ok(());
         }
-        self.open_microphone(generation);
+        if launch.microphone_off {
+            // Never opened, not even for a moment: the menu can turn it on.
+            self.show_microphone(generation);
+        } else {
+            self.open_microphone(generation);
+        }
         let pad = launched.settings.onscreen_controller;
         platform::set_device_motion(launched.settings.device_motion);
         if clipboard && launched.settings.clipboard_sync && !view_only {
@@ -1489,6 +1494,7 @@ impl Controller {
                     host_id: active.host_id.clone(),
                     app_id: active.app_id,
                     dropped_at: Instant::now(),
+                    microphone_off: active.microphone.state() == Some(false),
                     reason: reason.clone().unwrap_or_default(),
                     report: None,
                 });

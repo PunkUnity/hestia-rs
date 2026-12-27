@@ -4,8 +4,11 @@
 use std::sync::Arc;
 
 use hestia_core::stream::MicrophoneSender;
+#[cfg(not(test))]
 use hestia_media::microphone::Microphone;
 
+#[cfg(test)]
+use super::resume_tests::Microphone;
 use super::{Controller, Shared, spawn};
 use crate::platform;
 
@@ -28,7 +31,7 @@ impl StreamMicrophone {
     }
 
     /// For the stream's menu: None hides the entry.
-    fn state(&self) -> Option<bool> {
+    pub(super) fn state(&self) -> Option<bool> {
         self.sender.as_ref().map(|_| self.open.is_some())
     }
 }
@@ -90,7 +93,8 @@ impl Controller {
         self.show_microphone(generation);
     }
 
-    fn show_microphone(self: &Shared, generation: u64) {
+    /// Tells the stream's menu whether the microphone is on.
+    pub(super) fn show_microphone(self: &Shared, generation: u64) {
         let c = self.clone();
         self.ui(move |ui| {
             // Read here, so that the last update to run shows the last state.

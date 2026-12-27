@@ -1174,6 +1174,7 @@ impl Controller {
                 shown_at: std::time::Instant::now(),
                 hdr_fallback: false,
                 resumed: resume.is_some(),
+                microphone_off: resume.as_ref().is_some_and(|r| r.microphone_off),
             };
 
             // This display, landscape (streams are), else the window.

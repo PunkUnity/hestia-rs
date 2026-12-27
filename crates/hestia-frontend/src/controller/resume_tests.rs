@@ -9,6 +9,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use hestia_core::stream::MicrophoneSender;
 use hestia_core::stream::mock_host::MockHost;
 use hestia_core::{CodecPreference, HestiaClient, HostRecord, Store, StreamSettings};
 use hestia_crypto::ClientIdentity;
@@ -36,6 +37,7 @@ struct Shown {
     toasts: Vec<String>,
     fullscreen: bool,
     running_app: Option<u32>,
+    microphone: Option<bool>,
 }
 
 struct Window(Arc<Mutex<Shown>>);
@@ -89,6 +91,9 @@ impl View for Window {
     fn stream_fullscreen(&self) -> bool {
         self.shown().fullscreen
     }
+    fn set_stream_microphone(&self, on: Option<bool>) {
+        self.shown().microphone = on;
+    }
     fn stream_show_stats(&self) -> bool {
         false
     }
@@ -123,7 +128,6 @@ impl View for Window {
         (u32, bool) press_stream_menu;
         (Vec<PadControl>) set_stream_pad_controls;
         (f32) set_stream_zoom set_stream_pan_x set_stream_pan_y;
-        (Option<bool>) set_stream_microphone;
         ([String; 4]) set_shortcut_labels;
         ([String; 5]) set_gamepad_shortcut_labels;
         (SettingsForm) show_settings;
@@ -172,6 +176,21 @@ impl UiHandle for Tasks {
     }
 }
 
+/// Stands in for this device's microphone: sends a packet as soon as it opens.
+pub(super) struct Microphone {
+    _sender: Arc<MicrophoneSender>,
+}
+
+impl Microphone {
+    pub(super) fn start(
+        sender: Arc<MicrophoneSender>,
+        _: impl FnOnce(String) + Send + 'static,
+    ) -> Result<Self, String> {
+        sender.send(b"sound").map_err(|e| e.to_string())?;
+        Ok(Self { _sender: sender })
+    }
+}
+
 // ----------------------------------------------------------------------
 // The host
 // ----------------------------------------------------------------------
@@ -185,6 +204,8 @@ struct HostState {
     refusals: Vec<u32>,
     /// The next `/resume` requests that get no answer for a while.
     stuck: u32,
+    /// The host takes the client's microphone.
+    takes_microphone: bool,
     /// The next stream ends with a termination message, or its video stops
     /// after a few pictures. Otherwise the pictures go on.
     ends: bool,
@@ -333,6 +354,14 @@ impl FakeHost {
         self.state().requests.iter().map(|(verb, _)| verb.clone()).collect()
     }
 
+    /// Whether the stream running now got sound from the microphone.
+    fn heard(&self) -> bool {
+        let state = self.state();
+        let microphone = &state.stream.as_ref().unwrap().microphone;
+        microphone.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        microphone.recv(&mut [0; 1500]).is_ok()
+    }
+
     /// Loses the control connection of the stream running now.
     fn drop_stream(&self) {
         self.state().stream.as_ref().unwrap().hang_up();
@@ -367,6 +396,10 @@ fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: 
     let stream = if std::mem::take(&mut state.ends) {
         // Long enough to be shown before it ends.
         MockHost::start_on(Ipv4Addr::LOCALHOST.into(), key, frames(900), packet_size)
+    } else if state.takes_microphone {
+        // It encrypts the video too, and the header for that takes some room.
+        let header = hestia_core::stream::sdp::ENC_VIDEO_HEADER_LEN as usize;
+        MockHost::start_protected_video(key, frames(12_000), packet_size - header)
     } else {
         let count = if std::mem::take(&mut state.stalls) { 6 } else { 12_000 };
         MockHost::stall_video(key, frames(count), packet_size)
@@ -608,6 +641,7 @@ fn nothing_is_asked_of_the_host_too_long_after_the_drop() {
         host_id: "FAKE".into(),
         app_id: APP,
         dropped_at: Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
+        microphone_off: false,
         reason: "lost".into(),
         report: None,
     };
@@ -722,4 +756,72 @@ fn a_host_that_moves_during_the_check_is_asked_again() {
     core.edit_host_details("FAKE", "", &moved, "").unwrap();
     drop(busy);
     app.wait("answer about the running app", |shown| shown.running_app == Some(0));
+}
+
+#[test]
+fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
+    // A host on this PC gets no microphone without this variable. The other
+    // tests must not see it, so the streams run in a process of their own.
+    const VARIABLE: &str = "HESTIA_SAME_PC_INPUT";
+    const TEST: &str = "controller::resume_tests::a_muted_microphone_stays_muted_when_the_stream_resumes";
+    if std::env::var_os(VARIABLE).is_none_or(|v| v != "1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(VARIABLE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    for muted in [true, false] {
+        let app = App::open();
+        let core = app.controller.core().unwrap();
+        core.set_settings(StreamSettings {
+            microphone: true,
+            media_encryption: hestia_core::MediaEncryptionPolicy::Require,
+            ..core.settings()
+        })
+        .unwrap();
+        app.host.state().takes_microphone = true;
+        let stream_with_microphone = |on| {
+            app.wait("stream", |shown| {
+                shown.screen == Screen::Stream && shown.microphone == Some(on)
+            });
+        };
+        app.controller.launch(APP);
+        stream_with_microphone(true);
+        assert!(app.host.heard());
+        if muted {
+            app.controller.toggle_microphone();
+            stream_with_microphone(false);
+        }
+
+        app.host.drop_stream();
+        app.wait_reconnecting();
+        stream_with_microphone(!muted);
+        assert_eq!(app.host.requests(), ["launch", "resume"]);
+        assert_eq!(app.host.heard(), !muted);
+        if !muted {
+            continue;
+        }
+
+        // The menu turns it on again.
+        app.controller.toggle_microphone();
+        stream_with_microphone(true);
+        assert!(app.host.heard());
+
+        // A stream the user starts has it on, whatever the last one had.
+        app.controller.toggle_microphone();
+        stream_with_microphone(false);
+        app.controller.stream_disconnect();
+        app.wait("report", |shown| shown.screen == Screen::Report);
+        app.controller.launch(APP);
+        stream_with_microphone(true);
+        assert!(app.host.heard());
+    }
 }
