@@ -11,8 +11,10 @@ use crate::touch::{self, Trackpad};
 use crate::typing;
 use crate::virtual_pad::{PadState, VirtualPad};
 
-/// Shortest gap between two captured-pointer motion packets.
-const MOTION_INTERVAL: Duration = Duration::from_millis(8);
+/// Shortest gap between two captured-pointer motion packets. Short enough that
+/// every frame of a fast game gets motion, long enough that a 1000 Hz mouse
+/// costs half as many packets: each is acknowledged and injected on its own.
+const MOTION_INTERVAL: Duration = Duration::from_millis(2);
 /// A press this soon after the stream got the input back is the click that
 /// gave it back: which of the two is reported first depends on the desktop.
 const FOCUS_CLICK: Duration = Duration::from_millis(150);
@@ -322,7 +324,7 @@ impl StreamInput {
     }
 
     /// Relative mouse motion while captured, one packet per `MOTION_INTERVAL`.
-    /// A high-rate mouse reports a sample every 1–2 ms and each one would
+    /// A high-rate mouse reports a sample every 1 ms or less and each one would
     /// otherwise be its own control packet, so the deltas add up and go out
     /// together. What a glide leaves behind goes out by itself after
     /// [`Self::flush_delay`].
@@ -1028,27 +1030,67 @@ mod tests {
     fn the_end_of_a_glide_does_not_wait_for_the_next_move() {
         let mut input = StreamInput::new(1920, (200.0, 100.0), false);
         let now = Instant::now();
-        let ms = Duration::from_millis;
+        // Eight steps are one interval.
+        let step = |n: u32| MOTION_INTERVAL * n / 8;
         let moved = |dx, dy| Some(InputEvent::MouseMove { dx, dy });
         assert_eq!(input.relative_motion(2.0, 0.0, now), moved(2, 0));
         assert_eq!(input.flush_delay(now), None, "nothing waits");
-        assert_eq!(input.relative_motion(3.0, 0.0, now + ms(3)), None);
-        assert_eq!(input.flush_delay(now + ms(3)), Some(MOTION_INTERVAL - ms(3)));
-        assert_eq!(input.relative_motion(3.0, 1.0, now + ms(5)), None);
-        assert_eq!(input.flush_delay(now + ms(5)), None, "one flush at a time");
+        assert_eq!(input.relative_motion(3.0, 0.0, now + step(3)), None);
+        assert_eq!(input.flush_delay(now + step(3)), Some(MOTION_INTERVAL - step(3)));
+        assert_eq!(input.relative_motion(3.0, 1.0, now + step(5)), None);
+        assert_eq!(input.flush_delay(now + step(5)), None, "one flush at a time");
         assert_eq!(input.flush_motion(now + MOTION_INTERVAL), moved(6, 1));
         assert_eq!(input.flush_delay(now + MOTION_INTERVAL), None);
 
         // A sample sent a packet meanwhile: what came after it waits its turn.
-        let now = now + ms(100);
+        let now = now + step(100);
         assert_eq!(input.relative_motion(1.0, 0.0, now), moved(1, 0));
-        assert_eq!(input.relative_motion(1.0, 0.0, now + ms(7)), None);
-        assert!(input.flush_delay(now + ms(7)).is_some());
-        assert_eq!(input.relative_motion(1.0, 0.0, now + ms(8)), moved(2, 0));
-        assert_eq!(input.relative_motion(4.0, 0.0, now + ms(9)), None);
-        assert_eq!(input.flush_motion(now + ms(9)), None);
-        assert_eq!(input.flush_delay(now + ms(9)), Some(ms(7)));
-        assert_eq!(input.flush_motion(now + ms(16)), moved(4, 0));
+        assert_eq!(input.relative_motion(1.0, 0.0, now + step(7)), None);
+        assert!(input.flush_delay(now + step(7)).is_some());
+        assert_eq!(input.relative_motion(1.0, 0.0, now + step(8)), moved(2, 0));
+        assert_eq!(input.relative_motion(4.0, 0.0, now + step(9)), None);
+        assert_eq!(input.flush_motion(now + step(9)), None);
+        assert_eq!(input.flush_delay(now + step(9)), Some(step(7)));
+        assert_eq!(input.flush_motion(now + step(16)), moved(4, 0));
+    }
+
+    #[test]
+    fn a_fast_mouse_waits_little_and_shares_packets() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let start = Instant::now();
+        let mut flush_at = None;
+        let mut waiting: Vec<Instant> = Vec::new();
+        let (mut longest, mut packets, mut travelled) = (Duration::ZERO, 0, 0);
+        // A 1000 Hz mouse for 0.2 s, then only the flush is left to run.
+        for tick in 0..2200 {
+            let now = start + Duration::from_micros(100) * tick;
+            let mut sent = Vec::new();
+            if tick < 2000 && tick % 10 == 0 {
+                waiting.push(now);
+                sent.extend(input.relative_motion(3.0, 0.0, now));
+            }
+            if flush_at.is_some_and(|at| at <= now) {
+                flush_at = None;
+                sent.extend(input.flush_motion(now));
+            }
+            for event in sent {
+                let InputEvent::MouseMove { dx, .. } = event else {
+                    panic!("{event:?}");
+                };
+                packets += 1;
+                travelled += i32::from(dx);
+                for sample in waiting.drain(..) {
+                    longest = longest.max(now - sample);
+                }
+            }
+            if let Some(delay) = input.flush_delay(now) {
+                flush_at = Some(now + delay);
+            }
+        }
+        assert!(waiting.is_empty());
+        assert!(longest <= Duration::from_millis(2), "a sample waited {longest:?}");
+        assert!(packets <= 101, "{packets} packets for 200 samples");
+        assert_eq!(travelled, 600, "no motion is lost");
     }
 
     #[test]
