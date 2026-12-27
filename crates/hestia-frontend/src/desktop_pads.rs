@@ -115,6 +115,12 @@ pub fn rumble(device: i32, low: u16, high: u16) {
     RUMBLE.push((device, low, high));
 }
 
+/// Whether a rumble request for `device` is for controller `pad`. Only -1
+/// means every controller: the on-screen one's key is negative too.
+fn rumble_is_for(device: i32, pad: i32) -> bool {
+    device == -1 || device == pad
+}
+
 impl RumbleQueue {
     fn new() -> Self {
         // SAFETY: eventfd takes no pointers.
@@ -921,7 +927,7 @@ fn run(navigate: impl Fn(Navigation)) {
         }
         tester::inventory(&pads, &summary);
         for (device, low, high) in RUMBLE.take() {
-            for pad in pads.iter_mut().filter(|p| device < 0 || p.id == device) {
+            for pad in pads.iter_mut().filter(|p| rumble_is_for(device, p.id)) {
                 pad.set_rumble(low, high);
             }
         }
@@ -1265,6 +1271,22 @@ mod tests {
         std::fs::remove_file(nodes.dir.join("event3")).unwrap();
         assert_eq!(nodes.scan(Source::Auto).0, ["event2"]);
         assert!(nodes.pads[0].is_steam());
+    }
+
+    #[test]
+    fn rumble_reaches_only_the_controller_it_is_for() {
+        assert!(rumble_is_for(3, 3));
+        assert!(!rumble_is_for(3, 4));
+        assert!(!rumble_is_for(crate::gamepad::ON_SCREEN, 3));
+        assert!(rumble_is_for(-1, 3) && rumble_is_for(-1, 4));
+    }
+
+    #[test]
+    fn rumble_for_a_controller_that_went_away_is_dropped() {
+        let _no_streams = platform::TEST_STREAMS.write().unwrap_or_else(|p| p.into_inner());
+        let index = crate::gamepad::MAX_CONTROLLERS as u8 - 1;
+        platform::rumble(index, 4321, 1234);
+        assert!(!RUMBLE.take().iter().any(|&(_, low, high)| (low, high) == (4321, 1234)));
     }
 
     #[test]

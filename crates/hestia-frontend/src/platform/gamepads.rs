@@ -289,9 +289,12 @@ pub fn onscreen_gamepad_off() {
     gamepad_gone(crate::gamepad::ON_SCREEN);
 }
 
-/// Rumble for controller `index` from the host.
+/// Rumble for controller `index` from the host. It can still arrive just
+/// after that controller went away; then it is for nobody.
 pub fn rumble(index: u8, low: u16, high: u16) {
-    let device = controllers::state().device_of(index).unwrap_or(-1);
+    let Some(device) = controllers::state().device_of(index) else {
+        return;
+    };
     rumble_device(device, low, high);
 }
 
