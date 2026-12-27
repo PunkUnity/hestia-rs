@@ -565,6 +565,9 @@ struct Copier {
     pool: vk::CommandPool,
     commands: vk::CommandBuffer,
     fence: vk::Fence,
+    /// A copy was submitted and `fence` has not been seen signalled yet.
+    /// Only then will a wait for the fence end.
+    pending: bool,
 }
 
 impl Copier {
@@ -595,6 +598,7 @@ impl Copier {
                 pool,
                 commands,
                 fence,
+                pending: false,
             }),
             (commands, fence) => {
                 unsafe {
@@ -614,7 +618,7 @@ impl Copier {
     ///
     /// # Safety
     /// `frame` must be a decoded `AV_PIX_FMT_VULKAN` frame from this device.
-    unsafe fn copy(&self, frame: *const ff::AVFrame, slot: &Slot) -> Result<(), String> {
+    unsafe fn copy(&mut self, frame: *const ff::AVFrame, slot: &Slot) -> Result<(), String> {
         let d = &self.device.device;
         let frames = unsafe { (*(*frame).hw_frames_ctx).data as *mut ff::AVHWFramesContext };
         let vk_frames = unsafe { &*((*frames).hwctx as *const ff::AVVulkanFramesContext) };
@@ -627,9 +631,12 @@ impl Copier {
             unsafe { unlock(frames, vkf) };
         }
         result?;
-        let waited = unsafe { d.wait_for_fences(&[self.fence], true, 1_000_000_000) };
-        unsafe { d.reset_fences(&[self.fence]) }.map_err(|e| format!("fence reset: {e}"))?;
-        waited.map_err(|e| format!("waiting for the picture copy: {e}"))
+        self.pending = true;
+        // After a failed wait the fence stays as it is, for `drop` to wait on.
+        unsafe { d.wait_for_fences(&[self.fence], true, 1_000_000_000) }
+            .map_err(|e| format!("waiting for the picture copy: {e}"))?;
+        self.pending = false;
+        unsafe { d.reset_fences(&[self.fence]) }.map_err(|e| format!("fence reset: {e}"))
     }
 
     unsafe fn record_and_submit(&self, vkf: &mut ff::AVVkFrame, slot: &Slot) -> Result<(), String> {
@@ -734,7 +741,9 @@ impl Drop for Copier {
     fn drop(&mut self) {
         let d = &self.device.device;
         unsafe {
-            let _ = d.wait_for_fences(&[self.fence], true, 1_000_000_000);
+            if self.pending {
+                let _ = d.wait_for_fences(&[self.fence], true, 1_000_000_000);
+            }
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
         }
@@ -961,7 +970,7 @@ impl VulkanDecoder {
                 return Ok(false);
             }
         };
-        let copier = self.copier.as_ref().ok_or("not configured")?;
+        let copier = self.copier.as_mut().ok_or("not configured")?;
         unsafe { copier.copy(frame, &slot) }.map_err(|e| self.fail(e))?;
         let host = self.host_hdr();
         // FFmpeg gives each picture the transfer function of its own headers.
@@ -1117,6 +1126,8 @@ impl Drop for VulkanDecoder {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -1198,6 +1209,89 @@ mod tests {
         match Device::open(None) {
             Ok(device) => println!("{}: {:?}", device.name, device.codecs),
             Err(why) => println!("refused: {why}"),
+        }
+    }
+
+    /// An NV12 Vulkan frame of `device`, as the decoders return them.
+    unsafe fn vulkan_frame(device: &Device, width: u32, height: u32) -> *mut ff::AVFrame {
+        unsafe {
+            let mut frames = ff::av_hwframe_ctx_alloc(device.hw);
+            let context = &mut *((*frames).data as *mut ff::AVHWFramesContext);
+            context.format = ff::AVPixelFormat::AV_PIX_FMT_VULKAN;
+            context.sw_format = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+            context.width = width as c_int;
+            context.height = height as c_int;
+            assert_eq!(ff::av_hwframe_ctx_init(frames), 0);
+            let frame = ff::av_frame_alloc();
+            assert_eq!(ff::av_hwframe_get_buffer(frames, frame, 0), 0);
+            ff::av_buffer_unref(&mut frames);
+            frame
+        }
+    }
+
+    /// A slot in ordinary memory: software drivers often cannot export it.
+    unsafe fn plain_slot(device: &Arc<Device>, layout: Layout) -> Slot {
+        let d = &device.device;
+        let info = vk::BufferCreateInfo::default()
+            .size(layout.size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST);
+        unsafe {
+            let buffer = d.create_buffer(&info, None).unwrap();
+            let needs = d.get_buffer_memory_requirements(buffer);
+            let allocate = vk::MemoryAllocateInfo::default()
+                .allocation_size(needs.size)
+                .memory_type_index(device.memory_type(needs.memory_type_bits).unwrap());
+            let memory = d.allocate_memory(&allocate, None).unwrap();
+            d.bind_buffer_memory(buffer, memory, 0).unwrap();
+            Slot {
+                device: device.clone(),
+                buffer,
+                memory,
+                fd: std::fs::File::open("/dev/null").unwrap().into(),
+                layout,
+                buffer_id: 0,
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn dropping_the_copier_waits_only_for_an_unfinished_copy() {
+        let device = Arc::new(Device::open(None).unwrap());
+        let slot = unsafe { plain_slot(&device, Layout::nv12(256, 128)) };
+        let drop_time = |copier: Copier| {
+            let started = Instant::now();
+            drop(copier);
+            started.elapsed()
+        };
+        let quick = Duration::from_millis(100);
+        assert!(drop_time(Copier::new(&device).unwrap()) < quick, "never used");
+        unsafe {
+            let mut frame = vulkan_frame(&device, 256, 128);
+            let mut copier = Copier::new(&device).unwrap();
+            copier.copy(frame, &slot).unwrap();
+            copier.copy(frame, &slot).unwrap();
+            assert!(drop_time(copier) < quick, "every copy finished");
+
+            // A picture whose decoding ends only after the copy's time limit.
+            let vkf = (*frame).data[0] as *mut ff::AVVkFrame;
+            let semaphore = vk::Semaphore::from_raw((*vkf).sem[0] as u64);
+            (*vkf).sem_value[0] += 1;
+            let decoded = (*vkf).sem_value[0];
+            let mut copier = Copier::new(&device).unwrap();
+            copier.copy(frame, &slot).unwrap_err();
+            let d = &device.device;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let signal = vk::SemaphoreSignalInfo::default().semaphore(semaphore).value(decoded);
+                    d.signal_semaphore(&signal).unwrap();
+                });
+                drop(copier);
+                let reached = d.get_semaphore_counter_value(semaphore);
+                assert_eq!(reached, Ok(decoded + 1), "copy still running");
+            });
+            ff::av_frame_free(&mut frame);
         }
     }
 }
