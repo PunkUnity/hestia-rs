@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use hestia_core::stream::MicrophoneSender;
 use hestia_core::stream::mock_host::MockHost;
-use hestia_core::{CodecPreference, HestiaClient, HostRecord, Store, StreamSettings};
+use hestia_core::{CodecPreference, HestiaClient, HostAddress, HostRecord, Store, StreamSettings};
 use hestia_crypto::ClientIdentity;
 
 use super::launch::{RESUME_STATUS, Resume};
@@ -437,6 +437,11 @@ impl Drop for App {
 
 impl App {
     fn open() -> Self {
+        Self::open_with("127.0.0.1", &[])
+    }
+
+    /// The host is saved with `address` in use, and at `others` too.
+    fn open_with(address: &str, others: &[&str]) -> Self {
         let streams = crate::platform::TEST_STREAMS.read().unwrap_or_else(|p| p.into_inner());
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -455,7 +460,8 @@ impl App {
             .save_hosts(&[HostRecord {
                 id: "FAKE".into(),
                 name: "fake".into(),
-                address: "127.0.0.1".into(),
+                address: address.into(),
+                addresses: others.iter().map(|a| HostAddress::new(*a, host.http)).collect(),
                 http_port: host.http,
                 https_port: host.https,
                 server_cert_pem: Some(identity().cert_pem()),
@@ -611,6 +617,27 @@ fn a_resume_without_an_answer_is_tried_again() {
     app.wait_reconnecting();
     app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
     assert_eq!(app.host.requests(), ["launch", "resume", "resume"]);
+}
+
+#[test]
+fn a_resume_finds_the_host_at_its_other_address() {
+    // Nothing listens at the address the stream ran on any more.
+    let app = App::open_with("127.0.0.2", &["127.0.0.1"]);
+    app.host.state().running = APP;
+    let resume = Resume {
+        seq: app.controller.reserve_launch("FAKE").unwrap(),
+        host_id: "FAKE".into(),
+        app_id: APP,
+        dropped_at: Instant::now(),
+        microphone_off: false,
+        reason: "lost".into(),
+        report: None,
+    };
+    app.controller.launch_after_checks(APP, false, Some(resume));
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["resume"]);
+    let core = app.controller.core().unwrap();
+    assert_eq!(core.host("FAKE").unwrap().address, "127.0.0.1");
 }
 
 #[test]

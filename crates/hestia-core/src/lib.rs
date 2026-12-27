@@ -348,6 +348,10 @@ const PROBE_GRACE: Duration = Duration::from_millis(250);
 /// head start.
 const OFF_LAN_DELAY: Duration = Duration::from_millis(150);
 
+/// How long [`HestiaClient::find_address`] looks: enough for a phone that just
+/// changed networks, less than the timeout of an address that is gone.
+const FIND_ADDRESS_LIMIT: Duration = Duration::from_secs(3);
+
 /// The result of asking every address of a host for `/serverinfo`.
 struct Probe {
     /// The answer to use: the address, its client and what it said.
@@ -1299,8 +1303,9 @@ impl HestiaClient {
 
     /// Asks every known address of the host for `/serverinfo` at once and
     /// keeps the best answer (see [`hostaddr::pick`]): the LAN when we're on
-    /// it, the VPN or the internet otherwise.
-    fn probe(&self, record: &HostRecord) -> Probe {
+    /// it, the VPN or the internet otherwise. With `within`, addresses that
+    /// have not answered by then don't count.
+    fn probe(&self, record: &HostRecord, within: Option<Duration>) -> Probe {
         let candidates = record.known_addresses();
         let pinned = record.is_paired();
         // Unique ids of the other hosts we know: an address answering with one
@@ -1353,7 +1358,7 @@ impl HestiaClient {
         let mut answers: Vec<(hostaddr::Answer, NvHttpClient, ServerInfo)> = Vec::new();
         let mut errors: Vec<(usize, String)> = Vec::new();
         let mut taken = Vec::new();
-        let mut deadline: Option<Instant> = None;
+        let mut deadline = within.map(|limit| Instant::now() + limit);
         loop {
             let message = match deadline {
                 None => rx.recv().ok(),
@@ -1386,7 +1391,8 @@ impl HestiaClient {
             };
             let ideal = answer.is_ideal(pinned, best);
             if answer.same_host {
-                deadline.get_or_insert_with(|| Instant::now() + PROBE_GRACE);
+                let grace = Instant::now() + PROBE_GRACE;
+                deadline = Some(deadline.map_or(grace, |limit| limit.min(grace)));
             }
             answers.push((answer, client, info));
             if ideal {
@@ -1469,7 +1475,7 @@ impl HestiaClient {
     /// another record of the same host.
     pub fn refresh(&self, id: &str) -> Result<HostSnapshot> {
         let record = self.host(id)?;
-        let probe = self.probe(&record);
+        let probe = self.probe(&record, None);
         let record = self.save_probe(&record, &probe)?;
         let Some((_, mut client, mut info)) = probe.answer else {
             return Ok(HostSnapshot {
@@ -1535,6 +1541,23 @@ impl HestiaClient {
             diagnostics,
             error: None,
         })
+    }
+
+    /// Looks for a paired host at all its addresses after the one in use
+    /// failed, and uses the one that answers from now on. An answer that is
+    /// not paired with us is ignored: on another network, something else may
+    /// be at the old address. Quicker than [`refresh`](Self::refresh), and
+    /// nothing to do for a host with a single address.
+    pub fn find_address(&self, id: &str) -> Result<()> {
+        let record = self.host(id)?;
+        if !record.is_paired() || record.known_addresses().len() < 2 {
+            return Ok(());
+        }
+        let probe = self.probe(&record, Some(FIND_ADDRESS_LIMIT));
+        if matches!(&probe.answer, Some((_, _, info)) if info.paired && info.secure_error.is_none()) {
+            self.save_probe(&record, &probe)?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -2579,6 +2602,49 @@ mod host_records {
             matches!(&error, CoreError::Host(hestia_nvhttp::NvHttpError::Io(_))),
             "{error}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finding_the_address_is_short_and_ignores_an_unpaired_answer() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = test_dir("find-address");
+        // The address in use now belongs to another machine: it answers over
+        // plain HTTP, with another id. The second one never answers.
+        let other = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let silent = TcpListener::bind(("127.0.0.2", 0)).unwrap();
+        let mut saved = host("A", "127.0.0.1");
+        saved.http_port = other.local_addr().unwrap().port();
+        saved.addresses = vec![
+            HostAddress::new("127.0.0.1", saved.http_port),
+            HostAddress::new("127.0.0.2", silent.local_addr().unwrap().port()),
+        ];
+        saved.https_port = silent.local_addr().unwrap().port();
+        let core = HestiaClient::open(&dir).unwrap();
+        saved.server_cert_pem = Some(core.identity.cert_pem());
+        core.update_hosts(|hosts| hosts.push(saved.clone())).unwrap();
+        let https_port = saved.https_port;
+        std::thread::spawn(move || {
+            for mut socket in other.incoming().flatten() {
+                let _ = socket.read(&mut [0; 4096]);
+                let body = format!(
+                    "<root status_code=\"200\"><uniqueid>B</uniqueid><HttpsPort>{https_port}</HttpsPort>\
+                     <PairStatus>0</PairStatus></root>"
+                );
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let start = Instant::now();
+        core.find_address("A").unwrap();
+        assert!(start.elapsed() < FIND_ADDRESS_LIMIT * 2);
+        assert_eq!(core.hosts(), std::slice::from_ref(&saved));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

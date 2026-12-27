@@ -1348,6 +1348,15 @@ impl Controller {
                         attempt += 1;
                         if c.launch_waits(seq, delay) {
                             // The network may be another one now, or only now be back.
+                            // Then the host may answer at another of its addresses.
+                            if matches!(e, CoreError::Host(hestia_core::nvhttp::NvHttpError::Io(_))) {
+                                if let Err(e) = core.find_address(&id) {
+                                    warn!("could not look for the host's address: {e}");
+                                }
+                                if !c.launch_current(seq) {
+                                    break launched;
+                                }
+                            }
                             #[cfg(target_os = "android")]
                             if configured.metered_bitrate_kbps != 0 {
                                 let metered = network_metered() == Some(true);
