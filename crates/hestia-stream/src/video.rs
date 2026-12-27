@@ -286,6 +286,17 @@ struct FrameState {
     result: Option<Option<AssembledFrame>>,
 }
 
+impl FrameState {
+    /// Whether the frame header, at the start of the first shard, says so.
+    /// An incomplete frame may lack that shard: then it doesn't count as one.
+    fn is_keyframe(&self) -> bool {
+        self.blocks[0]
+            .as_ref()
+            .and_then(|block| block.shards[0].as_ref())
+            .is_some_and(|shard| shard.get(SHARD_HEADER_LEN + 3) == Some(&2))
+    }
+}
+
 /// Reassembles frames from shards. Pure logic, no I/O. Newer frames may finish
 /// first but are emitted in sequence while the preceding frame can still arrive.
 pub struct FrameAssembler {
@@ -325,6 +336,9 @@ pub enum AssemblerOutput {
     Frame(AssembledFrame),
     /// A frame was lost; the decoder needs an IDR to recover.
     NeedIdr,
+    /// The lost frame reported next was a keyframe; its first packet came
+    /// at this time.
+    KeyframeLost(Instant),
 }
 
 impl FrameAssembler {
@@ -569,6 +583,9 @@ impl FrameAssembler {
                     {
                         out.push(AssemblerOutput::FecStatus(block.status()));
                     }
+                }
+                if self.codec != VideoCodec::PyroWave && expired.is_keyframe() {
+                    out.push(AssemblerOutput::KeyframeLost(expired.received_at));
                 }
                 Self::recycle_blocks(&mut expired.blocks, &mut self.shard_pool);
                 1
@@ -1727,6 +1744,7 @@ fn receive_loop(
         for output in outputs {
             match output {
                 AssemblerOutput::FecStatus(status) => emit(VideoFeedback::FecStatus(status)),
+                AssemblerOutput::KeyframeLost(first_packet) => idr.keyframe_lost(first_packet),
                 AssemblerOutput::NeedIdr => {
                     if let Some(reason) = idr.want(now, IdrReason::Loss) {
                         counters.recovery.request(reason, idr.loss_detected_at, emit);
@@ -1837,10 +1855,12 @@ impl From<KeyframeCause> for IdrReason {
 /// Keyframe requests: one in flight at a time. Losses while waiting don't
 /// ask again (each IDR is large; asking per lost frame floods a lossy link
 /// with keyframes and makes the loss worse); if none arrives within the
-/// retry time, ask once more. A loss right after a usable keyframe waits for
-/// the minimum gap since the last request. Both follow the link's round
-/// trip once it is known ([`IdrRequests::adapt`]). When keyframes don't help
-/// (the decoder fails again right after each one), requests space out, up to
+/// retry time, ask once more, or already after the minimum gap when the
+/// keyframe came but was lost ([`IdrRequests::keyframe_lost`]). A loss
+/// right after a usable keyframe waits for the minimum gap since the last
+/// request. Both follow the link's round trip once it is known
+/// ([`IdrRequests::adapt`]). When keyframes don't help (the decoder fails
+/// again right after each one), requests space out, up to
 /// [`IdrRequests::MAX_GAP`] apart, until the stream runs cleanly again.
 /// A decoder that only fell behind is not failing: its request waits for the
 /// minimum gap at most, and neither adds to that spacing nor cuts it short.
@@ -1849,6 +1869,8 @@ struct IdrRequests {
     /// First assembly loss in this episode, including deferred requests.
     loss_detected_at: Option<Instant>,
     pending_since: Option<Instant>,
+    /// The keyframe that answered the pending request was lost.
+    answer_lost: bool,
     first_request: Option<Instant>,
     last_sent: Option<Instant>,
     /// The last request that wasn't for a backlog: how long ago the decoder
@@ -1872,6 +1894,7 @@ impl Default for IdrRequests {
         Self {
             loss_detected_at: None,
             pending_since: None,
+            answer_lost: false,
             first_request: None,
             last_sent: None,
             last_recovery: None,
@@ -1981,6 +2004,7 @@ impl IdrRequests {
             self.last_recovery = Some(now);
         }
         self.pending_since = Some(now);
+        self.answer_lost = false;
         self.first_request.get_or_insert(now);
         self.last_sent = Some(now);
         self.grew = false;
@@ -1988,11 +2012,19 @@ impl IdrRequests {
         reason
     }
 
+    /// A keyframe was lost whose first packet came at `first_packet`. If that
+    /// was after the pending request, it most likely was the answer. An older
+    /// keyframe says nothing about it: the answer may still be on its way.
+    fn keyframe_lost(&mut self, first_packet: Instant) {
+        self.answer_lost |= self.pending_since.is_some_and(|asked| first_packet > asked);
+    }
+
     /// A request is due: the pending one went unanswered for too long, or
     /// a held-back one's gap has passed.
     fn retry_due(&mut self, now: Instant) -> Option<IdrReason> {
+        let retry = if self.answer_lost { self.min_gap } else { self.retry };
         match (self.pending_since, self.last_sent) {
-            (Some(at), _) if now.duration_since(at) >= self.retry => Some(self.send(now, IdrReason::Retry)),
+            (Some(at), _) if now.duration_since(at) >= retry => Some(self.send(now, IdrReason::Retry)),
             (None, Some(last)) => self
                 .deferred
                 .filter(|&reason| now.duration_since(last) >= self.spacing(reason))
@@ -2640,6 +2672,81 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_keyframe_is_told_apart_from_other_losses() {
+        let expire = |codec, idr, kept: std::ops::Range<usize>| {
+            let mut asm = FrameAssembler::new(PACKET_SIZE as u32, codec);
+            let start = Instant::now();
+            let lost = packetize(9, &h264_frame(4000, idr), PACKET_SIZE, 20, 0, idr);
+            let next = packetize(10, &h264_frame(4000, false), PACKET_SIZE, 20, 8, false);
+            for p in &lost[kept] {
+                assert!(asm.add_at(p, start).is_empty());
+            }
+            let newer = start + Duration::from_millis(16);
+            assert!(asm.add_at(&next[1], newer).is_empty());
+            (start, asm.expire(newer + REORDER_WINDOW))
+        };
+        let (start, out) = expire(VideoCodec::H264, true, 0..2);
+        assert_eq!(out, [AssemblerOutput::KeyframeLost(start), AssemblerOutput::NeedIdr]);
+        // Without the first shard nothing says what the frame was.
+        assert_eq!(expire(VideoCodec::H264, true, 1..3).1, [AssemblerOutput::NeedIdr]);
+        assert_eq!(expire(VideoCodec::H264, false, 0..2).1, [AssemblerOutput::NeedIdr]);
+        assert_eq!(expire(VideoCodec::PyroWave, true, 0..2).1, []);
+    }
+
+    #[test]
+    fn a_lost_keyframe_is_asked_for_again_after_the_minimum_gap() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        idr.adapt(
+            Duration::from_millis(20),
+            Duration::from_millis(2),
+            Duration::from_millis(16),
+        );
+        assert_eq!((idr.retry, idr.min_gap), (ms(200) - t0, ms(100) - t0));
+        // A keyframe already arriving when the request went out isn't its answer.
+        assert_eq!(idr.want(ms(0), IdrReason::Loss), Some(IdrReason::Loss));
+        idr.keyframe_lost(ms(0));
+        assert_eq!(idr.want(ms(20), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(199)), None);
+        assert_eq!(idr.retry_due(ms(200)), Some(IdrReason::Retry));
+        // The answer is lost: the next request keeps the minimum gap.
+        idr.keyframe_lost(ms(230));
+        assert_eq!(idr.want(ms(250), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(299)), None);
+        assert_eq!(idr.retry_due(ms(300)), Some(IdrReason::Retry));
+        // It has its own answer to wait for, for the full time.
+        assert_eq!(idr.want(ms(320), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(499)), None);
+        // Known only after the gap has passed: ask right away.
+        idr.keyframe_lost(ms(330));
+        assert_eq!(idr.want(ms(499), IdrReason::Loss), Some(IdrReason::Retry));
+        assert_eq!(idr.keyframe_arrived(), (Some(t0), Some(t0)), "still the same recovery");
+        // With no request pending there is nothing to shorten.
+        idr.keyframe_lost(ms(520));
+        assert_eq!(idr.retry_due(ms(5000)), None);
+    }
+
+    #[test]
+    fn a_lost_keyframe_keeps_the_spacing_of_decoder_errors() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        assert!(idr.want(ms(0), IdrReason::Decoder).is_some());
+        idr.keyframe_arrived();
+        assert!(idr.want(ms(100), IdrReason::Decoder).is_none());
+        assert!(idr.retry_due(ms(250)).is_some());
+        idr.keyframe_arrived();
+        assert!(idr.want(ms(300), IdrReason::Decoder).is_none());
+        assert!(idr.retry_due(ms(750)).is_some());
+        let gap = idr.gap;
+        assert!(gap > idr.min_gap);
+        idr.keyframe_lost(ms(800));
+        assert_eq!(idr.retry_due(ms(1000)), Some(IdrReason::Retry));
+        assert_eq!(idr.gap, gap);
+    }
+
+    #[test]
     fn keyframe_timing_follows_the_round_trip() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
@@ -3007,5 +3114,86 @@ mod receive_tests {
             }
         }
         assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    }
+
+    struct NullSink;
+
+    impl VideoSink for NullSink {
+        fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+            SubmitResult::Ok
+        }
+    }
+
+    const PACKET_SIZE: usize = 1392;
+
+    /// A running receiver, the host's socket and the address to send to, and
+    /// what the receiver reported when.
+    fn start_receiver() -> (
+        VideoReceiver,
+        UdpSocket,
+        SocketAddr,
+        std::sync::mpsc::Receiver<(Instant, VideoFeedback)>,
+    ) {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let cfg = VideoConfig {
+            report_fec: true,
+            remote: host.local_addr().unwrap(),
+            local: None,
+            ping_payload: None,
+            packet_size: PACKET_SIZE as u32,
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                ten_bit: false,
+                yuv444: false,
+            },
+            hdr10plus: false,
+            hevc_dolby_vision: false,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            decrypt_key: None,
+            round_trip: Arc::default(),
+            show_through_loss: false,
+        };
+        let (events, reported) = std::sync::mpsc::channel();
+        let receiver = VideoReceiver::start_with_events(cfg, Box::new(NullSink), move |event| {
+            let _ = events.send((Instant::now(), event));
+        })
+        .unwrap();
+        let (_, to) = host.recv_from(&mut [0; 64]).unwrap();
+        (receiver, host, to, reported)
+    }
+
+    /// The parts of a frame of `len` bytes, with sequence numbers of its own.
+    fn frame(number: u32, len: usize, idr: bool) -> Vec<Vec<u8>> {
+        packetize(number, &vec![1; len], PACKET_SIZE, 20, number as u16 * 8, idr)
+    }
+
+    #[test]
+    fn a_lost_answer_is_requested_again_before_the_retry_time() {
+        let (receiver, host, to, reported) = start_receiver();
+        let requested = || loop {
+            let (at, event) = reported.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(event, VideoFeedback::NeedIdr { .. }) {
+                return at;
+            }
+        };
+        host.send_to(&frame(1, 4000, false)[0], to).unwrap();
+        host.send_to(&frame(2, 500, false)[0], to).unwrap();
+        let first = requested();
+        // The keyframe comes, but only its first packet makes it.
+        host.send_to(&frame(3, 4000, true)[0], to).unwrap();
+        host.send_to(&frame(4, 500, false)[0], to).unwrap();
+        let waited = requested() - first;
+        assert!(waited < IdrRequests::RETRY * 3 / 4, "{waited:?}");
+        assert!(waited > IdrRequests::MIN_GAP / 2, "{waited:?}");
+        let recovery = &receiver.counters.recovery;
+        assert_eq!(recovery.loss_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(recovery.retries.load(Ordering::Relaxed), 1);
+        receiver.stop();
     }
 }
