@@ -8,13 +8,14 @@
 mod motion;
 pub(crate) mod tester;
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hestia_core::settings::GamepadSource as Source;
@@ -87,7 +88,14 @@ struct Pad {
 }
 
 /// Rumble requests from the stream, applied by the controller thread.
-static RUMBLE: Mutex<Vec<(i32, u16, u16)>> = Mutex::new(Vec::new());
+struct RumbleQueue {
+    requests: Mutex<Vec<(i32, u16, u16)>>,
+    /// An eventfd, readable while requests wait, to end the thread's poll.
+    /// Without it they wait for the poll's timeout.
+    wake: Option<File>,
+}
+
+static RUMBLE: LazyLock<RumbleQueue> = LazyLock::new(RumbleQueue::new);
 static STREAM_SERIAL: AtomicUsize = AtomicUsize::new(0);
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
 
@@ -104,10 +112,39 @@ pub fn stream_started() {
 
 /// The host asked controller `device` to rumble (-1: every controller).
 pub fn rumble(device: i32, low: u16, high: u16) {
-    RUMBLE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push((device, low, high));
+    RUMBLE.push((device, low, high));
+}
+
+impl RumbleQueue {
+    fn new() -> Self {
+        // SAFETY: eventfd takes no pointers.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        Self {
+            requests: Mutex::new(Vec::new()),
+            // SAFETY: the new descriptor has no other owner.
+            wake: (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) }),
+        }
+    }
+
+    fn push(&self, request: (i32, u16, u16)) {
+        self.requests.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+        if let Some(mut wake) = self.wake.as_ref() {
+            let _ = wake.write(&1u64.to_ne_bytes());
+        }
+    }
+
+    fn take(&self) -> Vec<(i32, u16, u16)> {
+        // Cleared first: a request that arrives in between ends the next poll.
+        if let Some(mut wake) = self.wake.as_ref() {
+            let _ = wake.read(&mut [0; 8]);
+        }
+        std::mem::take(&mut *self.requests.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// For the poll list, which skips a descriptor of -1.
+    fn wake_fd(&self) -> RawFd {
+        self.wake.as_ref().map_or(-1, File::as_raw_fd)
+    }
 }
 
 fn has_bit(bits: &[u8], n: usize) -> bool {
@@ -675,9 +712,35 @@ pub fn start_with_navigation(navigate: impl Fn(Navigation) + Send + 'static) {
     }
 }
 
+/// Why a scan did not keep a node it could open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    NoSouthButton,
+    Incompatible,
+    Source,
+}
+
+/// Inode and change time: a new device under the same name or new
+/// permissions change them.
+type Stamp = (u64, i64, i64);
+
+fn stamp(node: &Path) -> Option<Stamp> {
+    let node = std::fs::metadata(node).ok()?;
+    Some((node.ino(), node.ctime(), node.ctime_nsec()))
+}
+
 /// The summary for the log, and how many gamepads `source` leaves out.
-fn scan(pads: &mut Vec<Pad>, next_id: &mut i32, source: Source) -> (String, usize) {
-    let dir = match std::fs::read_dir("/dev/input") {
+/// `known` remembers the nodes left out: closing one can take the kernel
+/// many milliseconds, and no controller is read meanwhile.
+fn scan(
+    dir: &Path,
+    pads: &mut Vec<Pad>,
+    next_id: &mut i32,
+    source: Source,
+    known: &mut HashMap<PathBuf, (Stamp, LeftOut)>,
+    open: impl Fn(PathBuf) -> Result<Pad, Skip>,
+) -> (String, usize) {
+    let dir = match std::fs::read_dir(dir) {
         Ok(dir) => dir,
         Err(e) => return (format!("cannot scan /dev/input ({e})"), 0),
     };
@@ -687,6 +750,10 @@ fn scan(pads: &mut Vec<Pad>, next_id: &mut i32, source: Source) -> (String, usiz
     let mut failed = 0;
     let mut other = 0;
     let mut filtered = 0;
+    let mut ignored = 0;
+    let mut opened = Vec::new();
+    // Auto needs the Steam controllers again once the last direct one is gone.
+    let reconsider = source == Source::Auto && pads.iter().all(Pad::is_steam);
     for entry in dir {
         let Ok(entry) = entry else {
             failed += 1;
@@ -700,15 +767,41 @@ fn scan(pads: &mut Vec<Pad>, next_id: &mut i32, source: Source) -> (String, usiz
         if !is_event || pads.iter().any(|p| p.path == path) {
             continue;
         }
-        match Pad::open(path) {
-            Ok(pad) => pads.push(pad),
-            Err(Skip::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => denied += 1,
-            Err(Skip::Io(_)) => failed += 1,
-            Err(Skip::NoSouthButton) => other += 1,
-            Err(Skip::Incompatible) => filtered += 1,
+        let stamp = stamp(&path);
+        let left_out = match known.remove(&path) {
+            Some((at, why)) if Some(at) == stamp && !(reconsider && why == LeftOut::Source) => why,
+            _ => match open(path.clone()) {
+                Ok(pad) => {
+                    pads.push(pad);
+                    opened.push((path, stamp));
+                    continue;
+                }
+                // Not remembered: a failed open costs nothing.
+                Err(Skip::Io(e)) => {
+                    if e.kind() == io::ErrorKind::PermissionDenied {
+                        denied += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    continue;
+                }
+                Err(Skip::NoSouthButton) => LeftOut::NoSouthButton,
+                Err(Skip::Incompatible) => LeftOut::Incompatible,
+            },
+        };
+        match left_out {
+            LeftOut::NoSouthButton => other += 1,
+            LeftOut::Incompatible => filtered += 1,
+            LeftOut::Source => ignored += 1,
+        }
+        known.extend(stamp.map(|at| (path, (at, left_out))));
+    }
+    ignored += select_source(source, pads, Pad::disconnect);
+    for (path, stamp) in opened {
+        if !pads.iter().any(|p| p.path == path) {
+            known.extend(stamp.map(|at| (path, (at, LeftOut::Source))));
         }
     }
-    let ignored = select_source(source, pads, Pad::disconnect);
     let steam = pads.iter().filter(|p| p.is_steam()).count();
     let skipped = if source == Source::Steam {
         "direct"
@@ -741,6 +834,7 @@ fn run(navigate: impl Fn(Navigation)) {
     );
     let mut source = Source::default();
     let mut pads: Vec<Pad> = Vec::new();
+    let mut known = HashMap::new();
     let mut next_id = 1;
     let mut scanned: Option<Instant> = None;
     let mut summary = String::new();
@@ -760,8 +854,18 @@ fn run(navigate: impl Fn(Navigation)) {
         let rescan = changed || started || scanned.is_none_or(|at| at.elapsed() >= RESCAN);
         let mut ignored = 0;
         if rescan {
+            if changed {
+                known.clear();
+            }
             let latest;
-            (latest, ignored) = scan(&mut pads, &mut next_id, source);
+            (latest, ignored) = scan(
+                Path::new("/dev/input"),
+                &mut pads,
+                &mut next_id,
+                source,
+                &mut known,
+                Pad::open,
+            );
             for pad in &mut pads {
                 if started || changed {
                     pad.menu = Default::default();
@@ -816,8 +920,7 @@ fn run(navigate: impl Fn(Navigation)) {
             navigate(Navigation::OfferSteam);
         }
         tester::inventory(&pads, &summary);
-        let requests = std::mem::take(&mut *RUMBLE.lock().unwrap_or_else(|p| p.into_inner()));
-        for (device, low, high) in requests {
+        for (device, low, high) in RUMBLE.take() {
             for pad in pads.iter_mut().filter(|p| device < 0 || p.id == device) {
                 pad.set_rumble(low, high);
             }
@@ -831,7 +934,8 @@ fn run(navigate: impl Fn(Navigation)) {
                 motion.follow(platform::motion_rates(pad.id));
             }
         }
-        // Every gamepad, then the motion sensors in use.
+        // Every gamepad, then the motion sensors in use, then the wake for
+        // rumble.
         let sensors: Vec<(usize, RawFd)> = pads
             .iter()
             .enumerate()
@@ -841,6 +945,7 @@ fn run(navigate: impl Fn(Navigation)) {
             .iter()
             .map(|p| p.file.as_raw_fd())
             .chain(sensors.iter().map(|&(_, fd)| fd))
+            .chain([RUMBLE.wake_fd()])
             .map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -1061,6 +1166,130 @@ mod tests {
         // InputPlumber reads the physical pad exclusively.
         pads[0].grab_error = Some(io::ErrorKind::ResourceBusy);
         assert!(steam_only(Source::Direct, left_out, &pads));
+    }
+
+    /// A stand-in for /dev/input that counts how often each node is opened.
+    struct Nodes {
+        dir: PathBuf,
+        opens: std::cell::RefCell<Vec<PathBuf>>,
+        known: HashMap<PathBuf, (Stamp, LeftOut)>,
+        pads: Vec<Pad>,
+    }
+
+    impl Nodes {
+        fn new(test: &str, names: &[&str]) -> Self {
+            let dir = std::env::temp_dir().join(format!("hestia-pads-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in names {
+                std::fs::write(dir.join(name), "").unwrap();
+            }
+            Self {
+                dir,
+                opens: Default::default(),
+                known: HashMap::new(),
+                pads: Vec::new(),
+            }
+        }
+
+        /// The nodes opened by one scan, and the gamepads left out.
+        fn scan(&mut self, source: Source) -> (Vec<String>, usize, String) {
+            let open = |path: PathBuf| {
+                self.opens.borrow_mut().push(path.clone());
+                let mut pad = match path.file_name().and_then(|n| n.to_str()).unwrap() {
+                    "event0" => return Err(Skip::NoSouthButton),
+                    "event1" => return Err(Skip::Incompatible),
+                    "event2" => steam(0),
+                    "event3" => pad(0, "Wireless Controller"),
+                    _ => return Err(Skip::Io(io::ErrorKind::PermissionDenied.into())),
+                };
+                pad.path = path;
+                Ok(pad)
+            };
+            let (summary, ignored) = scan(&self.dir, &mut self.pads, &mut 1, source, &mut self.known, open);
+            let mut opened: Vec<_> = self
+                .opens
+                .take()
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            opened.sort();
+            (opened, ignored, summary)
+        }
+    }
+
+    impl Drop for Nodes {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_node_left_out_is_opened_only_once() {
+        let mut nodes = Nodes::new("once", &["event0", "event1", "event2", "event3", "event4"]);
+        let (opened, ignored, first) = nodes.scan(Source::Direct);
+        assert_eq!(opened, ["event0", "event1", "event2", "event3", "event4"]);
+        assert_eq!(ignored, 1);
+        // Only the denied node is tried again, and the counts stay the same.
+        let (opened, ignored, second) = nodes.scan(Source::Direct);
+        assert_eq!(opened, ["event4"]);
+        assert_eq!(ignored, 1);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_replaced_node_or_new_permissions_are_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+        // Longer than the file system's clock tick.
+        let tick = || std::thread::sleep(Duration::from_millis(30));
+        let mut nodes = Nodes::new("changed", &["event0", "event1", "event2"]);
+        nodes.scan(Source::Direct);
+        tick();
+        let replaced = nodes.dir.join("event0");
+        std::fs::remove_file(&replaced).unwrap();
+        std::fs::write(&replaced, "").unwrap();
+        assert_eq!(nodes.scan(Source::Direct).0, ["event0"]);
+        tick();
+        let node = nodes.dir.join("event1");
+        std::fs::set_permissions(node, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(nodes.scan(Source::Direct).0, ["event1"]);
+        assert!(nodes.scan(Source::Direct).0.is_empty());
+    }
+
+    #[test]
+    fn auto_returns_to_the_steam_pad_it_left_out() {
+        let mut nodes = Nodes::new("auto", &["event2", "event3"]);
+        assert_eq!(nodes.scan(Source::Auto).1, 1);
+        assert!(nodes.scan(Source::Auto).0.is_empty());
+        nodes.pads.clear();
+        std::fs::remove_file(nodes.dir.join("event3")).unwrap();
+        assert_eq!(nodes.scan(Source::Auto).0, ["event2"]);
+        assert!(nodes.pads[0].is_steam());
+    }
+
+    #[test]
+    fn a_rumble_ends_the_poll_once() {
+        let queue = RumbleQueue::new();
+        let poll = |timeout| {
+            let mut fd = libc::pollfd {
+                fd: queue.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut fd, 1, timeout) }
+        };
+        assert_eq!(poll(0), 0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                queue.push((7, 1, 2));
+                queue.push((7, 0, 0));
+            });
+            assert_eq!(poll(5000), 1);
+        });
+        assert_eq!(queue.take(), [(7, 1, 2), (7, 0, 0)]);
+        // Nothing left that would keep the thread spinning.
+        assert_eq!(poll(0), 0);
     }
 
     #[test]
