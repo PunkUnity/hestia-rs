@@ -189,6 +189,18 @@ impl HdrVideo {
     }
 }
 
+/// The HDR layer shows a picture: the window goes clear over it, and the text
+/// that said there was none goes. False if the window was clear already.
+#[cfg(target_os = "linux")]
+fn uncover_hdr(ui: &AppWindow) -> bool {
+    if ui.get_stream_hdr_video() {
+        return false;
+    }
+    ui.set_stream_hdr_video(true);
+    ui.set_stream_status(slint::SharedString::new());
+    true
+}
+
 /// Answers whether the compositor shows HDR now, on a thread of its own.
 #[cfg(target_os = "linux")]
 fn ask_for_hdr_screen(answer: Arc<std::sync::OnceLock<bool>>) {
@@ -433,10 +445,9 @@ impl Renderer {
             || importer.map(DmabufImporter::read_fence),
         )?;
         let fence = fence.transpose()?;
-        if !ui.get_stream_hdr_video() {
-            // The window goes clear over the video; its old picture goes.
+        if uncover_hdr(&ui) {
+            // The window's old picture goes.
             self.clear_image();
-            ui.set_stream_hdr_video(true);
             // This frame was already filled with the opaque background. On
             // another page (the launch screen) that background stays.
             if ui.get_screen() == STREAM_SCREEN
@@ -841,5 +852,24 @@ mod tests {
         assert_eq!(asked.borrow().len(), 2);
         asked.borrow()[1].set(false).unwrap();
         assert!(!screen.shows(2, false, ask));
+    }
+
+    /// Such a stream has no picture in the window that would take the text
+    /// away.
+    #[test]
+    fn a_stream_starting_on_the_hdr_layer_takes_the_waiting_text_away() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        // An earlier stream's answer.
+        let mut screen = HdrScreen {
+            hdr: true,
+            ..Default::default()
+        };
+        ui.set_stream_status("Waiting for video…".into());
+        assert!(screen.shows(2, false, |_| ()));
+        assert!(uncover_hdr(&ui));
+        assert!(ui.get_stream_hdr_video());
+        assert_eq!(ui.get_stream_status(), "");
+        assert!(!uncover_hdr(&ui), "clear already");
     }
 }
