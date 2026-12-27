@@ -57,11 +57,19 @@ pub fn gf_inv(a: u8) -> u8 {
     TABLES.exp[255 - TABLES.log[a as usize] as usize]
 }
 
+/// Whether the compiler can turn [`mul_add_bits`] into SIMD code. Where it
+/// cannot (32-bit ARM, debug builds), [`mul_add`] keeps to the tables.
+const VECTORISED: bool = cfg!(all(
+    not(debug_assertions),
+    any(target_feature = "sse2", target_feature = "neon")
+));
+
 /// `dst ^= c * src`
 fn mul_add(dst: &mut [u8], src: &[u8], c: u8) {
     match c {
         0 => {}
         1 => dst.iter_mut().zip(src).for_each(|(d, s)| *d ^= s),
+        _ if VECTORISED => mul_add_bits(dst, src, c),
         _ => {
             let lc = TABLES.log[c as usize] as usize;
             for (d, &s) in dst.iter_mut().zip(src) {
@@ -69,6 +77,18 @@ fn mul_add(dst: &mut [u8], src: &[u8], c: u8) {
                     *d ^= TABLES.exp[lc + TABLES.log[s as usize] as usize];
                 }
             }
+        }
+    }
+}
+
+/// [`mul_add`] without lookups or branches per byte: adds up `c * 2^bit` for
+/// the bits set in each source byte.
+fn mul_add_bits(dst: &mut [u8], src: &[u8], c: u8) {
+    let products: [u8; 8] = std::array::from_fn(|bit| gf_mul(c, 1 << bit));
+    for (d, &s) in dst.iter_mut().zip(src) {
+        for (bit, product) in products.iter().enumerate() {
+            let mask = 0u8.wrapping_sub((s >> bit) & 1);
+            *d ^= product & mask;
         }
     }
 }
@@ -337,6 +357,28 @@ mod tests {
         assert_eq!(gf_inv(2), 142);
         assert_eq!(gf_inv(3), 244);
         assert_eq!(gf_inv(4), 71);
+    }
+
+    #[test]
+    fn mul_add_matches_gf_mul() {
+        // Every source byte occurs in the longest case; the others are
+        // around the SIMD block sizes. A shorter source leaves the rest alone.
+        let src: Vec<u8> = (0..300).map(|i| (i * 7 + 3) as u8).collect();
+        let before: Vec<u8> = (0..300).map(|i| (i * 13 + 5) as u8).collect();
+        let lengths = [0..=4, 7..=9, 15..=17, 31..=33, 63..=65, 127..=129, 299..=300];
+        for c in 0..=255u8 {
+            for len in lengths.clone().into_iter().flatten() {
+                let mut expected = before.clone();
+                for (d, &s) in expected.iter_mut().zip(&src[..len]) {
+                    *d ^= gf_mul(c, s);
+                }
+                for f in [mul_add, mul_add_bits] {
+                    let mut got = before.clone();
+                    f(&mut got, &src[..len], c);
+                    assert_eq!(got, expected, "c = {c}, len = {len}");
+                }
+            }
+        }
     }
 
     #[test]
