@@ -1737,6 +1737,13 @@ unsafe fn upload_buffer(gl: &Gl, unpack: &mut GLuint, failed: &mut bool, data: &
         );
         if mapped.is_null() {
             *failed = true;
+            // A failed mapping leaves a GL error behind, which the checks
+            // after the upload would take for a failed picture.
+            for _ in 0..16 {
+                if (gl.glGetError)() == GL_NO_ERROR {
+                    break;
+                }
+            }
             log::warn!("could not map a pixel buffer for the video planes: uploading from client memory");
             return None;
         }
@@ -3244,6 +3251,88 @@ mod gl_tests {
         pass.delete();
     }
 
+    /// A buffer mapping that fails, with the GL error that comes with it: the
+    /// planes go up from client memory and the pictures stay the same.
+    fn check_failed_mapping(egl: &Egl, label: &str) {
+        type Map = unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void;
+        thread_local!(static MAP: std::cell::Cell<Option<Map>> = const { std::cell::Cell::new(None) });
+        /// Asks the driver for a mapping without access, which it refuses.
+        unsafe extern "system" fn refused(target: GLenum, at: GLintptr, len: GLsizeiptr, _: GLbitfield) -> *mut c_void {
+            unsafe { MAP.get().unwrap()(target, at, len, 0) }
+        }
+
+        let get = |name: &CStr| unsafe { (egl.get_proc_address)(name.as_ptr()) };
+        let read: ReadPixels = unsafe { std::mem::transmute(get(c"glReadPixels")) };
+        let (w, h) = (64usize, 36usize);
+        let y: Vec<u8> = (0..w * h).map(|i| (16 + (i * 37) % 220) as u8).collect();
+        let (u, v) = (vec![90u8; w * h / 4], vec![170u8; w * h / 4]);
+        let (matrix, offset) = hestia_media::Colorimetry::Bt709Limited.gpu_conversion_at(8);
+        let planes = Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            width: w as u32,
+            height: h as u32,
+            matrix,
+            offset,
+        };
+        let y10: Vec<u16> = y.iter().map(|&y| u16::from(y) << 8).collect();
+        let uv10 = [450u16 << 6, 600 << 6].repeat(w * h / 4);
+        let (matrix, offset) = hestia_media::Colorimetry::Bt2020Limited.gpu_conversion_at(10);
+        let planes10 = P010Planes {
+            y: &y10,
+            uv: &uv10,
+            width: w as u32,
+            height: h as u32,
+            matrix,
+            offset,
+        };
+        let picture = |ten_bit: bool, fail: bool| {
+            let mut pass = YuvPass::new(&get).unwrap_or_else(|e| panic!("{label}: {e}"));
+            if ten_bit && !pass.draws_ten_bit() {
+                return None;
+            }
+            if fail {
+                MAP.set(pass.gl.glMapBufferRange);
+                pass.gl.glMapBufferRange = Some(refused);
+            }
+            let mut out = vec![0u8; w * h * 4];
+            // The second picture no longer tries to map.
+            for _ in 0..2 {
+                if ten_bit {
+                    pass.draw_p010_sdr(&planes10, Some(1000.0))
+                } else {
+                    pass.draw(&planes)
+                }
+                .unwrap_or_else(|e| panic!("{label}: ten_bit {ten_bit}, failed mapping {fail}: {e}"));
+                out.fill(0);
+                unsafe {
+                    (pass.gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, pass.framebuffer().unwrap());
+                    read(
+                        0,
+                        0,
+                        w as GLsizei,
+                        h as GLsizei,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        out.as_mut_ptr().cast(),
+                    );
+                    (pass.gl.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+                }
+            }
+            assert_eq!(pass.objects.as_ref().unwrap().unpack_failed, fail, "{label}");
+            pass.delete();
+            Some(out)
+        };
+        for ten_bit in [false, true] {
+            let mapped = picture(ten_bit, false);
+            assert!(
+                picture(ten_bit, true) == mapped,
+                "{label}: ten_bit {ten_bit}: same picture"
+            );
+        }
+    }
+
     #[test]
     fn converts_on_mesa_in_every_context_kind() {
         let Some(egl) = egl() else {
@@ -3292,6 +3381,7 @@ mod gl_tests {
                 check_context(&egl, label);
                 check_p010(&egl, label);
                 check_tone_map(&egl, label);
+                check_failed_mapping(&egl, label);
                 check_strided(&egl, label);
                 check_nv12(&egl, context, label);
                 check_p010_images(&egl, context, label);
