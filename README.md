@@ -46,6 +46,18 @@ pre-release. These links always give the newest files:
 
 [Download theme packs](docs/THEME-DOWNLOADS.md)
 
+On Android, open the downloaded APK to install it.
+[Obtainium](https://github.com/ImranR98/Obtainium) can keep it up to date: add
+`https://github.com/Open-Pantheon/hestia` there and set, for this app:
+
+- **Include prereleases**: on
+- **Use release date as version string**: on
+- **Reconcile version string with version detected from OS**: off
+
+From Obtainium 1.7.6 on, the last two are one setting: under **Version source**,
+choose **Version from release date**. Every nightly replaces the one before it
+under the same tag, so Obtainium has to go by the date to notice a new one.
+
 On Linux, choose the download matching `uname -m` (`x86_64` or `aarch64` for ARM64).
 To install the AppImage:
 
