@@ -286,6 +286,17 @@ struct FrameState {
     result: Option<Option<AssembledFrame>>,
 }
 
+impl FrameState {
+    /// Whether the frame header, at the start of the first shard, says so.
+    /// An incomplete frame may lack that shard: then it doesn't count as one.
+    fn is_keyframe(&self) -> bool {
+        self.blocks[0]
+            .as_ref()
+            .and_then(|block| block.shards[0].as_ref())
+            .is_some_and(|shard| shard.get(SHARD_HEADER_LEN + 3) == Some(&2))
+    }
+}
+
 /// Reassembles frames from shards. Pure logic, no I/O. Newer frames may finish
 /// first but are emitted in sequence while the preceding frame can still arrive.
 pub struct FrameAssembler {
@@ -325,6 +336,9 @@ pub enum AssemblerOutput {
     Frame(AssembledFrame),
     /// A frame was lost; the decoder needs an IDR to recover.
     NeedIdr,
+    /// The lost frame reported next was a keyframe; its first packet came
+    /// at this time.
+    KeyframeLost(Instant),
 }
 
 impl FrameAssembler {
@@ -544,17 +558,11 @@ impl FrameAssembler {
 
             // Evidence of a newer frame starts the deadline. A slow sender
             // alone is never treated as packet loss.
-            let future_index = if number == next { 1 } else { 0 };
-            let Some(future) = self.pending.get(future_index..) else {
-                break;
-            };
-            let Some(oldest_arrival) = future.iter().map(|frame| frame.received_at).min() else {
+            let Some(deadline) = self.deadline() else {
                 break;
             };
             let newest = self.pending.last().expect("we have at least one future frame");
-            if newest.number.wrapping_sub(next) <= MAX_FRAME_LOOKAHEAD
-                && now.saturating_duration_since(oldest_arrival) < self.reorder_window
-            {
+            if newest.number.wrapping_sub(next) <= MAX_FRAME_LOOKAHEAD && now < deadline {
                 break;
             }
             let skipped = if number == next {
@@ -569,6 +577,9 @@ impl FrameAssembler {
                     {
                         out.push(AssemblerOutput::FecStatus(block.status()));
                     }
+                }
+                if self.codec != VideoCodec::PyroWave && expired.is_keyframe() {
+                    out.push(AssemblerOutput::KeyframeLost(expired.received_at));
                 }
                 Self::recycle_blocks(&mut expired.blocks, &mut self.shard_pool);
                 1
@@ -585,6 +596,14 @@ impl FrameAssembler {
             self.next_frame = Some(next.wrapping_add(skipped));
             self.mark_lost(skipped, out);
         }
+    }
+
+    /// When the frame everything newer waits for is given up on; `None` while
+    /// nothing newer has arrived.
+    fn deadline(&self) -> Option<Instant> {
+        let next = self.next_frame?;
+        let newer = self.pending.iter().filter(|frame| frame.number != next);
+        Some(newer.map(|frame| frame.received_at).min()? + self.reorder_window)
     }
 
     fn remember_expired(&mut self, number: u32, at: Instant) {
@@ -1470,11 +1489,12 @@ impl DatagramReader {
         &mut self.slots[index]
     }
 
-    fn next(&mut self, expect: IpAddr) -> Datagram {
+    /// Waits for the read timeout at most, and not beyond `deadline`.
+    fn next(&mut self, expect: IpAddr, deadline: Option<Instant>) -> Datagram {
         if self.next >= self.ready {
             self.next = 0;
             self.ready = 0;
-            match self.receive() {
+            match self.receive(deadline) {
                 Ok(0) => return Datagram::Idle,
                 Ok(count) => self.ready = count,
                 Err(e) => return Datagram::Error(e),
@@ -1503,11 +1523,36 @@ impl DatagramReader {
         Datagram::Idle
     }
 
-    /// Datagrams are handed back even when the sender is not the host, so the
-    /// caller's byte counters can ignore them; only errors are unusual.
-    fn receive(&mut self) -> Result<usize, io::Error> {
+    /// Whether a datagram (or an error) is there before `deadline`. The
+    /// socket's own timeout can't tell: it is rounded up to kernel ticks (6 ms
+    /// takes 8 to 14 at 250 Hz) and starts again with every packet.
+    fn readable_before(&self, deadline: Instant) -> bool {
         use std::os::fd::AsRawFd;
 
+        // Never longer than the usual polling interval: the loop has a stop
+        // flag and requests to look at too.
+        let left = deadline.saturating_duration_since(Instant::now()).min(REORDER_WINDOW);
+        let mut fd = libc::pollfd {
+            fd: self.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut timeout = unsafe { std::mem::zeroed::<libc::timespec>() };
+        timeout.tv_nsec = left.subsec_nanos() as _;
+        // An interrupted wait (-1) is an empty turn too.
+        unsafe { libc::ppoll(&mut fd, 1, &timeout, std::ptr::null()) > 0 }
+    }
+
+    /// Datagrams are handed back even when the sender is not the host, so the
+    /// caller's byte counters can ignore them; only errors are unusual.
+    fn receive(&mut self, deadline: Option<Instant>) -> Result<usize, io::Error> {
+        use std::os::fd::AsRawFd;
+
+        let flags = match deadline {
+            Some(deadline) if !self.readable_before(deadline) => return Ok(0),
+            Some(_) => libc::MSG_DONTWAIT,
+            None => 0,
+        };
         // Re-arm the scatter/gather pointers: the kernel writes msg_len and the
         // address length back into the headers, and the buffers themselves are
         // stable because the slots never grow.
@@ -1523,7 +1568,7 @@ impl DatagramReader {
                 self.socket.as_raw_fd(),
                 self.headers.as_mut_ptr(),
                 BATCH_SLOTS as libc::c_uint,
-                0,
+                flags as _,
                 std::ptr::null_mut(),
             )
         };
@@ -1559,7 +1604,8 @@ impl DatagramReader {
         &mut self.slot
     }
 
-    fn next(&mut self, expect: IpAddr) -> Datagram {
+    /// The deadline is only as exact as the read timeout here.
+    fn next(&mut self, expect: IpAddr, _deadline: Option<Instant>) -> Datagram {
         match self.socket.recv_from(&mut self.slot) {
             Ok((0, _)) => Datagram::Idle,
             Ok((len, from)) if from.ip() == expect => Datagram::Packet { slot: 0, len },
@@ -1647,7 +1693,7 @@ fn receive_loop(
             }
         }
         let mut received = None;
-        match reader.next(cfg.remote.ip()) {
+        match reader.next(cfg.remote.ip(), assembler.deadline()) {
             Datagram::Packet { slot, len } => {
                 packet_run += 1;
                 byte_run += len as u64;
@@ -1727,6 +1773,7 @@ fn receive_loop(
         for output in outputs {
             match output {
                 AssemblerOutput::FecStatus(status) => emit(VideoFeedback::FecStatus(status)),
+                AssemblerOutput::KeyframeLost(first_packet) => idr.keyframe_lost(first_packet),
                 AssemblerOutput::NeedIdr => {
                     if let Some(reason) = idr.want(now, IdrReason::Loss) {
                         counters.recovery.request(reason, idr.loss_detected_at, emit);
@@ -1837,10 +1884,12 @@ impl From<KeyframeCause> for IdrReason {
 /// Keyframe requests: one in flight at a time. Losses while waiting don't
 /// ask again (each IDR is large; asking per lost frame floods a lossy link
 /// with keyframes and makes the loss worse); if none arrives within the
-/// retry time, ask once more. A loss right after a usable keyframe waits for
-/// the minimum gap since the last request. Both follow the link's round
-/// trip once it is known ([`IdrRequests::adapt`]). When keyframes don't help
-/// (the decoder fails again right after each one), requests space out, up to
+/// retry time, ask once more, or already after the minimum gap when the
+/// keyframe came but was lost ([`IdrRequests::keyframe_lost`]). A loss
+/// right after a usable keyframe waits for the minimum gap since the last
+/// request. Both follow the link's round trip once it is known
+/// ([`IdrRequests::adapt`]). When keyframes don't help (the decoder fails
+/// again right after each one), requests space out, up to
 /// [`IdrRequests::MAX_GAP`] apart, until the stream runs cleanly again.
 /// A decoder that only fell behind is not failing: its request waits for the
 /// minimum gap at most, and neither adds to that spacing nor cuts it short.
@@ -1849,6 +1898,8 @@ struct IdrRequests {
     /// First assembly loss in this episode, including deferred requests.
     loss_detected_at: Option<Instant>,
     pending_since: Option<Instant>,
+    /// The keyframe that answered the pending request was lost.
+    answer_lost: bool,
     first_request: Option<Instant>,
     last_sent: Option<Instant>,
     /// The last request that wasn't for a backlog: how long ago the decoder
@@ -1872,6 +1923,7 @@ impl Default for IdrRequests {
         Self {
             loss_detected_at: None,
             pending_since: None,
+            answer_lost: false,
             first_request: None,
             last_sent: None,
             last_recovery: None,
@@ -1981,6 +2033,7 @@ impl IdrRequests {
             self.last_recovery = Some(now);
         }
         self.pending_since = Some(now);
+        self.answer_lost = false;
         self.first_request.get_or_insert(now);
         self.last_sent = Some(now);
         self.grew = false;
@@ -1988,11 +2041,19 @@ impl IdrRequests {
         reason
     }
 
+    /// A keyframe was lost whose first packet came at `first_packet`. If that
+    /// was after the pending request, it most likely was the answer. An older
+    /// keyframe says nothing about it: the answer may still be on its way.
+    fn keyframe_lost(&mut self, first_packet: Instant) {
+        self.answer_lost |= self.pending_since.is_some_and(|asked| first_packet > asked);
+    }
+
     /// A request is due: the pending one went unanswered for too long, or
     /// a held-back one's gap has passed.
     fn retry_due(&mut self, now: Instant) -> Option<IdrReason> {
+        let retry = if self.answer_lost { self.min_gap } else { self.retry };
         match (self.pending_since, self.last_sent) {
-            (Some(at), _) if now.duration_since(at) >= self.retry => Some(self.send(now, IdrReason::Retry)),
+            (Some(at), _) if now.duration_since(at) >= retry => Some(self.send(now, IdrReason::Retry)),
             (None, Some(last)) => self
                 .deferred
                 .filter(|&reason| now.duration_since(last) >= self.spacing(reason))
@@ -2640,6 +2701,111 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_keyframe_is_told_apart_from_other_losses() {
+        let expire = |codec, idr, kept: std::ops::Range<usize>| {
+            let mut asm = FrameAssembler::new(PACKET_SIZE as u32, codec);
+            let start = Instant::now();
+            let lost = packetize(9, &h264_frame(4000, idr), PACKET_SIZE, 20, 0, idr);
+            let next = packetize(10, &h264_frame(4000, false), PACKET_SIZE, 20, 8, false);
+            for p in &lost[kept] {
+                assert!(asm.add_at(p, start).is_empty());
+            }
+            let newer = start + Duration::from_millis(16);
+            assert!(asm.add_at(&next[1], newer).is_empty());
+            (start, asm.expire(newer + REORDER_WINDOW))
+        };
+        let (start, out) = expire(VideoCodec::H264, true, 0..2);
+        assert_eq!(out, [AssemblerOutput::KeyframeLost(start), AssemblerOutput::NeedIdr]);
+        // Without the first shard nothing says what the frame was.
+        assert_eq!(expire(VideoCodec::H264, true, 1..3).1, [AssemblerOutput::NeedIdr]);
+        assert_eq!(expire(VideoCodec::H264, false, 0..2).1, [AssemblerOutput::NeedIdr]);
+        assert_eq!(expire(VideoCodec::PyroWave, true, 0..2).1, []);
+    }
+
+    #[test]
+    fn a_lost_keyframe_is_asked_for_again_after_the_minimum_gap() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        idr.adapt(
+            Duration::from_millis(20),
+            Duration::from_millis(2),
+            Duration::from_millis(16),
+        );
+        assert_eq!((idr.retry, idr.min_gap), (ms(200) - t0, ms(100) - t0));
+        // A keyframe already arriving when the request went out isn't its answer.
+        assert_eq!(idr.want(ms(0), IdrReason::Loss), Some(IdrReason::Loss));
+        idr.keyframe_lost(ms(0));
+        assert_eq!(idr.want(ms(20), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(199)), None);
+        assert_eq!(idr.retry_due(ms(200)), Some(IdrReason::Retry));
+        // The answer is lost: the next request keeps the minimum gap.
+        idr.keyframe_lost(ms(230));
+        assert_eq!(idr.want(ms(250), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(299)), None);
+        assert_eq!(idr.retry_due(ms(300)), Some(IdrReason::Retry));
+        // It has its own answer to wait for, for the full time.
+        assert_eq!(idr.want(ms(320), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(499)), None);
+        // Known only after the gap has passed: ask right away.
+        idr.keyframe_lost(ms(330));
+        assert_eq!(idr.want(ms(499), IdrReason::Loss), Some(IdrReason::Retry));
+        assert_eq!(idr.keyframe_arrived(), (Some(t0), Some(t0)), "still the same recovery");
+        // With no request pending there is nothing to shorten.
+        idr.keyframe_lost(ms(520));
+        assert_eq!(idr.retry_due(ms(5000)), None);
+    }
+
+    #[test]
+    fn a_lost_keyframe_keeps_the_spacing_of_decoder_errors() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        assert!(idr.want(ms(0), IdrReason::Decoder).is_some());
+        idr.keyframe_arrived();
+        assert!(idr.want(ms(100), IdrReason::Decoder).is_none());
+        assert!(idr.retry_due(ms(250)).is_some());
+        idr.keyframe_arrived();
+        assert!(idr.want(ms(300), IdrReason::Decoder).is_none());
+        assert!(idr.retry_due(ms(750)).is_some());
+        let gap = idr.gap;
+        assert!(gap > idr.min_gap);
+        idr.keyframe_lost(ms(800));
+        assert_eq!(idr.retry_due(ms(1000)), Some(IdrReason::Retry));
+        assert_eq!(idr.gap, gap);
+    }
+
+    #[test]
+    fn the_deadline_starts_with_the_first_newer_packet() {
+        let mut asm = FrameAssembler::new(PACKET_SIZE as u32, VideoCodec::H264);
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let first = packetize(1, &h264_frame(4000, true), PACKET_SIZE, 20, 0, true);
+        let second = packetize(2, &h264_frame(4000, false), PACKET_SIZE, 20, 8, false);
+        let third = packetize(3, &h264_frame(500, false), PACKET_SIZE, 20, 16, false);
+        assert_eq!(asm.deadline(), None);
+        // Frames in order never set one, however slowly they come.
+        for p in &first {
+            asm.add_at(p, ms(0));
+            assert_eq!(asm.deadline(), None);
+        }
+        asm.add_at(&second[0], ms(16));
+        assert_eq!(asm.deadline(), None);
+        // Later packets don't move it.
+        for (p, at) in third.iter().zip([33, 35]) {
+            assert!(asm.add_at(p, ms(at)).is_empty());
+            assert_eq!(asm.deadline(), Some(ms(33) + REORDER_WINDOW));
+        }
+        assert!(asm.expire(ms(38)).is_empty());
+        assert_eq!(asm.expire(ms(39)), [AssemblerOutput::NeedIdr]);
+        assert_eq!(asm.deadline(), None);
+        // A frame of which nothing has come holds the next one back too.
+        let fifth = packetize(5, &h264_frame(500, false), PACKET_SIZE, 20, 24, false);
+        asm.add_at(&fifth[0], ms(66));
+        assert_eq!(asm.deadline(), Some(ms(66) + REORDER_WINDOW));
+    }
+
+    #[test]
     fn keyframe_timing_follows_the_round_trip() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
@@ -2996,7 +3162,7 @@ mod receive_tests {
         }
         let mut seen = Vec::new();
         for _ in 0..8 {
-            match reader.next("127.0.0.1".parse().unwrap()) {
+            match reader.next("127.0.0.1".parse().unwrap(), None) {
                 Datagram::Packet { slot, len } => {
                     assert_eq!(len, 40);
                     let first = reader.slot(slot)[0];
@@ -3007,5 +3173,141 @@ mod receive_tests {
             }
         }
         assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_deadline_still_lets_packets_and_the_loop_through() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut reader = DatagramReader::new(socket, 256);
+        let now = Instant::now();
+        let deadline = Some(now + Duration::from_secs(60));
+        // Nothing to read: back to the loop long before the deadline.
+        assert!(matches!(reader.next(to.ip(), deadline), Datagram::Idle));
+        assert!(now.elapsed() < Duration::from_millis(500));
+        peer.send_to(&[7; 40], to).unwrap();
+        assert!(matches!(
+            reader.next(to.ip(), deadline),
+            Datagram::Packet { len: 40, .. }
+        ));
+        // A packet that is there is read even when the deadline has passed.
+        peer.send_to(&[7; 41], to).unwrap();
+        assert!(matches!(
+            reader.next(to.ip(), Some(now)),
+            Datagram::Packet { len: 41, .. }
+        ));
+        assert!(matches!(reader.next(to.ip(), Some(now)), Datagram::Idle));
+    }
+
+    struct NullSink;
+
+    impl VideoSink for NullSink {
+        fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+            SubmitResult::Ok
+        }
+    }
+
+    const PACKET_SIZE: usize = 1392;
+
+    /// A running receiver, the host's socket and the address to send to, and
+    /// what the receiver reported when.
+    fn start_receiver() -> (
+        VideoReceiver,
+        UdpSocket,
+        SocketAddr,
+        std::sync::mpsc::Receiver<(Instant, VideoFeedback)>,
+    ) {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let cfg = VideoConfig {
+            report_fec: true,
+            remote: host.local_addr().unwrap(),
+            local: None,
+            ping_payload: None,
+            packet_size: PACKET_SIZE as u32,
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                ten_bit: false,
+                yuv444: false,
+            },
+            hdr10plus: false,
+            hevc_dolby_vision: false,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            decrypt_key: None,
+            round_trip: Arc::default(),
+            show_through_loss: false,
+        };
+        let (events, reported) = std::sync::mpsc::channel();
+        let receiver = VideoReceiver::start_with_events(cfg, Box::new(NullSink), move |event| {
+            let _ = events.send((Instant::now(), event));
+        })
+        .unwrap();
+        let (_, to) = host.recv_from(&mut [0; 64]).unwrap();
+        (receiver, host, to, reported)
+    }
+
+    /// The parts of a frame of `len` bytes, with sequence numbers of its own.
+    fn frame(number: u32, len: usize, idr: bool) -> Vec<Vec<u8>> {
+        packetize(number, &vec![1; len], PACKET_SIZE, 20, number as u16 * 8, idr)
+    }
+
+    #[test]
+    fn a_lost_answer_is_requested_again_before_the_retry_time() {
+        let (receiver, host, to, reported) = start_receiver();
+        let requested = || loop {
+            let (at, event) = reported.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(event, VideoFeedback::NeedIdr { .. }) {
+                return at;
+            }
+        };
+        host.send_to(&frame(1, 4000, false)[0], to).unwrap();
+        host.send_to(&frame(2, 500, false)[0], to).unwrap();
+        let first = requested();
+        // The keyframe comes, but only its first packet makes it.
+        host.send_to(&frame(3, 4000, true)[0], to).unwrap();
+        host.send_to(&frame(4, 500, false)[0], to).unwrap();
+        let waited = requested() - first;
+        assert!(waited < IdrRequests::RETRY * 3 / 4, "{waited:?}");
+        assert!(waited > IdrRequests::MIN_GAP / 2, "{waited:?}");
+        let recovery = &receiver.counters.recovery;
+        assert_eq!(recovery.loss_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(recovery.retries.load(Ordering::Relaxed), 1);
+        receiver.stop();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_loss_is_noticed_at_the_deadline_although_packets_keep_coming() {
+        let (receiver, host, to, reported) = start_receiver();
+        // The best of several rounds: a busy machine only adds time.
+        let noticed = (0..10)
+            .map(|round| {
+                let number = round * 2 + 1;
+                let newer = frame(number + 1, 500, false);
+                host.send_to(&frame(number, 4000, false)[0], to).unwrap();
+                let start = Instant::now();
+                host.send_to(&newer[0], to).unwrap();
+                std::thread::sleep(Duration::from_millis(4));
+                host.send_to(&newer[1], to).unwrap();
+                loop {
+                    let (at, event) = reported.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if matches!(event, VideoFeedback::FecStatus(_)) {
+                        break at - start;
+                    }
+                }
+            })
+            .min()
+            .unwrap();
+        // 4 ms and another whole window without the deadline.
+        assert!(noticed >= REORDER_WINDOW, "{noticed:?}");
+        assert!(noticed < Duration::from_millis(9), "{noticed:?}");
+        receiver.stop();
     }
 }
