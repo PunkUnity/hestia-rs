@@ -115,6 +115,7 @@ pub struct ProbeReport {
     pub ipv6: bool,
     pub first_reply_ms: f64,
     pub packet_size: u32,
+    /// Zero for the adaptive bitrate.
     pub requested_kbps: u32,
     pub samples: [Sample; 3],
     pub receive_clock: ReceiveClock,
@@ -129,7 +130,13 @@ impl ProbeReport {
             self.first_reply_ms,
         )];
         let tested_kbps = self.samples[2].offered_kbps;
-        if self.requested_kbps != tested_kbps {
+        let auto = self.requested_kbps == 0;
+        if auto {
+            lines.push(format!(
+                "Automatic bitrate · tested up to {:.1} Mbps",
+                f64::from(tested_kbps) / 1000.0
+            ));
+        } else if self.requested_kbps != tested_kbps {
             lines.push(format!(
                 "Requested bitrate {:.1} Mbps · test ceiling {:.1} Mbps",
                 f64::from(self.requested_kbps) / 1000.0,
@@ -156,7 +163,7 @@ impl ProbeReport {
             )
         }));
         // A clean run at the capped rate says nothing about the link above it.
-        let capped = self.requested_kbps > tested_kbps;
+        let capped = auto || self.requested_kbps > tested_kbps;
         lines.push(match self.suggested_kbps() {
             Some(kbps) if capped && kbps == tested_kbps * 80 / 100 => format!(
                 "Suggested starting bitrate at least {:.1} Mbps. The test stops at {:.1} Mbps.",
@@ -621,7 +628,7 @@ mod tests {
             receive_span_us: 399_000,
             app_delay_variation_p95_ms: None,
         };
-        let report = ProbeReport {
+        let mut report = ProbeReport {
             ipv6: false,
             first_reply_ms: 1.0,
             packet_size: 1024,
@@ -631,6 +638,14 @@ mod tests {
         };
         let summary = report.summary();
         assert_eq!(summary[1], "Requested bitrate 150.0 Mbps · test ceiling 100.0 Mbps");
+        assert_eq!(
+            summary.last().unwrap(),
+            "Suggested starting bitrate at least 80.0 Mbps. The test stops at 100.0 Mbps."
+        );
+
+        report.requested_kbps = 0; // adaptive
+        let summary = report.summary();
+        assert_eq!(summary[1], "Automatic bitrate · tested up to 100.0 Mbps");
         assert_eq!(
             summary.last().unwrap(),
             "Suggested starting bitrate at least 80.0 Mbps. The test stops at 100.0 Mbps."

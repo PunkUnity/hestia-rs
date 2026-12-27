@@ -106,13 +106,16 @@ impl Controller {
         spawn("hestia-media-bandwidth-test", move || {
             let (settings, _) = core.settings_for_host(&id);
             #[cfg(target_os = "android")]
-            let bitrate = settings.bitrate_for_network(platform::stream_network_metered().unwrap_or(false));
+            let metered = platform::stream_network_metered().unwrap_or(false);
             #[cfg(not(target_os = "android"))]
-            let bitrate = settings.bitrate_kbps;
+            let metered = false;
+            let bitrate = settings.bitrate_for_network(metered);
+            // On Auto the bitrate is zero and doesn't carry the ceiling.
+            let cap = if metered { settings.metered_bitrate_kbps } else { 0 };
             let packet_size = hestia_core::stream::StreamConfig::WAN_PACKET_SIZE;
             // A stream keeps Wi-Fi out of power save; test with the same radio.
             let wifi = platform::hold_bandwidth_test_wifi();
-            let result = core.test_media_route(&id, bitrate, packet_size);
+            let result = core.test_media_route(&id, bitrate, cap, packet_size);
             let wifi_status = wifi.status.clone();
             drop(wifi);
             let result = result.map(|report| {

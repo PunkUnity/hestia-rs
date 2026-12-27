@@ -600,7 +600,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let id = resolve(&client, &host)?.id;
             let bitrate = bitrate.unwrap_or_else(|| client.settings_for_host(&id).0.bitrate_kbps);
-            let result = client.test_media_route(&id, bitrate, packet_size)?;
+            let result = client.test_media_route(&id, bitrate, 0, packet_size)?;
             print!("{}", result.render());
         }
         Command::HostReport { host, output } => {

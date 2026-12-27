@@ -764,6 +764,20 @@ fn prepare_bitrate_kbps(s: &StreamSettings) -> u32 {
     }
 }
 
+/// The rate a bandwidth test measures up to. Zero is the adaptive bitrate; it
+/// stands for the usual rate of the configured mode. `cap_kbps` is the ceiling
+/// for metered networks, zero for none.
+fn probe_rate_kbps(s: &StreamSettings, bitrate_kbps: u32, cap_kbps: u32) -> u32 {
+    use hestia_stream::media_probe::{MAX_RATE_KBPS, MIN_RATE_KBPS};
+
+    let wanted = match bitrate_kbps {
+        0 => StreamSettings::suggested_bitrate_kbps(s.width, s.height, s.fps),
+        kbps => kbps,
+    };
+    let allowed = if cap_kbps == 0 { wanted } else { wanted.min(cap_kbps) };
+    allowed.clamp(MIN_RATE_KBPS, MAX_RATE_KBPS)
+}
+
 /// Facts about this device that go into Hermes' session preparation.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -1611,15 +1625,18 @@ impl HestiaClient {
     }
 
     /// Measure the paired host’s UDP media path without launching an app.
+    /// `bitrate_kbps` is zero for the adaptive bitrate, `cap_kbps` is zero for
+    /// a network without a ceiling.
     pub fn test_media_route(
         &self,
         id: &str,
         bitrate_kbps: u32,
+        cap_kbps: u32,
         packet_size: u32,
     ) -> Result<hestia_stream::media_probe::ProbeReport> {
-        use hestia_stream::media_probe::{self, MAX_RATE_KBPS, MIN_RATE_KBPS};
+        use hestia_stream::media_probe;
 
-        let tested_kbps = bitrate_kbps.clamp(MIN_RATE_KBPS, MAX_RATE_KBPS);
+        let tested_kbps = probe_rate_kbps(&self.settings_for_host(id).0, bitrate_kbps, cap_kbps);
         let (peer, offer) = self
             .with_api(id, |api| api.start_media_probe(tested_kbps, packet_size))?
             .map_err(|e| CoreError::Invalid(format!("could not start bandwidth test: {e}")))?;
@@ -2157,6 +2174,24 @@ mod tests {
         s.bitrate_kbps = 0; // adaptive
         (s.width, s.height, s.fps) = (1920, 1080, 60);
         assert_eq!(prepare_bitrate_kbps(&s), 20_000);
+    }
+
+    #[test]
+    fn the_bandwidth_test_measures_a_real_rate_on_auto() {
+        let s = StreamSettings {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            ..Default::default()
+        };
+        assert_eq!(probe_rate_kbps(&s, 0, 0), 20_000);
+        // Not more on mobile data than the user allows there.
+        assert_eq!(probe_rate_kbps(&s, 0, 2_500), 2_500);
+        assert_eq!(probe_rate_kbps(&s, 0, 50_000), 20_000);
+        // A fixed rate is tested as it is, within the limits of the test.
+        assert_eq!(probe_rate_kbps(&s, 35_000, 0), 35_000);
+        assert_eq!(probe_rate_kbps(&s, 500, 0), 1_000);
+        assert_eq!(probe_rate_kbps(&s, 150_000, 0), 100_000);
     }
     use hestia_stream::{StreamConfig, VideoCodec, VideoFormat};
 
