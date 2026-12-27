@@ -68,13 +68,13 @@ pub fn ten_bit_offer() -> Option<String> {
 /// it decodes. `None` (with the reason logged) when there is no renderer to
 /// take DMA-BUFs, no Vulkan driver, or no Vulkan Video decode.
 pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option<DecoderChoice> {
-    open(colorimetry, output, false)
+    open(colorimetry, output, false, Device::open)
 }
 
 /// Like [`probe`] for `hestia check-decode`: 10-bit is offered whenever the
 /// device decodes it, with no window or HDR screen to show it on.
 pub fn probe_for_check(colorimetry: Colorimetry, output: Arc<GpuOutput>) -> Option<DecoderChoice> {
-    open(colorimetry, Some(output), true)
+    open(colorimetry, Some(output), true, Device::open)
 }
 
 /// The device [`probe`] opens for `window`, by name, and the codecs it decodes
@@ -84,9 +84,19 @@ pub fn ten_bit_device(window: &GpuOutput) -> Result<(String, Vec<VideoCodec>), S
     Ok((format!("Vulkan Video on {}", device.name), device.ten_bit.clone()))
 }
 
-fn open(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>, check: bool) -> Option<DecoderChoice> {
+fn open(
+    colorimetry: Colorimetry,
+    output: Option<Arc<GpuOutput>>,
+    check: bool,
+    device: impl FnOnce(Option<&Path>) -> Result<Device, String>,
+) -> Option<DecoderChoice> {
     let output = output?;
-    match Device::open(output.render_node().as_deref()) {
+    if !output.dmabuf() {
+        // This decoder never copies through CPU memory; the others can.
+        info!("Vulkan Video unavailable: the window's GPU renderer doesn't import DMA-BUFs");
+        return None;
+    }
+    match device(output.render_node().as_deref()) {
         Ok(device) => {
             let formats = device
                 .codecs
@@ -1129,6 +1139,29 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::native_picture::GpuRendererStatus;
+
+    #[test]
+    fn a_window_without_dmabuf_import_leaves_the_stream_to_another_decoder() {
+        let status = Arc::new(GpuRendererStatus::default());
+        let device_asked = || {
+            let mut asked = false;
+            let output = Arc::new(GpuOutput::new(status.clone()));
+            let choice = open(Colorimetry::default(), Some(output), false, |_| {
+                asked = true;
+                Err("no device in this test".into())
+            });
+            assert!(choice.is_none());
+            asked
+        };
+        assert!(!device_asked(), "no GPU renderer, as with the software one");
+        status.ready();
+        assert!(!device_asked(), "a renderer without DMA-BUF import, as on X11 with GLX");
+        status.set_dmabuf(None);
+        assert!(device_asked());
+        status.dmabuf_failed("test".into());
+        assert!(!device_asked(), "an import failed earlier");
+    }
 
     #[test]
     fn nv12_layout_keeps_rows_aligned_and_chroma_after_luma() {
