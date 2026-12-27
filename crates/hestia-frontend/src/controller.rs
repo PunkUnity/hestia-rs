@@ -66,6 +66,12 @@ struct State {
     /// it so the launch thread knows to back out.
     launching: Option<(u64, String)>,
     launch_seq: u64,
+    /// The launch that only waits for its host's answer: it has no stream
+    /// yet, and nothing else to do on this device.
+    asking: Option<u64>,
+    /// Cancelled launches that still wait for their host while another host
+    /// starts an app. Until they end, their own host starts nothing new.
+    overtaken: Vec<(u64, String)>,
     /// Settings → Debug as saved, and the taps on About that unlock it.
     debug: hestia_core::DebugOptions,
     debug_taps: debug::Taps,
@@ -98,6 +104,18 @@ impl State {
         if let Some(info) = self.snapshots.get_mut(host).and_then(|s| s.info.as_mut()) {
             info.current_game = app_id;
         }
+    }
+
+    /// Why a cancelled launch keeps `host` from starting an app, if one does.
+    fn cancel_notice(&self, host: &str) -> Option<&'static str> {
+        let last = self.launching.as_ref().map(|(seq, _)| *seq);
+        if last == Some(self.launch_seq) {
+            return None;
+        }
+        if self.overtaken.iter().any(|(_, h)| h == host) || (last.is_some() && last == self.asking) {
+            return Some("Still cancelling the last start: this host has not answered it yet. Try again later.");
+        }
+        last.map(|_| "Still cancelling the last start. Try again in a moment.")
     }
 }
 
@@ -1089,9 +1107,20 @@ impl Controller {
         }
     }
 
-    /// Reserves the next launch, unless one is in progress.
+    /// Reserves the next launch, unless one is in progress. A cancelled one
+    /// holds the place until it has ended: what it releases on the host then
+    /// must not be the new session. While it only waits for its host's answer,
+    /// that is no reason to keep other hosts from starting.
     fn reserve_launch(&self, host_id: &str) -> Option<u64> {
         let mut st = self.state();
+        if st.overtaken.iter().any(|(_, host)| host == host_id) {
+            return None;
+        }
+        let (current, asking) = (st.launch_seq, st.asking);
+        let waits_elsewhere = st
+            .launching
+            .take_if(|(seq, host)| *seq != current && asking == Some(*seq) && host != host_id);
+        st.overtaken.extend(waits_elsewhere);
         if st.launching.is_some() {
             return None;
         }
@@ -1143,14 +1172,9 @@ impl Controller {
             None => self.reserve_launch(&id),
         };
         let Some(seq) = reserved else {
-            // A cancelled one holds the place until its request has ended:
-            // what it releases on the host then must not be the new session.
-            let cancelled = {
-                let st = self.state();
-                st.launching.as_ref().is_some_and(|(seq, _)| *seq != st.launch_seq)
-            };
-            if cancelled {
-                self.toast("Still cancelling the last start. Try again in a moment.");
+            let notice = self.state().cancel_notice(&id);
+            if let Some(notice) = notice {
+                self.toast(notice);
             }
             return;
         };
@@ -1300,6 +1324,7 @@ impl Controller {
                     {
                         break Err(error);
                     }
+                    c.launch_asks(seq);
                     let launched = core.launch_with_video_within(
                         &id,
                         app_id,
@@ -1310,6 +1335,9 @@ impl Controller {
                             use crate::video_backend::StreamVideo;
                             use hestia_core::CoreError;
 
+                            if !c.launch_works_here(seq) {
+                                return Err(CoreError::Invalid("cancelled".into()));
+                            }
                             // Only pick the running app up again, never start it anew.
                             if resume.is_some() && info.current_game != app_id {
                                 return Err(CoreError::Invalid("the app is no longer running on the host".into()));
@@ -1336,6 +1364,7 @@ impl Controller {
                                 launch.shown_at + hestia_media::benchmark::BUDGET,
                                 |key| core.codec_check(key),
                             );
+                            c.launch_asks(seq);
                             Ok((effective, (decoder, codec_order)))
                         },
                     );
@@ -1378,7 +1407,7 @@ impl Controller {
                             });
                             report::lock(&session_report).field("Stream", "Auto codec benchmark", result);
                         }
-                        if !c.launch_current(seq) {
+                        if !c.launch_works_here(seq) {
                             drop(host);
                             c.launch_cancelled(seq, session_report, "cancelled while starting", &id, launch.resumed);
                             return;
@@ -1478,6 +1507,25 @@ impl Controller {
         state.launch_seq == seq && state.launching.as_ref().is_some_and(|(s, _)| *s == seq)
     }
 
+    /// Launch `seq` only waits for its host from here on.
+    fn launch_asks(&self, seq: u64) {
+        let mut st = self.state();
+        if st.launching.as_ref().is_some_and(|(s, _)| *s == seq) {
+            st.asking = Some(seq);
+        }
+    }
+
+    /// Launch `seq` opens decoders or its stream on this device now, which
+    /// only one launch may do at a time. False if it was cancelled.
+    fn launch_works_here(&self, seq: u64) -> bool {
+        let mut st = self.state();
+        let current = st.launch_seq == seq && st.launching.as_ref().is_some_and(|(s, _)| *s == seq);
+        if current {
+            st.asking = None;
+        }
+        current
+    }
+
     /// Waits for `delay`; false as soon as launch `seq` is cancelled.
     fn launch_waits(&self, seq: u64, delay: Duration) -> bool {
         let until = std::time::Instant::now() + delay;
@@ -1491,17 +1539,23 @@ impl Controller {
         false
     }
 
-    fn finish_launch(&self, seq: u64) {
+    /// Gives up the place of launch `seq`. Returns whether another host's
+    /// launch had overtaken it.
+    fn finish_launch(&self, seq: u64) -> bool {
         let mut st = self.state();
         if st.launching.as_ref().is_some_and(|(s, _)| *s == seq) {
             st.launching = None;
         }
+        let before = st.overtaken.len();
+        st.overtaken.retain(|(s, _)| *s != seq);
+        st.overtaken.len() != before
     }
 
     /// The end of a cancelled launch, once it let go of the host. The app may
     /// have started there before the cancel: the library shows it if so.
     /// A cancelled resume saves no report: the last one stays that of the
-    /// stream that dropped.
+    /// stream that dropped. Nor does an overtaken launch: the last one stays
+    /// that of the newer launch.
     fn launch_cancelled(
         self: &Shared,
         seq: u64,
@@ -1510,9 +1564,11 @@ impl Controller {
         host_id: &str,
         resumed: bool,
     ) {
-        self.finish_launch(seq);
+        let overtaken = self.finish_launch(seq);
         if resumed {
             info!("the stream was not resumed: {outcome}");
+        } else if overtaken {
+            info!("the start before this one has ended: {outcome}");
         } else {
             self.finish_report(report, outcome, Some(host_id.to_owned()));
         }

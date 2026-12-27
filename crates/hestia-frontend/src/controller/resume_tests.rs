@@ -200,9 +200,11 @@ struct HostState {
     running: u32,
     /// The next HTTPS connections closed without an answer.
     https_down: u32,
+    /// HTTPS connections are taken and never answered.
+    silent: bool,
     /// Codes for the next `/resume` requests, before one succeeds.
     refusals: Vec<u32>,
-    /// The next `/resume` requests that get no answer for a while.
+    /// The next `/launch` and `/resume` requests that get no answer for a while.
     stuck: u32,
     /// The host takes the client's microphone.
     takes_microphone: bool,
@@ -315,6 +317,7 @@ impl FakeHost {
             .unwrap();
         let config = Arc::new(config);
         std::thread::spawn(move || {
+            let mut silenced = Vec::new();
             for socket in https.incoming().flatten() {
                 {
                     let mut state = state.lock().unwrap();
@@ -323,16 +326,20 @@ impl FakeHost {
                         state.https_dropped += 1;
                         continue;
                     }
+                    if state.silent {
+                        silenced.push(socket);
+                        continue;
+                    }
                 }
                 let tls = rustls::ServerConnection::new(config.clone()).unwrap();
                 let (state, reports) = (state.clone(), reports.clone());
                 std::thread::spawn(move || {
                     let _ = serve(rustls::StreamOwned::new(tls, socket), |target| {
-                        if target.starts_with("/resume") {
+                        if target.starts_with("/resume") || target.starts_with("/launch") {
                             let mut state = state.lock().unwrap();
                             if state.stuck > 0 {
                                 state.stuck -= 1;
-                                state.requests.push(("resume".into(), 0));
+                                state.requests.push((target[1..7].into(), 0));
                                 drop(state);
                                 std::thread::sleep(Duration::from_secs(10));
                                 return String::new();
@@ -452,15 +459,16 @@ impl App {
             })
             .unwrap();
         store
-            .save_hosts(&[HostRecord {
-                id: "FAKE".into(),
+            // Two hosts for the client, one behind both.
+            .save_hosts(&["FAKE", "OTHER"].map(|id| HostRecord {
+                id: id.into(),
                 name: "fake".into(),
                 address: "127.0.0.1".into(),
                 http_port: host.http,
                 https_port: host.https,
                 server_cert_pem: Some(identity().cert_pem()),
                 ..Default::default()
-            }])
+            }))
             .unwrap();
         store
             .save_settings(&StreamSettings {
@@ -629,6 +637,85 @@ fn a_launch_after_a_cancelled_resume_says_why_it_waits() {
     assert_eq!(app.host.requests(), ["launch", "resume"]);
     app.controller.launch(APP);
     app.wait("the stream", |shown| shown.screen == Screen::Stream);
+}
+
+#[test]
+fn a_cancelled_start_without_an_answer_blocks_only_its_own_host() {
+    let app = App::open();
+    app.host.state().stuck = 1;
+    app.controller.launch(APP);
+    app.until("stuck launch", || app.host.requests() == ["launch"]);
+    app.controller.back_to_apps();
+    app.wait("apps page", |shown| shown.screen == Screen::Apps);
+
+    app.controller.launch(APP);
+    app.wait("toast", |shown| {
+        shown.toasts.iter().any(|t| t.contains("has not answered it yet"))
+    });
+    assert_eq!(app.host.requests(), ["launch"]);
+
+    app.controller.state().current_host = Some("OTHER".into());
+    app.controller.launch(APP);
+    app.wait("the other host's stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["launch", "launch"]);
+    // The first host is still not free, and its late end changes nothing here.
+    assert!(app.controller.reserve_launch("FAKE").is_none());
+    app.until("end of the first launch", || {
+        app.controller.state().overtaken.is_empty()
+    });
+    app.settle();
+    assert_eq!(app.shown().screen, Screen::Stream);
+    assert!(app.reports().is_empty());
+    app.controller.stream_disconnect();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    assert_eq!(app.reports().len(), 1);
+    let seq = app.controller.reserve_launch("FAKE").unwrap();
+    app.controller.finish_launch(seq);
+}
+
+#[test]
+fn a_cancelled_start_on_a_silent_host_leaves_the_others_free() {
+    let app = App::open();
+    app.host.state().silent = true;
+    app.controller.launch(APP);
+    app.until("question to the host", || app.controller.state().asking.is_some());
+    app.controller.back_to_apps();
+    assert!(app.controller.reserve_launch("FAKE").is_none());
+    let seq = app.controller.reserve_launch("OTHER").unwrap();
+    app.until("end of the first launch", || {
+        app.controller.state().overtaken.is_empty()
+    });
+    assert!(app.controller.launch_current(seq));
+    app.controller.finish_launch(seq);
+    assert!(app.host.requests().is_empty());
+}
+
+#[test]
+fn a_cancelled_start_that_connects_its_stream_blocks_every_host() {
+    let app = App::open();
+    let c = &app.controller;
+    let first = c.reserve_launch("FAKE").unwrap();
+    c.launch_asks(first);
+    assert!(c.reserve_launch("OTHER").is_none(), "not cancelled");
+    assert!(c.launch_works_here(first));
+    assert!(c.cancel_launch());
+    assert!(c.reserve_launch("OTHER").is_none());
+    c.finish_launch(first);
+
+    // Cancelled before the answer: it never connects, and its host stays taken.
+    let second = c.reserve_launch("FAKE").unwrap();
+    c.launch_asks(second);
+    assert!(c.cancel_launch());
+    let third = c.reserve_launch("OTHER").unwrap();
+    assert!(!c.launch_works_here(second));
+    assert!(c.launch_current(third));
+    c.launch_asks(third);
+    assert!(c.cancel_launch());
+    assert!(c.reserve_launch("FAKE").is_none());
+    assert!(c.finish_launch(second));
+    let fourth = c.reserve_launch("FAKE").unwrap();
+    assert!(!c.finish_launch(fourth));
+    c.finish_launch(third);
 }
 
 #[test]

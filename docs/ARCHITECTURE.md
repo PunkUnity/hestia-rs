@@ -209,7 +209,9 @@ errors and the host's codes 409 and 503 are tried again after 0.5, 1 and then
 every 2 s, with no new attempt later than 30 s after the drop. The host has
 15 s to answer a resume, not the 120 s of a launch by the user. Back,
 Disconnect, Quit and closing picture-in-picture cancel it; the app can be
-started again once the request in progress has ended. A failure while the
+started again once the request in progress has ended. That holds for every
+cancelled start, but only on the same host: another one can start an app
+while the first request still waits for its answer. A failure while the
 stream itself connects, after the host accepted the resume, is final.
 
 In picture-in-picture the small window stays open meanwhile and shows only the
