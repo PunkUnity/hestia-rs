@@ -538,7 +538,6 @@ The report's video sections, from the network to the screen:
   shown without a constant refresh rate, *not reported (fixed 60.0 Hz)* means
   every one had a constant rate (the latest is shown), and *cannot tell* means
   there was no feedback, or gamescope, which always reports a fixed rate.
-  Pictures on the HDR surface have no feedback and are named separately.
   *Refreshes between new pictures, estimated from timing* leaves out pictures
   without a constant rate, and says so when there were any.
 * **Frame rhythm**: where motion becomes uneven. The host puts a time on each
@@ -568,8 +567,8 @@ The report's video sections, from the network to the screen:
   * **The host's times are not the game's.** Hermes takes them at capture, and
     0.8.1 and older move one within a quarter of a frame of a steady beat onto
     that beat. An even host line doesn't prove that the game was even.
-  * The shown times come from the compositor (Wayland, not for pictures on the
-    HDR surface) or, on Android 13+, from direct video's render callbacks.
+  * The shown times come from the compositor (Wayland) or, on Android 13+,
+    from direct video's render callbacks.
     Without them, or when they only repeat the release times (see *direct
     video* below), the line stops at the decoder and says so. *Cannot tell*
     about the host means its times stand still, run backwards or don't run at

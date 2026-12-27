@@ -1844,17 +1844,10 @@ impl Controller {
                 r.field(
                     "GPU video",
                     "variable refresh (as the compositor reports it)",
-                    glass.variable_refresh_text(gpu.ten_bit.count(TenBitShown::Hdr)),
+                    glass.variable_refresh_text(),
                 );
                 #[cfg(not(target_os = "android"))]
-                let (shown, not_shown) = (
-                    &glass.rhythm,
-                    if gpu.ten_bit.count(TenBitShown::Hdr) > 0 {
-                        "HDR pictures have no compositor feedback"
-                    } else {
-                        "no compositor feedback"
-                    },
-                );
+                let (shown, not_shown) = (&glass.rhythm, "no compositor feedback");
                 // Only direct video gets render times from the system.
                 #[cfg(target_os = "android")]
                 let (shown, not_shown) = (&decode.direct_video.rendered, decode.direct_video.not_shown());

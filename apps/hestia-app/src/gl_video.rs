@@ -316,7 +316,7 @@ impl Renderer {
         if let FrameBuffer::Native(NativePicture::Dmabuf(picture)) = &frame.buffer
             && picture.ten_bit
         {
-            return self.draw_ten_bit_dmabuf(picture);
+            return self.draw_ten_bit_dmabuf(frame, picture);
         }
         let pass = self.pass.as_mut()?;
         match &frame.buffer {
@@ -375,16 +375,19 @@ impl Renderer {
                     matrix,
                     offset,
                 };
-                let generation = self.gpu.active().map(|p| p.generation);
-                if let Some(generation) = generation
-                    && self.hdr.wanted(generation, picture.sdr)
+                if let Some(presentation) = self.gpu.active()
+                    && self.hdr.wanted(presentation.generation, picture.sdr)
                 {
-                    match self.show_hdr(generation, TenBitPicture::Planes(&planes), picture.hdr_metadata, None) {
+                    match self.show_hdr(
+                        &presentation,
+                        frame,
+                        TenBitPicture::Planes(&planes),
+                        picture.hdr_metadata,
+                        None,
+                    ) {
                         // Nothing for the window to show: see `HDR_SHOWN`.
                         Ok(_) => {
-                            if let Some(presentation) = self.gpu.active() {
-                                presentation.gpu.planar_upload.record(started.elapsed());
-                            }
+                            presentation.gpu.planar_upload.record(started.elapsed());
                             return Some(Ok((size, (HDR_SHOWN, false))));
                         }
                         Err(e) => {
@@ -422,13 +425,15 @@ impl Renderer {
     #[cfg(target_os = "linux")]
     fn show_hdr(
         &mut self,
-        generation: u64,
+        presentation: &Arc<Presentation>,
+        frame: &DecodedFrame,
         picture: TenBitPicture<'_>,
         metadata: Option<HdrStaticMetadata>,
         importer: Option<&DmabufImporter>,
     ) -> Result<Option<DmabufReadFence>, String> {
         let ui = self.weak.upgrade().ok_or("the window is gone")?;
         let window = ui.window();
+        let generation = presentation.generation;
         if self.hdr.layer.as_ref().is_none_or(|(g, _)| *g != generation) {
             self.hide_hdr();
             self.hdr.layer = Some((generation, HdrLayer::new(window, metadata)?));
@@ -442,7 +447,18 @@ impl Renderer {
             (size.width, size.height),
             window.scale_factor(),
             scale,
-            || importer.map(DmabufImporter::read_fence),
+            |surface| {
+                if let Some(glass) = &self.glass {
+                    glass.watch_next_commit(
+                        surface,
+                        presentation.clone(),
+                        frame.received_at,
+                        Instant::now(),
+                        frame.host_time,
+                    );
+                }
+                importer.map(DmabufImporter::read_fence)
+            },
         )?;
         let fence = fence.transpose()?;
         if uncover_hdr(&ui) {
@@ -466,18 +482,23 @@ impl Renderer {
     /// pictures laid out like it are read back from then on (others stay
     /// zero-copy) and this one is dropped.
     #[cfg(target_os = "linux")]
-    fn draw_ten_bit_dmabuf(&mut self, picture: &DmabufPicture) -> Option<Drawn> {
+    fn draw_ten_bit_dmabuf(&mut self, frame: &DecodedFrame, picture: &DmabufPicture) -> Option<Drawn> {
         // Out of `self` while its images are in use.
         let Some(importer) = self.dmabuf.take() else {
             return Some(Err(("no DMA-BUF importer".into(), true)));
         };
-        let drawn = self.draw_ten_bit_images(&importer, picture);
+        let drawn = self.draw_ten_bit_images(&importer, frame, picture);
         self.dmabuf = Some(importer);
         drawn
     }
 
     #[cfg(target_os = "linux")]
-    fn draw_ten_bit_images(&mut self, importer: &DmabufImporter, picture: &DmabufPicture) -> Option<Drawn> {
+    fn draw_ten_bit_images(
+        &mut self,
+        importer: &DmabufImporter,
+        frame: &DecodedFrame,
+        picture: &DmabufPicture,
+    ) -> Option<Drawn> {
         let size = (picture.width, picture.height);
         let imported = match importer.import(picture) {
             Ok(imported) => imported,
@@ -496,12 +517,12 @@ impl Renderer {
             matrix,
             offset,
         };
-        let generation = self.gpu.active().map(|p| p.generation);
-        if let Some(generation) = generation
-            && self.hdr.wanted(generation, picture.sdr)
+        if let Some(presentation) = self.gpu.active()
+            && self.hdr.wanted(presentation.generation, picture.sdr)
         {
             match self.show_hdr(
-                generation,
+                &presentation,
+                frame,
                 TenBitPicture::Images(&images),
                 picture.hdr_metadata,
                 Some(importer),
@@ -739,7 +760,7 @@ impl Renderer {
     fn after_rendering(&mut self) {
         let drawn = self.drawn.take();
         if let (Some(glass), Some((stream, received_at, drawn_at, host_time))) = (&mut self.glass, drawn) {
-            glass.watch_next_commit(stream, received_at, drawn_at, host_time);
+            glass.watch_next_commit(&glass.surface, stream, received_at, drawn_at, host_time);
             glass.dispatch();
         }
     }

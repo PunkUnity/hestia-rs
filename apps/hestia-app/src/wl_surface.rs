@@ -11,7 +11,8 @@
 //!
 //! The frame is Slint's: the GL renderer draws into the window's surface and
 //! the buffer swap commits it. A feedback requested after the scene is
-//! drawn (`AfterRendering`) rides that commit. winit owns the Wayland
+//! drawn (`AfterRendering`) rides that commit; one for a picture on the HDR
+//! layer rides that surface's own swap. winit owns the Wayland
 //! connection and reads its socket; this attaches to the same display with
 //! a queue of its own, which the renderer dispatches every frame.
 //!
@@ -55,7 +56,7 @@ pub(crate) struct WindowSurface {
     _connection: Connection,
     queue: EventQueue<State>,
     handle: QueueHandle<State>,
-    surface: WlSurface,
+    pub(crate) surface: WlSurface,
     state: State,
     /// The surface's tearing hint object, once one was asked for.
     tearing: Option<WpTearingControlV1>,
@@ -193,10 +194,12 @@ impl WindowSurface {
         info!("tearing {}", if allowed { "allowed" } else { "off" });
     }
 
-    /// Ask when the window's next commit, which carries the picture drawn at
-    /// `drawn_at`, reaches the screen (nothing without presentation times).
+    /// Ask when the next commit of `surface` (the window's or the HDR
+    /// layer's), which carries the picture drawn at `drawn_at`, reaches the
+    /// screen (nothing without presentation times).
     pub(crate) fn watch_next_commit(
-        &mut self,
+        &self,
+        surface: &WlSurface,
         stream: Arc<Presentation>,
         received_at: Instant,
         drawn_at: Instant,
@@ -204,7 +207,7 @@ impl WindowSurface {
     ) {
         if let Some(presentation) = &self.state.presentation {
             presentation.feedback(
-                &self.surface,
+                surface,
                 &self.handle,
                 Watched {
                     stream,
@@ -606,7 +609,13 @@ mod tests {
             if let (true, Some(index)) = (window.frame_done && sent < 120, free) {
                 let drawn_at = Instant::now();
                 surface.frame(&handle, ());
-                glass.watch_next_commit(stream.clone(), drawn_at - Duration::from_millis(5), drawn_at, None);
+                glass.watch_next_commit(
+                    &glass.surface,
+                    stream.clone(),
+                    drawn_at - Duration::from_millis(5),
+                    drawn_at,
+                    None,
+                );
                 surface.attach(Some(&buffers[index]), 0, 0);
                 surface.damage_buffer(0, 0, width as i32, height as i32);
                 surface.commit();

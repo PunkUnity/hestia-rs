@@ -371,7 +371,7 @@ impl HdrLayer {
 
     /// Shows a picture across the window (`physical` pixels, `scale` per
     /// logical pixel), placed as `video_scale` says; the swap commits it.
-    /// `after_draw` as in [`TenBitSurface::show`].
+    /// `after_draw` as in [`TenBitSurface::show`], with the layer's surface.
     pub(crate) fn show<R>(
         &mut self,
         picture: TenBitPicture<'_>,
@@ -379,12 +379,14 @@ impl HdrLayer {
         physical: (u32, u32),
         scale: f32,
         video_scale: VideoScale,
-        after_draw: impl FnOnce() -> R,
+        after_draw: impl FnOnce(&WlSurface) -> R,
     ) -> Result<R, String> {
         self.fit(physical, scale)?;
         // Committed with the picture's buffer by the swap.
         self.follow_metadata(metadata);
-        let after = self.gl.show(picture, physical, video_scale, after_draw)?;
+        let after = self
+            .gl
+            .show(picture, physical, video_scale, || after_draw(&self.surface))?;
         self.shown = Some((physical, video_scale));
         // Nothing is expected here; keeps the queue from growing.
         let _ = self.queue.dispatch_pending(&mut self.state);

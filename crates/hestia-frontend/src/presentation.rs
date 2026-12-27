@@ -244,9 +244,8 @@ impl GlassStats {
     }
 
     /// For the report: whether the compositor reported variable refresh.
-    /// `hdr_pictures` were shown on the HDR layer, which gets no feedback.
     #[cfg(any(not(target_os = "android"), test))]
-    pub(crate) fn variable_refresh_text(&self, hdr_pictures: u64) -> String {
+    pub(crate) fn variable_refresh_text(&self) -> String {
         let presented = self.presented.load(Ordering::Relaxed);
         let refresh_ns = self.refresh_ns.load(Ordering::Relaxed);
         // The window may still be recording a picture while the report is
@@ -255,22 +254,14 @@ impl GlassStats {
             .variable_refresh
             .load(Ordering::Relaxed)
             .max(u64::from(refresh_ns == 0));
-        let text = if presented == 0 {
-            if hdr_pictures > 0 {
-                return "cannot tell (HDR pictures have no compositor feedback)".to_owned();
-            }
-            return "cannot tell (no compositor feedback)".to_owned();
+        if presented == 0 {
+            "cannot tell (no compositor feedback)".to_owned()
         } else if variable > 0 {
             format!("reported for {variable} of {presented} pictures")
         } else if self.always_fixed_refresh.load(Ordering::Relaxed) {
             "cannot tell (gamescope always reports a fixed refresh)".to_owned()
         } else {
             format!("not reported (fixed {:.1} Hz)", 1e9 / refresh_ns as f64)
-        };
-        if hdr_pictures > 0 {
-            format!("{text}; cannot tell for {hdr_pictures} HDR pictures (no compositor feedback)")
-        } else {
-            text
         }
     }
 
@@ -759,13 +750,13 @@ mod tests {
             ),
         ] {
             let glass = glass_with_refreshes(refreshes);
-            assert_eq!(glass.variable_refresh_text(0), expected);
+            assert_eq!(glass.variable_refresh_text(), expected);
             assert_eq!(glass.estimated_refreshes_text().as_deref(), estimated);
         }
         // Discarded frames were never shown, so they say nothing.
         let glass = GlassStats::default();
         glass.record_discarded();
-        assert_eq!(glass.variable_refresh_text(0), "cannot tell (no compositor feedback)");
+        assert_eq!(glass.variable_refresh_text(), "cannot tell (no compositor feedback)");
     }
 
     #[test]
@@ -773,20 +764,8 @@ mod tests {
         let glass = glass_with_refreshes(&[16_666_667; 3]);
         glass.always_fixed_refresh.store(true, Ordering::Relaxed);
         assert_eq!(
-            glass.variable_refresh_text(0),
+            glass.variable_refresh_text(),
             "cannot tell (gamescope always reports a fixed refresh)"
-        );
-    }
-
-    #[test]
-    fn variable_refresh_is_not_guessed_for_hdr_pictures() {
-        assert_eq!(
-            GlassStats::default().variable_refresh_text(300),
-            "cannot tell (HDR pictures have no compositor feedback)"
-        );
-        assert_eq!(
-            glass_with_refreshes(&[0, 0, 16_666_667]).variable_refresh_text(300),
-            "reported for 2 of 3 pictures; cannot tell for 300 HDR pictures (no compositor feedback)"
         );
     }
 
