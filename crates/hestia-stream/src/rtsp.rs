@@ -678,11 +678,12 @@ fn select_video(
 }
 
 fn accelerated_video_encryption() -> bool {
-    // RustCrypto's bundled AES and GHASH versions enable hardware detection by
-    // default on x86. The current ARM builds use the portable backend.
+    // ring looks for the same CPU instructions before it uses them.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     return std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("pclmulqdq");
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     false
 }
 

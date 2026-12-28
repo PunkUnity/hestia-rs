@@ -8,45 +8,39 @@
 use aes::Aes128;
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use aes_gcm::Aes128Gcm;
-use aes_gcm::aead::AeadInPlace;
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, Tag, UnboundKey};
 
 pub const GCM_TAG_LEN: usize = 16;
 
 /// Encrypts `plaintext`, returning `(ciphertext, tag)`. `iv` must be 12 bytes.
 pub fn gcm_encrypt(key: &[u8; 16], iv: &[u8; 12], plaintext: &[u8]) -> (Vec<u8>, [u8; GCM_TAG_LEN]) {
-    let cipher = Aes128Gcm::new(GenericArray::from_slice(key));
     let mut buf = plaintext.to_vec();
-    let tag = cipher
-        .encrypt_in_place_detached(GenericArray::from_slice(iv), b"", &mut buf)
+    let tag = gcm_session(key)
+        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(*iv), Aad::empty(), &mut buf)
         .expect("AES-GCM encryption of an in-memory buffer cannot fail");
     let mut tag_bytes = [0u8; GCM_TAG_LEN];
-    tag_bytes.copy_from_slice(&tag);
+    tag_bytes.copy_from_slice(tag.as_ref());
     (buf, tag_bytes)
 }
 
 /// A keyed cipher, so the AES key schedule is paid once per stream instead of
-/// once per packet.
-pub type GcmSession = Aes128Gcm;
+/// once per packet. ring picks the CPU's AES instructions at run time, on ARM
+/// as well as on x86.
+pub type GcmSession = LessSafeKey;
 
 pub fn gcm_session(key: &[u8; 16]) -> GcmSession {
-    Aes128Gcm::new(GenericArray::from_slice(key))
+    LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key).expect("the key has AES-128's length"))
 }
 
 /// Decrypts `ciphertext` in place. On `None` the tag did not match and the
 /// buffer holds unusable bytes, so the caller must not read it again.
 pub fn gcm_decrypt_in_place(cipher: &GcmSession, iv: &[u8; 12], ciphertext: &mut [u8], tag: &[u8]) -> Option<()> {
-    if tag.len() != GCM_TAG_LEN {
-        return None;
-    }
+    let tag = Tag::try_from(tag).ok()?;
+    let nonce = Nonce::assume_unique_for_key(*iv);
     cipher
-        .decrypt_in_place_detached(
-            GenericArray::from_slice(iv),
-            b"",
-            ciphertext,
-            GenericArray::from_slice(tag),
-        )
+        .open_in_place_separate_tag(nonce, Aad::empty(), tag, ciphertext, 0..)
         .ok()
+        .map(|_| ())
 }
 
 /// Decrypts and authenticates; `None` if the tag doesn't match.
@@ -123,6 +117,29 @@ mod tests {
         let mut bad = tag;
         bad[0] ^= 1;
         assert!(gcm_decrypt(&[0; 16], &[0; 12], &ct, &bad).is_none());
+        assert!(gcm_decrypt(&[0; 16], &[0; 12], &ct, &tag[..15]).is_none());
+    }
+
+    #[test]
+    fn gcm_known_answer_for_several_blocks() {
+        // NIST GCM test case 3.
+        let bytes = |hex: &str| hex::decode(hex).unwrap();
+        let key: [u8; 16] = bytes("feffe9928665731c6d6a8f9467308308").try_into().unwrap();
+        let iv: [u8; 12] = bytes("cafebabefacedbaddecaf888").try_into().unwrap();
+        let plain = bytes(concat!(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72",
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+        ));
+        let (ct, tag) = gcm_encrypt(&key, &iv, &plain);
+        assert_eq!(
+            hex::encode(&ct),
+            concat!(
+                "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e",
+                "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985"
+            )
+        );
+        assert_eq!(hex::encode(&tag), "4d5c2af327cd64a62cf35abd2ba6fab4");
+        assert_eq!(gcm_decrypt(&key, &iv, &ct, &tag).unwrap(), plain);
     }
 
     #[test]
