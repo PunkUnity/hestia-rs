@@ -937,36 +937,88 @@ fn a_host_that_moves_during_the_check_is_asked_again() {
     app.wait("answer about the running app", |shown| shown.running_app == Some(0));
 }
 
+/// A host on this PC gets no microphone without a variable. The other tests
+/// must not see it, so `test` runs again in a process of its own: true there.
+fn in_microphone_process(test: &str) -> bool {
+    const VARIABLE: &str = "HESTIA_SAME_PC_INPUT";
+    if std::env::var_os(VARIABLE).is_some_and(|v| v == "1") {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("controller::resume_tests::{test}"), "--nocapture"])
+        .env(VARIABLE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+fn app_with_microphone() -> App {
+    let app = App::open();
+    let core = app.controller.core().unwrap();
+    core.set_settings(StreamSettings {
+        microphone: true,
+        media_encryption: hestia_core::MediaEncryptionPolicy::Require,
+        ..core.settings()
+    })
+    .unwrap();
+    app.host.state().takes_microphone = true;
+    app
+}
+
+#[test]
+fn the_microphone_is_closed_while_the_app_is_off_the_screen() {
+    if !in_microphone_process("the_microphone_is_closed_while_the_app_is_off_the_screen") {
+        return;
+    }
+    let app = app_with_microphone();
+    let stream_with_microphone = |on| {
+        app.wait("stream", |shown| {
+            shown.screen == Screen::Stream && shown.microphone == Some(on)
+        });
+    };
+    app.controller.launch(APP);
+    stream_with_microphone(true);
+    assert!(app.host.heard());
+
+    // The microphone here sends once each time it opens.
+    app.controller.app_visible(false);
+    assert!(!app.host.heard());
+    app.controller.app_visible(true);
+    assert!(app.host.heard(), "opened again");
+    app.controller.app_visible(true);
+    assert!(!app.host.heard(), "was open already");
+
+    // A stream that resumes off the screen waits too.
+    app.controller.app_visible(false);
+    app.host.drop_stream();
+    app.wait_reconnecting();
+    stream_with_microphone(true);
+    assert!(!app.host.heard());
+    app.controller.app_visible(true);
+    assert!(app.host.heard());
+
+    // Muted, it stays closed.
+    app.controller.toggle_microphone();
+    stream_with_microphone(false);
+    app.controller.app_visible(false);
+    app.controller.app_visible(true);
+    assert!(!app.host.heard());
+    stream_with_microphone(false);
+}
+
 #[test]
 fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
-    // A host on this PC gets no microphone without this variable. The other
-    // tests must not see it, so the streams run in a process of their own.
-    const VARIABLE: &str = "HESTIA_SAME_PC_INPUT";
-    const TEST: &str = "controller::resume_tests::a_muted_microphone_stays_muted_when_the_stream_resumes";
-    if std::env::var_os(VARIABLE).is_none_or(|v| v != "1") {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(VARIABLE, "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && text.contains("1 passed"),
-            "{text}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !in_microphone_process("a_muted_microphone_stays_muted_when_the_stream_resumes") {
         return;
     }
     for muted in [true, false] {
-        let app = App::open();
-        let core = app.controller.core().unwrap();
-        core.set_settings(StreamSettings {
-            microphone: true,
-            media_encryption: hestia_core::MediaEncryptionPolicy::Require,
-            ..core.settings()
-        })
-        .unwrap();
-        app.host.state().takes_microphone = true;
+        let app = app_with_microphone();
         let stream_with_microphone = |on| {
             app.wait("stream", |shown| {
                 shown.screen == Screen::Stream && shown.microphone == Some(on)

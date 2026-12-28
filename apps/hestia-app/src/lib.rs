@@ -94,6 +94,8 @@ fn run_window(
     let controller = Controller::new(Arc::new(slint_ui::SlintUi::new(&ui)), gpu_window);
     slint_ui::wire(&ui, &controller);
     #[cfg(target_os = "android")]
+    CONTROLLER.set(Arc::downgrade(&controller));
+    #[cfg(target_os = "android")]
     let _pip = android_pip::install(app, &ui, &controller);
     #[cfg(not(target_os = "android"))]
     desktop_input::connect(&controller);
@@ -114,9 +116,18 @@ fn run_window(
     result
 }
 
+// For Android's news that the app left the screen or is back. Each activity
+// has a thread of its own, and a new one can start before the last has stopped.
+#[cfg(target_os = "android")]
+thread_local! {
+    static CONTROLLER: std::cell::RefCell<std::sync::Weak<Controller>> = const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: slint::android::AndroidApp) {
+    use slint::android::android_activity::{MainEvent, PollEvent};
+
     // logcat as before; the capture keeps lines for stream reports.
     let logcat = android_logger::AndroidLogger::new(
         android_logger::Config::default()
@@ -139,7 +150,18 @@ fn android_main(app: slint::android::AndroidApp) {
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/hestia-rs"));
-    if let Err(e) = slint::android::init(app.clone()) {
+    let listener = |event: &PollEvent<'_>| {
+        let visible = match event {
+            PollEvent::Main(MainEvent::Start) => true,
+            PollEvent::Main(MainEvent::Stop) => false,
+            _ => return,
+        };
+        let controller = CONTROLLER.with_borrow(std::sync::Weak::upgrade);
+        if let Some(controller) = controller {
+            controller.app_visible(visible);
+        }
+    };
+    if let Err(e) = slint::android::init_with_event_listener(app.clone(), listener) {
         log::error!("failed to initialise Slint on Android: {e}");
         return;
     }

@@ -159,10 +159,12 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   always encrypted, and works with hosts that offer it: in Hermes, turn on
   "Stream the client's microphone" (up to 0.8.1 it reaches independent
   sessions only). Hestia says so when the host does not take it. The
-  stream's menu mutes it, which closes the device. Android asks for the microphone permission when you save the
-  setting, needs Android 10 or later to encode it, and removes the device's own
-  sound from it. On Linux the system's default input is used; wear
-  headphones, or the host hears its own game through your speakers.
+  stream's menu mutes it, which closes the device. On Android it is also closed
+  while Hestia is off the screen, but stays on in a picture-in-picture window.
+  Android asks for the microphone permission when you save the setting, needs
+  Android 10 or later to encode it, and removes the device's own sound from it.
+  On Linux the system's default input is used; wear headphones, or the host
+  hears its own game through your speakers.
 
 ### Input
 

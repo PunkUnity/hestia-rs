@@ -1,7 +1,9 @@
 //! This device's microphone during a stream: open while the stream runs,
-//! unless the stream's menu mutes it. Muted, the device itself is closed.
+//! unless the stream's menu mutes it or the app is off the screen. Then the
+//! device itself is closed.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use hestia_core::stream::MicrophoneSender;
 #[cfg(not(test))]
@@ -23,16 +25,21 @@ pub(super) struct StreamMicrophone {
     /// None where the host does not take it.
     sender: Option<Arc<MicrophoneSender>>,
     open: Option<Microphone>,
+    /// Closed while the app is off the screen; it opens again with the app.
+    waiting: bool,
 }
 
 impl StreamMicrophone {
     pub(super) fn new(sender: Option<Arc<MicrophoneSender>>) -> Self {
-        Self { sender, open: None }
+        Self {
+            sender,
+            ..Self::default()
+        }
     }
 
     /// For the stream's menu: None hides the entry.
     pub(super) fn state(&self) -> Option<bool> {
-        self.sender.as_ref().map(|_| self.open.is_some())
+        self.sender.as_ref().map(|_| self.open.is_some() || self.waiting)
     }
 }
 
@@ -62,6 +69,35 @@ impl Controller {
         }
     }
 
+    /// The app left the screen, or is back on it. Nobody can see or mute the
+    /// microphone meanwhile, so it is closed. A picture-in-picture window is
+    /// on the screen.
+    pub fn app_visible(self: &Shared, visible: bool) {
+        let (generation, open) = {
+            let mut guard = self.active_stream();
+            self.hidden.store(!visible, Ordering::Relaxed);
+            let Some(active) = guard.as_mut() else { return };
+            let microphone = &mut active.microphone;
+            if visible {
+                // Cleared as it opens: until then the stream has it on.
+                if !microphone.waiting {
+                    return;
+                }
+                (active.generation, None)
+            } else {
+                let Some(open) = microphone.open.take() else { return };
+                microphone.waiting = true;
+                (active.generation, Some(open))
+            }
+        };
+        if let Some(open) = open {
+            log::info!("microphone: closed while the app is off the screen");
+            spawn("hestia-microphone-stop", move || drop(open));
+        } else {
+            self.open_microphone(generation);
+        }
+    }
+
     /// Opens the microphone for the stream if its host takes it.
     pub(super) fn open_microphone(self: &Shared, generation: u64) {
         {
@@ -72,9 +108,14 @@ impl Controller {
             };
             if let Some(sender) = active.microphone.sender.clone() {
                 let c = self.clone();
-                match Microphone::start(sender, move |e| c.microphone_failed(generation, &e)) {
-                    Ok(microphone) => active.microphone.open = Some(microphone),
-                    Err(e) => log::warn!("microphone: {e}"),
+                if self.hidden.load(Ordering::Relaxed) {
+                    active.microphone.waiting = true;
+                } else {
+                    active.microphone.waiting = false;
+                    match Microphone::start(sender, move |e| c.microphone_failed(generation, &e)) {
+                        Ok(microphone) => active.microphone.open = Some(microphone),
+                        Err(e) => log::warn!("microphone: {e}"),
+                    }
                 }
             }
         }
@@ -88,6 +129,7 @@ impl Controller {
                 return;
             };
             active.microphone.open = None;
+            active.microphone.waiting = false;
         }
         self.toast(format!("The microphone is off: {error}"));
         self.show_microphone(generation);

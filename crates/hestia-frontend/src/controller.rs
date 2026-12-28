@@ -189,6 +189,8 @@ pub struct Controller {
     state: Mutex<State>,
     artwork_workers: artwork::Workers,
     stream: Mutex<Option<streaming::ActiveStream>>,
+    /// The app is off the screen (Android). Changes under the stream's lock.
+    hidden: AtomicBool,
     stream_generation: AtomicU64,
     /// Each worker holds its sender until it has finished writing its report.
     #[cfg(not(target_os = "android"))]
@@ -236,6 +238,7 @@ impl Controller {
             state: Mutex::new(State::default()),
             artwork_workers: artwork::Workers::default(),
             stream: Mutex::new(None),
+            hidden: AtomicBool::new(false),
             stream_generation: AtomicU64::new(0),
             #[cfg(not(target_os = "android"))]
             reports_pending: Mutex::default(),
