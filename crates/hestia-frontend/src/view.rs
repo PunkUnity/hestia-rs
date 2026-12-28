@@ -468,6 +468,22 @@ mod mode_tests {
     }
 
     #[test]
+    fn another_screen_keeps_what_the_form_was_edited_to() {
+        let laptop = Some((1920, 1200, 60));
+        let mut edited = StreamSettings::default();
+        (edited.width, edited.height, edited.fps, edited.bitrate_kbps) = (1920, 1200, 60, 33_000);
+        edited.microphone = true;
+        let form = settings_form_with(&edited, laptop, true);
+        let read = settings_from_form(&form, &StreamSettings::default());
+        let form = settings_form_with(&read, Some((3840, 2160, 165)), true);
+        assert_eq!(settings_from_form(&form, &StreamSettings::default()), edited);
+        assert_eq!(form.preset_hint, "This display: 3840 × 2160 at 165 Hz");
+        assert_eq!(form.resolution_options[form.resolution as usize], "1920 × 1200");
+        assert!(form.resolution_options.iter().any(|o| o == "3840 × 2160 (native)"));
+        assert!(form.fps_options.iter().any(|o| o == "165 fps"));
+    }
+
+    #[test]
     fn the_settings_form_round_trips() {
         let native = Some((2400, 1080, 120));
         let mut s = StreamSettings::default();

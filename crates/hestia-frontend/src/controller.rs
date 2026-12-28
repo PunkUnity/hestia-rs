@@ -365,6 +365,17 @@ impl Controller {
             ui.set_gamepad_shortcut_labels(GamepadAction::ALL.map(|action| shortcuts.gamepad.label(action)));
             view::load_settings_into(ui, &settings, platform::native_display());
             self.push_profiles();
+            // The screen may have changed since the last look.
+            let c = self.clone();
+            spawn("hestia-display", move || {
+                if platform::refresh_native_display() {
+                    c.ui(move |ui| {
+                        // Keeps what was edited in the meantime.
+                        let edited = view::read_settings_from(ui, &core.settings());
+                        view::load_settings_into(ui, &edited, platform::native_display());
+                    });
+                }
+            });
         }
     }
 

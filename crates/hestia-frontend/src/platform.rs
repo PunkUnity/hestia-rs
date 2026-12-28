@@ -44,6 +44,7 @@ pub use crate::gamepad::apply_deadzones;
 pub(crate) use android::hdr_display_peak_nits;
 #[cfg(target_os = "android")]
 pub(crate) use android::{microphone_allowed, request_microphone};
+pub(crate) use display::refresh_native_display;
 pub use display::{device_summary, hold_bandwidth_test_wifi, native_display, set_direct_video, set_stream_mode};
 pub(crate) use display::{display_hint_source, minimal_processing_support, set_direct_video_scale, system_build};
 #[cfg(target_os = "android")]

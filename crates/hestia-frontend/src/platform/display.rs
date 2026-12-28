@@ -3,14 +3,18 @@
 #[cfg(target_os = "android")]
 use super::android::{with_activity, with_helper};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct DisplayHint {
     mode: (u32, u32, u32),
     source: &'static str,
 }
 
+/// [`DisplayHint::source`] of a mode the compositor says the screen is in.
+const COMPOSITOR: &str = "Compositor's current mode";
+
 /// This device's display as `(width, height, refresh)`, landscape, for the
-/// streaming presets. Looked up once; `None` when it can't be told.
+/// streaming presets. As of the start or the last
+/// [`refresh_native_display`]; `None` when it can't be told.
 pub fn native_display() -> Option<(u32, u32, u32)> {
     native_display_hint().map(|hint| hint.mode)
 }
@@ -19,17 +23,59 @@ pub(crate) fn display_hint_source() -> &'static str {
     native_display_hint().map_or("Window dimensions or defaults, assumed 60 Hz", |hint| hint.source)
 }
 
+/// Looks again, for a screen plugged in or set to another mode since. True
+/// if that changed [`native_display`]. Asks the compositor: not for the UI
+/// thread.
+pub(crate) fn refresh_native_display() -> bool {
+    NATIVE.refresh(detect_display)
+}
+
 fn native_display_hint() -> Option<DisplayHint> {
-    static NATIVE: std::sync::OnceLock<Option<DisplayHint>> = std::sync::OnceLock::new();
-    *NATIVE.get_or_init(|| {
-        let found = detect_display().map(|mut hint| {
-            let (w, h, hz) = hint.mode;
-            hint.mode = (w.max(h), w.min(h), hz);
-            hint
-        });
-        log::info!("native display: {found:?}");
-        found
-    })
+    NATIVE.get(detect_display)
+}
+
+static NATIVE: NativeDisplay = NativeDisplay(std::sync::Mutex::new(None));
+
+/// The display found last; `None` before the first look.
+struct NativeDisplay(std::sync::Mutex<Option<Option<DisplayHint>>>);
+
+impl NativeDisplay {
+    fn get(&self, detect: impl FnOnce() -> Option<DisplayHint>) -> Option<DisplayHint> {
+        let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        *known.get_or_insert_with(|| {
+            let found = detect().map(landscape);
+            log::info!("native display: {found:?}");
+            found
+        })
+    }
+
+    fn refresh(&self, detect: impl FnOnce() -> Option<DisplayHint>) -> bool {
+        // Without the lock: the UI thread reads the last answer meanwhile.
+        // No screen at all is a moment between two.
+        let Some(found) = detect().map(landscape) else {
+            return false;
+        };
+        let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        // A compositor too busy to answer leaves the EDID's rate, which is
+        // no news about a screen of that size.
+        let guess = |old: &DisplayHint| {
+            old.source == COMPOSITOR
+                && found.source != COMPOSITOR
+                && (old.mode.0, old.mode.1) == (found.mode.0, found.mode.1)
+        };
+        if *known == Some(Some(found)) || known.flatten().as_ref().is_some_and(guess) {
+            return false;
+        }
+        log::info!("native display is now {found:?}");
+        *known = Some(Some(found));
+        true
+    }
+}
+
+fn landscape(mut hint: DisplayHint) -> DisplayHint {
+    let (w, h, hz) = hint.mode;
+    hint.mode = (w.max(h), w.min(h), hz);
+    hint
 }
 
 /// The largest connected screen's native size, at the refresh rate the
@@ -59,7 +105,7 @@ fn with_current_refresh(
 ) -> Option<DisplayHint> {
     let current = |w, h, hz| DisplayHint {
         mode: (w, h, hz),
-        source: "Compositor's current mode",
+        source: COMPOSITOR,
     };
     let known = || outputs.iter().filter(|o| o.refresh > 0);
     let Some((hint, connector)) = drm else {
@@ -468,6 +514,26 @@ mod tests {
 
     fn mode(drm: Option<(DisplayHint, String)>, outputs: &[OutputMode]) -> Option<(u32, u32, u32)> {
         with_current_refresh(drm, outputs).map(|hint| hint.mode)
+    }
+
+    #[test]
+    fn another_screen_is_found_on_the_next_look() {
+        let from = |source, mode| Some(DisplayHint { mode, source });
+        let hint = |w, h, hz| from(COMPOSITOR, (w, h, hz));
+        let display = NativeDisplay(std::sync::Mutex::new(None));
+        let known = || display.get(|| panic!("looked already")).map(|h| h.mode);
+        assert_eq!(display.get(|| hint(1920, 1080, 60)), hint(1920, 1080, 60));
+        assert!(!display.refresh(|| hint(1920, 1080, 60)));
+        assert!(display.refresh(|| hint(2160, 3840, 144)));
+        assert_eq!(known(), Some((3840, 2160, 144)));
+        // Between two screens there may be none.
+        assert!(!display.refresh(|| None));
+        // Or a compositor that doesn't answer in time.
+        assert!(!display.refresh(|| from(ASSUMED, (3840, 2160, 60))));
+        assert_eq!(known(), Some((3840, 2160, 144)));
+        assert!(display.refresh(|| from(ASSUMED, (1920, 1080, 60))));
+        assert!(display.refresh(|| hint(1920, 1080, 120)));
+        assert_eq!(known(), Some((1920, 1080, 120)));
     }
 
     #[test]
