@@ -1,9 +1,10 @@
-//! This device's microphone during a stream: open while the stream runs,
+//! This device's microphone during a stream: open while the stream is shown,
 //! unless the stream's menu mutes it or the app is off the screen. Then the
 //! device itself is closed.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use hestia_core::stream::MicrophoneSender;
 #[cfg(not(test))]
@@ -19,6 +20,7 @@ pub(super) const NOT_ALLOWED: &str =
     "Android does not let Hestia use the microphone. Allow it in the app's permissions.";
 pub(super) const NOT_TAKEN: &str =
     "This host does not take the microphone. In Hermes, turn on \"Stream the client's microphone\".";
+pub(super) const IS_ON: &str = "The host can hear your microphone. The stream's menu mutes it.";
 
 #[derive(Default)]
 pub(super) struct StreamMicrophone {
@@ -27,6 +29,8 @@ pub(super) struct StreamMicrophone {
     open: Option<Microphone>,
     /// Closed while the app is off the screen; it opens again with the app.
     waiting: bool,
+    /// The user knows that it is on in this stream.
+    told: bool,
 }
 
 impl StreamMicrophone {
@@ -58,6 +62,7 @@ impl Controller {
         let (generation, open) = {
             let mut guard = self.active_stream();
             let Some(active) = guard.as_mut() else { return };
+            active.microphone.told = true;
             (active.generation, active.microphone.open.take())
         };
         if let Some(open) = open {
@@ -112,7 +117,9 @@ impl Controller {
                     active.microphone.waiting = true;
                 } else {
                     active.microphone.waiting = false;
-                    match Microphone::start(sender, move |e| c.microphone_failed(generation, &e)) {
+                    let heard = move || c.microphone_heard(generation);
+                    let c = self.clone();
+                    match Microphone::start(sender, heard, move |e| c.microphone_failed(generation, &e)) {
                         Ok(microphone) => active.microphone.open = Some(microphone),
                         Err(e) => log::warn!("microphone: {e}"),
                     }
@@ -120,6 +127,20 @@ impl Controller {
             }
         }
         self.show_microphone(generation);
+    }
+
+    /// The first sound is on its way to the host: says so once in a stream.
+    fn microphone_heard(self: &Shared, generation: u64) {
+        {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut().filter(|a| a.generation == generation) else {
+                return;
+            };
+            if active.microphone.open.is_none() || std::mem::replace(&mut active.microphone.told, true) {
+                return;
+            }
+        }
+        self.toast_for(IS_ON, Duration::from_secs(4));
     }
 
     fn microphone_failed(self: &Shared, generation: u64, error: &str) {

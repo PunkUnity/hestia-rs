@@ -1348,12 +1348,7 @@ impl Controller {
             self.end_stream(Some(generation), Some(reason), false);
             return Ok(());
         }
-        if launch.microphone_off {
-            // Never opened, not even for a moment: the menu can turn it on.
-            self.show_microphone(generation);
-        } else {
-            self.open_microphone(generation);
-        }
+        self.show_microphone(generation);
         let pad = launched.settings.onscreen_controller;
         platform::set_controller_rumble(launched.settings.controller_rumble);
         platform::set_device_motion(launched.settings.device_motion);
@@ -1442,6 +1437,11 @@ impl Controller {
                 self.finish_launch(launch.seq);
                 ui.set_session_busy(false);
                 ui.set_screen(Screen::Stream);
+                // Only now: the launch page has no menu to mute it. Before
+                // `revealed`, or a drop could take it for muted.
+                if !launch.microphone_off {
+                    self.open_microphone(generation);
+                }
                 revealed.store(true, Ordering::Relaxed);
                 platform::set_gamepads_streaming(true);
                 let stream_notice = launch
