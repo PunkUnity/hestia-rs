@@ -1056,9 +1056,12 @@ impl Controller {
             report::lock(&session_report).field("Launch", "HDR10 game tone mapping", "off");
         }
         // Hermes gives its own reason when it prepares an SDR stream.
-        let host_says_why = launched.prepared.as_ref().is_some_and(|p| !p.virtual_display.hdr);
         let hdr = Arc::new(Mutex::new(HdrStatus {
-            requested: if host_says_why { VideoRange::Sdr } else { requested },
+            requested: if launched.host_streams_sdr() {
+                VideoRange::Sdr
+            } else {
+                requested
+            },
             ..Default::default()
         }));
         if cfg!(target_os = "android") && launched.request.hdr {

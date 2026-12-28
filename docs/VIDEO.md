@@ -255,6 +255,10 @@ A host whose own screen isn't in HDR mode sends SDR in the 10-bit stream and
 says so. That video is drawn in the window with the stream's own colours, with
 no HDR surface or tone map, and a notice says the host is sending SDR.
 
+Hermes can say before the stream starts that it will be SDR, for example for an
+app on a private desktop. Hestia then asks for 8-bit video, which costs less to
+copy and decode, and shows Hermes's reason. This also applies on Android.
+
 The statistics overlay says which of these a 10-bit stream gets: `HDR` (handed to
 the compositor as HDR), `HDR shown as SDR` or `10-bit SDR`. The stream report
 counts the pictures of each and notes when it changes. The overlay says nothing

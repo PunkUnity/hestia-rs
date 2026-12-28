@@ -638,9 +638,15 @@ impl LaunchedSession {
         });
     }
 
+    /// Hermes said while preparing the session that this stream is SDR, even
+    /// if HDR was asked for. Other and older hosts never say so.
+    pub fn host_streams_sdr(&self) -> bool {
+        self.prepared.as_ref().is_some_and(|p| !p.virtual_display.hdr)
+    }
+
     /// Parameters for [`hestia_stream::StreamSession`] matching this launch.
     /// `decoder_formats` are the formats the chosen decoder handles; they are
-    /// ordered by requested dynamic range, then by the user's codec preference.
+    /// ordered by the dynamic range to expect, then by the user's codec preference.
     pub fn stream_config(&self, decoder_formats: &[hestia_stream::VideoFormat]) -> Result<hestia_stream::StreamConfig> {
         use hestia_stream::{SessionUrl, StreamConfig, VideoCodec, is_private_address};
 
@@ -673,7 +679,14 @@ impl LaunchedSession {
                 _ => self.request.hdr || !f.ten_bit,
             })
             .collect();
-        video_formats.sort_by_key(|f| (!f.ten_bit, preferred.is_some_and(|codec| f.codec != codec)));
+        // Ten bits cost more to copy and decode, and an SDR stream gains little.
+        let ten_bit_first = !self.host_streams_sdr();
+        video_formats.sort_by_key(|f| {
+            (
+                f.ten_bit != ten_bit_first,
+                preferred.is_some_and(|codec| f.codec != codec),
+            )
+        });
         if video_formats.is_empty() {
             return Err(CoreError::Invalid("the decoder supports no usable video format".into()));
         }
@@ -2341,6 +2354,39 @@ mod tests {
             let config = launched.stream_config(&[av1, H264, HEVC, HEVC10]).unwrap();
             assert_eq!(config.video_formats, [HEVC10, av1, H264, HEVC]);
         }
+    }
+
+    #[test]
+    fn an_hdr_launch_the_host_streams_in_sdr_offers_eight_bit_first() {
+        let av1 = VideoFormat {
+            codec: VideoCodec::Av1,
+            ..HEVC
+        };
+        let av1_10 = VideoFormat { ten_bit: true, ..av1 };
+        let offered = |codec, hdr, formats: &[VideoFormat]| {
+            let mut launched = session("", codec);
+            launched.request.hdr = true;
+            launched.prepared = Some(SessionPrepareResponse {
+                virtual_display: hestia_api::PreparedDisplay {
+                    hdr,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            launched.stream_config(formats).unwrap().video_formats
+        };
+        let formats = [HEVC10, HEVC, av1_10, av1, H264];
+        assert_eq!(
+            offered(CodecPreference::Auto, false, &formats),
+            [HEVC, av1, H264, HEVC10, av1_10]
+        );
+        assert_eq!(
+            offered(CodecPreference::Av1, false, &formats),
+            [av1, HEVC, H264, av1_10, HEVC10]
+        );
+        // The host streams HDR after all, or the decoder has nothing else.
+        assert_eq!(offered(CodecPreference::Auto, true, &formats)[0], HEVC10);
+        assert_eq!(offered(CodecPreference::Auto, false, &[HEVC10]), [HEVC10]);
     }
 
     #[test]
