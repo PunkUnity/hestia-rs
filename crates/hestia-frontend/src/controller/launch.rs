@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use hestia_core::nvhttp::{NvHttpError, ServerInfo};
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
-use hestia_core::{CoreError, StreamSettings, VideoRange};
+use hestia_core::{CodecPreference, CoreError, StreamSettings, VideoRange};
 use hestia_media::{AudioFormat, AudioSink, VideoFormat};
 
 const MINIMUM_DISPLAY: Duration = Duration::from_secs(2);
-pub(super) const HDR_FALLBACK_NOTICE: &str = "The host and decoder have no compatible HDR codec. Streaming in SDR.";
 
 #[derive(Clone, Copy)]
 pub(super) struct Launch {
@@ -19,7 +18,10 @@ pub(super) struct Launch {
     pub shown_at: Instant,
     /// Resumed with mouse capture on, as it was before the drop.
     pub mouse_capture: bool,
-    pub hdr_fallback: bool,
+    /// The codec chosen in Settings; HDR on Android replaces PyroWave.
+    pub codec: CodecPreference,
+    /// Why the stream is SDR although HDR is on, for the user.
+    pub hdr_fallback: Option<&'static str>,
     /// Started by itself after a drop; such a stream is not resumed again.
     pub resumed: bool,
     /// Resumed with the microphone off, as it was before the drop.
@@ -93,9 +95,11 @@ pub(super) enum LaunchStatus {
 
 impl Launch {
     pub fn apply_hdr_limit(&mut self, settings: &mut StreamSettings, formats: &[VideoFormat], host: &ServerInfo) {
-        self.hdr_fallback = settings.video_range.is_hdr()
-            && !hestia_core::stream::sdp::can_negotiate_hdr(formats, host.codec_mode_support, host.pyrowave_hdr10);
-        if self.hdr_fallback {
+        self.hdr_fallback = None;
+        if settings.video_range.is_hdr()
+            && !hestia_core::stream::sdp::can_negotiate_hdr(formats, host.codec_mode_support, host.pyrowave_hdr10)
+        {
+            self.hdr_fallback = Some(no_hdr_screen().unwrap_or_else(|| no_hdr_codec(settings, formats, host)));
             settings.video_range = VideoRange::Sdr;
         }
     }
@@ -116,6 +120,54 @@ impl Launch {
             // already records its handoffs for CPU, native GPU and direct video.
             LaunchStatus::Wait(time_left.min(Duration::from_millis(16)))
         }
+    }
+}
+
+/// Why no screen of this device can show HDR now, if none can.
+#[cfg(target_os = "linux")]
+fn no_hdr_screen() -> Option<&'static str> {
+    use hestia_media::wayland_colour::{ColourManagement, HdrOutput};
+
+    let colour = ColourManagement::query();
+    HdrOutput::current()
+        .shows(colour.as_ref().map_err(String::as_str))
+        .err()?;
+    Some(if colour.is_ok_and(|c| c.takes_hdr_video()) {
+        "No screen of this device is in HDR mode. Turn on HDR in its display settings. Streaming in SDR."
+    } else {
+        "This desktop can't show HDR from apps. KDE Plasma 6 and recent GNOME can, on Wayland. Streaming in SDR."
+    })
+}
+
+#[cfg(target_os = "android")]
+fn no_hdr_screen() -> Option<&'static str> {
+    (!crate::platform::display_supports_hdr10()).then_some(
+        "This screen doesn't show HDR10 in its current mode. On a TV, check its HDR settings. Streaming in SDR.",
+    )
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn no_hdr_screen() -> Option<&'static str> {
+    None
+}
+
+/// Why the host and this device have no HDR format in common.
+fn no_hdr_codec(settings: &StreamSettings, formats: &[VideoFormat], host: &ServerInfo) -> &'static str {
+    use hestia_core::nvhttp::codecs::{SCM_AV1_MAIN10, SCM_HEVC_MAIN10};
+
+    if formats.iter().any(|f| f.ten_bit) || host.codec_mode_support & (SCM_HEVC_MAIN10 | SCM_AV1_MAIN10) == 0 {
+        "The host has no HDR codec that this device can play. Streaming in SDR."
+    } else if cfg!(target_os = "android") {
+        "This device can't decode the host's HDR video at this resolution and frame rate. Try lower ones. \
+         Streaming in SDR."
+    } else if settings.hardware_decoding
+        && settings.gpu_video
+        && !settings.vulkan_decode
+        && settings.codec != CodecPreference::PyroWave
+    {
+        "Hestia found no HDR decoder on this device. Vulkan Video decoding in Settings may help. Streaming in SDR."
+    } else {
+        "Hestia found no HDR decoder on this device. Streaming in SDR."
     }
 }
 
@@ -153,7 +205,8 @@ mod tests {
             seq: 1,
             shown_at: start,
             mouse_capture: false,
-            hdr_fallback: false,
+            codec: CodecPreference::Auto,
+            hdr_fallback: None,
             resumed: false,
             microphone_off: false,
         };
@@ -182,7 +235,8 @@ mod tests {
             seq: 1,
             shown_at: now,
             mouse_capture: false,
-            hdr_fallback: false,
+            codec: CodecPreference::Auto,
+            hdr_fallback: None,
             resumed: false,
             microphone_off: false,
         };
@@ -251,7 +305,8 @@ mod tests {
             seq: 1,
             shown_at: Instant::now(),
             mouse_capture: false,
-            hdr_fallback: false,
+            codec: CodecPreference::Auto,
+            hdr_fallback: None,
             resumed: false,
             microphone_off: false,
         };
@@ -263,15 +318,26 @@ mod tests {
 
         launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_HEVC_MAIN10));
         assert_eq!(settings.video_range, VideoRange::Hdr);
-        assert!(!launch.hdr_fallback);
+        assert!(launch.hdr_fallback.is_none());
 
         launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_AV1_MAIN10));
         assert_eq!(settings.video_range, VideoRange::Sdr);
-        assert!(launch.hdr_fallback);
+        assert!(launch.hdr_fallback.is_some());
 
         launch.apply_hdr_limit(&mut settings, &[SDR], &host(SCM_HEVC_MAIN10));
         assert_eq!(settings.video_range, VideoRange::Sdr);
-        assert!(!launch.hdr_fallback);
+        assert!(launch.hdr_fallback.is_none());
+
+        let why = |settings: &_, formats: &[_], modes| no_hdr_codec(settings, formats, &host(modes));
+        assert!(why(&settings, &[SDR], 0).starts_with("The host has no HDR codec"));
+        assert!(why(&settings, &[hdr], SCM_AV1_MAIN10).starts_with("The host has no HDR codec"));
+        #[cfg(not(target_os = "android"))]
+        {
+            let hint = "Vulkan Video decoding in Settings";
+            assert!(why(&settings, &[SDR], SCM_HEVC_MAIN10).contains(hint));
+            settings.vulkan_decode = true;
+            assert!(!why(&settings, &[SDR], SCM_HEVC_MAIN10).contains(hint));
+        }
 
         // PyroWave in 10 bits takes the host's own word for it.
         let pyrowave = |ten_bit| VideoFormat {

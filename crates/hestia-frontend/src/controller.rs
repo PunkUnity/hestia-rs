@@ -1197,7 +1197,8 @@ impl Controller {
                 seq,
                 shown_at: std::time::Instant::now(),
                 mouse_capture: resume.as_ref().is_some_and(|r| r.mouse_capture),
-                hdr_fallback: false,
+                codec: Default::default(),
+                hdr_fallback: None,
                 resumed: resume.is_some(),
                 microphone_off: resume.as_ref().is_some_and(|r| r.microphone_off),
             };
@@ -1239,6 +1240,7 @@ impl Controller {
                 let (mut settings, profile) = core.settings_for_host(&id);
                 // Apply this build's supported choices to imported profiles as well.
                 settings.codec = view::client_codec(settings.codec);
+                launch.codec = settings.codec;
                 #[cfg(target_os = "android")]
                 let configured = settings.clone();
                 #[cfg(target_os = "android")]
@@ -1348,12 +1350,8 @@ impl Controller {
                             let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info)
                                 .map_err(CoreError::Invalid)?;
                             launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
-                            if launch.hdr_fallback {
-                                report::lock(&session_report).field(
-                                    "Launch",
-                                    "HDR fallback",
-                                    launch::HDR_FALLBACK_NOTICE,
-                                );
+                            if let Some(why) = launch.hdr_fallback {
+                                report::lock(&session_report).field("Launch", "HDR fallback", why);
                             }
                             if !c.launch_current(seq) {
                                 return Err(CoreError::Invalid("cancelled".into()));

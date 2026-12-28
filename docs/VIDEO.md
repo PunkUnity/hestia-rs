@@ -141,8 +141,8 @@ HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia offers
   BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
   Display → Enable HDR; GNOME: Settings → Displays → HDR).
 
-Otherwise the stream is SDR and a short notice says 10-bit wasn't
-negotiated; the log and the stream report's "HDR on this client" section
+Otherwise the stream is SDR and a short notice says why;
+the log and the stream report's "HDR on this client" section
 say which piece was missing ("VA-API HDR10 offer"). **Check HDR
 compatibility** on a host's tools page asks the same questions without a
 stream: the screens and their modes, the 10-bit decoders under this host's

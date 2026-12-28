@@ -173,6 +173,23 @@ pub(crate) fn hdr_display_luminance() -> String {
     luminance
 }
 
+/// Whether the display shows HDR10 in its current mode; true when unknown.
+pub(crate) fn display_supports_hdr10() -> bool {
+    let mut supported = true;
+    let _ = with_helper(|env, activity, helper| {
+        supported = env
+            .call_static_method(
+                helper,
+                "displaySupportsHdr10",
+                "(Landroid/app/Activity;)Z",
+                &[jni::objects::JValue::Object(activity)],
+            )?
+            .z()?;
+        Ok(())
+    });
+    supported
+}
+
 /// SDR candidates in Auto order, checked for the requested size and frame rate.
 pub fn video_decoders(width: u32, height: u32, fps: u32) -> Result<VideoDecoders, String> {
     stream_video_decoders(width, height, fps, false).map(|(decoders, _, _)| decoders)

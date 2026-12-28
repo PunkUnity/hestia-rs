@@ -109,6 +109,8 @@ struct HdrStatus {
     hdr10plus_negotiated: bool,
     host_hdr: Option<bool>,
     dynamic_metadata: bool,
+    /// How the last 10-bit picture was shown.
+    shown: Option<TenBitShown>,
 }
 
 impl HdrStatus {
@@ -118,7 +120,12 @@ impl HdrStatus {
         }
         match (self.ten_bit, self.host_hdr) {
             (Some(false), _) => Some("The host and device could not negotiate a 10-bit codec. Streaming in SDR."),
-            (_, Some(false)) => Some("The host is sending SDR for this session."),
+            (_, Some(false)) => {
+                Some("The host's display is in SDR, so this stream is SDR. For HDR, check the host's display settings.")
+            }
+            (_, Some(true)) if self.shown == Some(TenBitShown::ToneMapped) => {
+                Some("The host sends HDR, but it is shown as SDR here. Check that this screen is in HDR mode.")
+            }
             (_, Some(true)) if self.dynamic_metadata => Some("Receiving HDR10+ video and dynamic metadata."),
             (_, Some(true)) if self.requested == VideoRange::Hdr10Plus && self.hdr10plus_negotiated => {
                 Some("Receiving HDR10. Waiting for HDR10+ metadata.")
@@ -773,6 +780,7 @@ impl Listener {
             let message = format!("picture on this client: {shown}");
             info!("{message}");
             report::lock(&self.report).event(message);
+            self.update_hdr(|status| status.shown = now);
         }
     }
 
@@ -1047,8 +1055,10 @@ impl Controller {
         } else if launched.request.hdr && standard_hdr {
             report::lock(&session_report).field("Launch", "HDR10 game tone mapping", "off");
         }
+        // Hermes gives its own reason when it prepares an SDR stream.
+        let host_says_why = launched.prepared.as_ref().is_some_and(|p| !p.virtual_display.hdr);
         let hdr = Arc::new(Mutex::new(HdrStatus {
-            requested,
+            requested: if host_says_why { VideoRange::Sdr } else { requested },
             ..Default::default()
         }));
         if cfg!(target_os = "android") && launched.request.hdr {
@@ -1206,7 +1216,7 @@ impl Controller {
         });
         let codec = format!("{:?}", details.video_format.codec);
         let codec_notice = codec_notice(
-            launched.settings.codec,
+            launch.codec,
             details.video_format.codec,
             &formats,
             &format!("{size} at {} fps", launched.request.fps),
@@ -1429,11 +1439,9 @@ impl Controller {
                 ui.set_screen(Screen::Stream);
                 revealed.store(true, Ordering::Relaxed);
                 platform::set_gamepads_streaming(true);
-                let stream_notice = if launch.hdr_fallback {
-                    Some(super::launch::HDR_FALLBACK_NOTICE)
-                } else {
-                    hdr.lock().unwrap_or_else(|p| p.into_inner()).notice()
-                };
+                let stream_notice = launch
+                    .hdr_fallback
+                    .or_else(|| hdr.lock().unwrap_or_else(|p| p.into_inner()).notice());
                 // The host's notices (why HDR is 8-bit, for one) first, then the
                 // stream's own, in one toast that stays a little longer.
                 let mut lines = Vec::new();
@@ -2810,13 +2818,16 @@ fn codec_notice(
     let wanted = match chosen {
         CodecPreference::Hevc => VideoCodec::Hevc,
         CodecPreference::Av1 => VideoCodec::Av1,
-        CodecPreference::Auto | CodecPreference::H264 | CodecPreference::PyroWave => return None,
+        CodecPreference::PyroWave => VideoCodec::PyroWave,
+        CodecPreference::Auto | CodecPreference::H264 => return None,
     };
     if used == wanted {
         return None;
     }
     let (wanted_name, used_name) = (label(wanted), label(used));
-    let why = if formats.iter().any(|f| f.codec == wanted) {
+    let why = if wanted == VideoCodec::PyroWave {
+        "PyroWave has no HDR on this device".to_owned()
+    } else if formats.iter().any(|f| f.codec == wanted) {
         format!("The host doesn't offer {wanted_name} for this stream")
     } else {
         format!("This device has no {wanted_name} decoder for {mode}")
@@ -2864,6 +2875,10 @@ mod tests {
         assert_eq!(
             notice(CodecPreference::Hevc, VideoCodec::H264, &both, "VA-API (hardware)").as_deref(),
             Some("The host doesn't offer HEVC for this stream. Streaming in H.264.")
+        );
+        assert_eq!(
+            notice(CodecPreference::PyroWave, VideoCodec::Hevc, &both, "MediaCodec").as_deref(),
+            Some("PyroWave has no HDR on this device. Streaming in HEVC.")
         );
         for chosen in [CodecPreference::Auto, CodecPreference::H264, CodecPreference::Hevc] {
             assert_eq!(notice(chosen, VideoCodec::Hevc, &both, "VA-API (hardware)"), None);
@@ -2946,9 +2961,12 @@ mod tests {
         };
         assert_eq!(status.notice(), None);
         status.host_hdr = Some(false);
-        assert_eq!(status.notice(), Some("The host is sending SDR for this session."));
+        assert!(status.notice().unwrap().starts_with("The host's display is in SDR"));
         status.host_hdr = Some(true);
         assert_eq!(status.notice(), Some("Receiving HDR10 video."));
+        status.shown = Some(TenBitShown::ToneMapped);
+        assert!(status.notice().unwrap().contains("shown as SDR"));
+        status.shown = Some(TenBitShown::Hdr);
         status.requested = VideoRange::Hdr10Plus;
         assert_eq!(
             status.notice(),
