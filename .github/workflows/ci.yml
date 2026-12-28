@@ -254,8 +254,10 @@ jobs:
         if: "!matrix.skia-from-source"
         run: scripts/build-pyrowave.sh ${{ matrix.abi }} android-libs
 
+      # Only the cdylib: Cargo skips LTO for a library that also builds as an
+      # rlib, as the manifest lists for the desktop binary.
       - name: Build native library
-        run: cargo ndk -t ${{ matrix.abi }} --platform 26 build --release -p hestia-app --lib
+        run: cargo ndk -t ${{ matrix.abi }} --platform 26 rustc --release -p hestia-app --lib --crate-type cdylib
 
       # The .so must not depend on symbols nothing will provide at runtime
       # (dlopen fails with "cannot locate symbol" on the device otherwise).
