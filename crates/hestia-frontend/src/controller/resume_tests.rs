@@ -631,7 +631,7 @@ fn a_dropped_stream_resumes_once() {
     assert!(reports[0].contains("ended: lost the connection to the host"));
     assert!(!reports[0].contains("started again after"));
     assert!(reports[1].contains("started again after"));
-    assert!(reports[1].contains("report of the dropped stream"));
+    assert!(reports[1].contains("report of the stream before"));
 }
 
 #[test]
@@ -741,6 +741,8 @@ fn a_resume_finds_the_host_at_its_other_address() {
         mouse_capture: false,
         dropped_at: Instant::now(),
         microphone_off: false,
+        hdr: false,
+        codec: None,
         reason: "lost".into(),
         report: None,
     };
@@ -861,6 +863,8 @@ fn nothing_is_asked_of_the_host_too_long_after_the_drop() {
         mouse_capture: false,
         dropped_at: Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
         microphone_off: false,
+        hdr: false,
+        codec: None,
         reason: "lost".into(),
         report: None,
     };
@@ -1167,12 +1171,13 @@ fn a_stream_with_a_preset_follows_the_screen() {
     assert!(app.reports().iter().any(|report| report.contains(why)));
 
     // A mode the user picked stays. So does a stream whose end would close the
-    // app, run the host's commands, or do nobody knows what.
+    // app, run the host's commands, move its windows, or do nobody knows what.
     let mut streams = 5;
     for (what, on_disconnect) in [
         (hestia_core::Preset::Custom, "keeps_app"),
         (hestia_core::Preset::Quality, "ends_app"),
         (hestia_core::Preset::Quality, "runs_commands"),
+        (hestia_core::Preset::Quality, "disturbs_app"),
         (hestia_core::Preset::Quality, ""),
     ] {
         app.controller.stream_disconnect();

@@ -30,6 +30,9 @@ pub(crate) struct StreamVideo {
 pub(crate) enum CodecOrder {
     /// Measured before an earlier stream, under the same conditions.
     Kept(CodecCheck),
+    /// The codec of the stream that starts again. The user waits for that one,
+    /// and a new screen is no reason to measure first.
+    Running(VideoCodec),
     Measuring {
         benchmark: Benchmark,
         key: String,
@@ -53,6 +56,10 @@ impl CodecOrder {
                 });
                 let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(check.measured_at);
                 format!("stored, from {}: {}", hestia_core::report::utc(at), check.summary)
+            }
+            Self::Running(codec) => {
+                formats.sort_by_key(|f| f.codec != codec);
+                format!("not measured, {codec:?} as before the restart")
             }
             Self::Measuring {
                 benchmark,
@@ -86,14 +93,15 @@ fn covers(check: &CodecCheck, formats: &[VideoFormat]) -> bool {
 
 impl StreamVideo {
     /// The order for the Auto codec: the one `kept` has for the same
-    /// conditions, else a benchmark started now. `None` when there is nothing
-    /// to choose.
+    /// conditions, else the codec that was `running` until now, else a
+    /// benchmark started now. `None` when there is nothing to choose.
     pub(crate) fn codec_order(
         &self,
         settings: &StreamSettings,
         window: Arc<GpuWindow>,
         host_modes: Option<u32>,
         deadline: std::time::Instant,
+        running: Option<VideoCodec>,
         kept: impl FnOnce(&str) -> Option<CodecCheck>,
     ) -> Option<CodecOrder> {
         use hestia_core::nvhttp::codecs::{SCM_MASK_AV1, SCM_MASK_HEVC};
@@ -125,6 +133,9 @@ impl StreamVideo {
         let key = self.codec_order_key(settings, &formats, live, &driver);
         if let Some(check) = kept(&key).filter(|check| covers(check, &formats)) {
             return Some(CodecOrder::Kept(check));
+        }
+        if let Some(codec) = running.filter(|codec| formats.iter().any(|f| f.codec == *codec)) {
+            return Some(CodecOrder::Running(codec));
         }
         let settings = settings.clone();
         let benchmark = Benchmark::start(
@@ -451,7 +462,14 @@ mod tests {
         let host = SCM_MASK_HEVC;
         // The deadline has passed, so nothing is ever measured here.
         let order = |settings: &StreamSettings, host, kept: &dyn Fn(&str) -> Option<CodecCheck>| {
-            video.codec_order(settings, Arc::default(), Some(host), std::time::Instant::now(), kept)
+            video.codec_order(
+                settings,
+                Arc::default(),
+                Some(host),
+                std::time::Instant::now(),
+                None,
+                kept,
+            )
         };
         let key_of = |settings: &StreamSettings, host| {
             let key = std::cell::RefCell::new(String::new());
@@ -510,6 +528,22 @@ mod tests {
         ] {
             assert!(order(&settings, host, &|_| Some(check(codecs))).is_none(), "{codecs:?}");
         }
+        // A stream that starts again keeps its codec instead of measuring,
+        // unless there is a measurement, or it can't be used any more.
+        let running = |codec, kept: Option<CodecCheck>| {
+            let now = std::time::Instant::now();
+            video.codec_order(&settings, Arc::default(), Some(host), now, Some(codec), |_| kept)
+        };
+        let mut offered = formats;
+        let order_now = running(VideoCodec::H264, None).unwrap();
+        order_now.apply(&mut offered, |_, _, _| panic!("nothing was measured"));
+        assert_eq!(
+            offered,
+            [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1].map(format)
+        );
+        let stored = running(VideoCodec::Hevc, Some(check(&["H264", "Hevc"])));
+        assert!(matches!(stored, Some(CodecOrder::Kept(_))));
+        assert!(running(VideoCodec::Av1, None).is_none(), "the host lacks it");
         let forced = StreamSettings {
             codec: CodecPreference::Hevc,
             ..settings

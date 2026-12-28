@@ -24,6 +24,12 @@ pub fn native_display() -> Option<(u32, u32, u32)> {
     native_display_hint().map(|hint| hint.mode)
 }
 
+/// Whether the refresh rate of [`native_display`] is the screen's own. Linux
+/// without a Wayland compositor has only the EDID's preferred one, or none.
+pub(crate) fn native_rate_known() -> bool {
+    cfg!(target_os = "android") || native_display_hint().is_some_and(|hint| hint.source == COMPOSITOR)
+}
+
 pub(crate) fn display_hint_source() -> String {
     match native_display_hint() {
         Some(DisplayHint { source, connector, .. }) if connector.is_empty() => source.to_owned(),

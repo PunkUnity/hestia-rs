@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use hestia_core::nvhttp::{AppInfo, PairingOutcome, PairingPin};
 use hestia_core::settings::ControllerDeadzones;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, ShortcutBinding, Shortcuts};
-use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, presets};
+use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, VideoRange, presets};
 use log::{info, warn};
 
 use crate::presentation::GpuWindow;
@@ -390,7 +390,8 @@ impl Controller {
         // Apply this build's supported choices to imported profiles as well.
         settings.codec = view::client_codec(settings.codec);
         platform::refresh_native_display();
-        let fitted = platform::native_display().is_some_and(|native| presets::fit(&mut settings, native));
+        let fitted = platform::native_display()
+            .is_some_and(|native| presets::fit(&mut settings, native, platform::native_rate_known()));
         (settings, profile, fitted)
     }
 
@@ -399,10 +400,22 @@ impl Controller {
     fn display_changed(self: &Shared) {
         self.fit_stream_to_screen();
         let Some(core) = self.core() else { return };
+        let c = self.clone();
         self.ui(move |ui| {
             if ui.screen() == Screen::Settings {
                 // Keeps what was edited in the meantime.
-                let edited = view::read_settings_from(ui, &core.settings());
+                let mut edited = view::read_settings_from(ui, &core.settings());
+                // A preset fits from the mode it was saved with, as a launch
+                // does. The form may show the one for the last screen.
+                let selected = c.state().current_host.clone();
+                let saved = match selected {
+                    Some(id) => core.settings_for_host(&id).0,
+                    None => core.settings(),
+                };
+                if edited.preset == saved.preset && edited.preset != Preset::Custom {
+                    (edited.width, edited.height, edited.fps) = (saved.width, saved.height, saved.fps);
+                    edited.bitrate_kbps = saved.bitrate_kbps;
+                }
                 view::load_settings_into(ui, &edited, platform::native_display());
             }
         });
@@ -1243,6 +1256,7 @@ impl Controller {
                 mouse_capture: resume.as_ref().is_some_and(|r| r.mouse_capture),
                 codec: Default::default(),
                 hdr_fallback: None,
+                hdr: false,
                 restarted: resume.as_ref().map(|r| r.why),
                 preset: Default::default(),
                 mode: Default::default(),
@@ -1277,7 +1291,7 @@ impl Controller {
                     let mut report = report::lock(&session_report);
                     report.field("Launch", "started again after", &resume.reason);
                     if let Some(path) = &resume.report {
-                        report.field("Launch", "report of the dropped stream", path.display());
+                        report.field("Launch", "report of the stream before", path.display());
                     }
                 }
                 if warned {
@@ -1382,6 +1396,7 @@ impl Controller {
                     });
                 }
                 let mut attempt = 0;
+                let mut hdr_refused = false;
                 let mut last_error = None;
                 let answer_within = match &resume {
                     Some(_) => launch::RESUME_ANSWER,
@@ -1413,6 +1428,10 @@ impl Controller {
                             }
 
                             let mut effective = settings.clone();
+                            let without_hdr = hdr_refused && effective.video_range.is_hdr();
+                            if without_hdr {
+                                effective.video_range = VideoRange::Sdr;
+                            }
                             let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info)
                                 .map_err(CoreError::Invalid)?;
                             launch.asked_fps = (effective.fps != settings.fps).then_some(settings.fps);
@@ -1420,6 +1439,10 @@ impl Controller {
                                 report::lock(&session_report).field("Launch", "frame rate", notice);
                             }
                             launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
+                            if without_hdr {
+                                launch.hdr_fallback = Some(launch::HDR_REFUSED);
+                            }
+                            launch.hdr = effective.video_range.is_hdr();
                             if let Some(why) = launch.hdr_fallback {
                                 report::lock(&session_report).field("Launch", "HDR fallback", why);
                             }
@@ -1431,6 +1454,7 @@ impl Controller {
                                 c.gpu_window.clone(),
                                 Some(info.codec_mode_support).filter(|&m| m != 0),
                                 launch.shown_at + hestia_media::benchmark::BUDGET,
+                                resume.as_ref().and_then(|r| r.codec),
                                 |key| core.codec_check(key),
                             );
                             c.launch_asks(seq);
@@ -1444,6 +1468,7 @@ impl Controller {
                         warn!("could not resume the stream yet: {e}");
                         report::lock(&session_report).event(format!("could not resume the stream yet: {e}"));
                         attempt += 1;
+                        hdr_refused |= resume.hdr_refused(e, launch.hdr);
                         if c.launch_waits(seq, delay) {
                             // The network may be another one now, or only now be back.
                             // Then the host may answer at another of its addresses.
@@ -1885,7 +1910,7 @@ impl Controller {
             let native = platform::native_display();
             let mut settings = view::read_settings_from(ui, &core.settings());
             settings.preset = preset;
-            presets::fit(&mut settings, native.unwrap_or((1920, 1080, 60)));
+            presets::fit(&mut settings, native.unwrap_or((1920, 1080, 60)), true);
             view::load_settings_into(ui, &settings, native);
         });
     }

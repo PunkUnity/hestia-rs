@@ -105,10 +105,23 @@ pub fn preset_mode(preset: Preset, native: (u32, u32, u32)) -> Option<(u32, u32,
     Some((w, h, fps, kbps))
 }
 
-/// Sets the chosen preset's mode and bitrate for a display of `native`. True
-/// if that changed them. A custom mode stays.
-pub fn fit(settings: &mut crate::StreamSettings, native: (u32, u32, u32)) -> bool {
-    let Some(mode) = preset_mode(settings.preset, native) else {
+/// [`preset_mode`] for a stream that has the mode `now`. Without a
+/// `known_rate` the refresh rate of `native` is a guess: no reason to give up
+/// a higher one that this size has now.
+pub fn preset_mode_after(
+    preset: Preset,
+    now: (u32, u32, u32),
+    native: (u32, u32, u32),
+    known_rate: bool,
+) -> Option<(u32, u32, u32, u32)> {
+    preset_mode(preset, native).filter(|&(w, h, fps, _)| known_rate || (w, h) != (now.0, now.1) || fps > now.2)
+}
+
+/// Sets the chosen preset's mode and bitrate for a display of `native`, see
+/// [`preset_mode_after`]. True if that changed them. A custom mode stays.
+pub fn fit(settings: &mut crate::StreamSettings, native: (u32, u32, u32), known_rate: bool) -> bool {
+    let now = (settings.width, settings.height, settings.fps);
+    let Some(mode) = preset_mode_after(settings.preset, now, native, known_rate) else {
         return false;
     };
     let old = (settings.width, settings.height, settings.fps, settings.bitrate_kbps);
@@ -173,16 +186,24 @@ mod tests {
             ..Default::default()
         };
         let mode = |s: &crate::StreamSettings| (s.width, s.height, s.fps);
-        assert!(fit(&mut settings, (1920, 1080, 60)));
+        assert!(fit(&mut settings, (1920, 1080, 60), true));
         assert_eq!(mode(&settings), (1920, 1080, 60));
-        assert!(!fit(&mut settings, (1920, 1080, 60)));
+        assert!(!fit(&mut settings, (1920, 1080, 60), true));
         let bitrate = settings.bitrate_kbps;
-        assert!(fit(&mut settings, (3840, 2160, 120)));
+        assert!(fit(&mut settings, (3840, 2160, 120), true));
         assert_eq!(mode(&settings), (3840, 2160, 120));
         assert!(settings.bitrate_kbps > bitrate);
+        // Where the rate is a guess, as in Steam's game mode, the saved one
+        // stays for the same screen.
+        let bitrate = settings.bitrate_kbps;
+        assert!(!fit(&mut settings, (3840, 2160, 60), false));
+        assert_eq!((mode(&settings), settings.bitrate_kbps), ((3840, 2160, 120), bitrate));
+        assert!(fit(&mut settings, (3840, 2160, 144), false));
+        assert_eq!(mode(&settings), (3840, 2160, 144));
+        assert!(fit(&mut settings.clone(), (1920, 1080, 60), false));
         settings.preset = Preset::Custom;
-        assert!(!fit(&mut settings, (1280, 720, 60)));
-        assert_eq!(mode(&settings), (3840, 2160, 120));
+        assert!(!fit(&mut settings, (1280, 720, 60), true));
+        assert_eq!(mode(&settings), (3840, 2160, 144));
     }
 
     #[test]

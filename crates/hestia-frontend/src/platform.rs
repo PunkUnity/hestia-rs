@@ -50,8 +50,8 @@ pub use display::{
     device_summary, hold_bandwidth_test_wifi, native_display, set_direct_video, set_stream_mode, set_window_screen,
 };
 pub(crate) use display::{
-    display_hint_source, minimal_processing_support, on_native_display_change, refresh_native_display,
-    set_direct_video_scale, system_build,
+    display_hint_source, minimal_processing_support, native_rate_known, on_native_display_change,
+    refresh_native_display, set_direct_video_scale, system_build,
 };
 #[cfg(target_os = "android")]
 pub(crate) use display_rate::{DisplayRates, DisplayWatch};

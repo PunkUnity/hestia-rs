@@ -82,6 +82,7 @@ pub(super) struct ActiveStream {
     /// Full screen takes the desktop's own key combinations.
     system_keys: bool,
     report: SharedReport,
+    codec: VideoCodec,
     decode: Arc<DecodeStats>,
     present: Arc<Presentation>,
     /// The audio playback path's counters, for the report at the end.
@@ -1321,6 +1322,7 @@ impl Controller {
             pad_menu: PadMenu::default(),
             system_keys: launched.settings.system_keys && !view_only,
             report: session_report,
+            codec: details.video_format.codec,
             decode,
             present,
             audio,
@@ -1427,7 +1429,12 @@ impl Controller {
                 .counts()
                 .visible_releases
                 .map_or(handoff, |count| count > 0);
-            let ready = handoff || active.present.gpu.drawn.load(Ordering::Relaxed) != 0;
+            // Nothing draws a window that is minimised or on another workspace.
+            // A stream that went on there goes on after a restart, too.
+            let decoded = cfg!(not(target_os = "android"))
+                && active.launch.restarted.is_some()
+                && active.decode.decoded.load(Ordering::Relaxed) != 0;
+            let ready = handoff || decoded || active.present.gpu.drawn.load(Ordering::Relaxed) != 0;
             (
                 active.launch,
                 ready,
@@ -1512,7 +1519,10 @@ impl Controller {
         let native = platform::native_display()?;
         let guard = self.active_stream();
         let active = guard.as_ref().filter(|a| a.revealed.load(Ordering::Relaxed))?;
-        Some((active.generation, active.launch.other_mode_on(native)?))
+        Some((
+            active.generation,
+            active.launch.other_mode_on(native, platform::native_rate_known())?,
+        ))
     }
 
     /// [`end_stream`](Self::end_stream); with a `restart` it starts again by
@@ -1551,7 +1561,10 @@ impl Controller {
                 app_id: active.app_id,
                 mouse_capture: active.input.capture,
                 dropped_at: Instant::now(),
-                microphone_off: active.microphone.state() == Some(false),
+                // What it was where this host didn't take it for a while.
+                microphone_off: (active.microphone.state()).map_or(active.launch.microphone_off, |on| !on),
+                hdr: active.launch.hdr,
+                codec: (!active.decode.decoder_failed.load(Ordering::Relaxed)).then_some(active.codec),
                 reason: reason.clone().unwrap_or_default(),
                 report: None,
             });
