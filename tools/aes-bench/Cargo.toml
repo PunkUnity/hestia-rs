@@ -1,0 +1,11 @@
+[package]
+name = "aes-bench"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+aes-gcm = "0.10"
+ring = "0.17"
+[profile.release]
+lto = "fat"
+codegen-units = 1
+[workspace]

@@ -8,45 +8,39 @@
 use aes::Aes128;
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use aes_gcm::Aes128Gcm;
-use aes_gcm::aead::AeadInPlace;
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, Tag, UnboundKey};
 
 pub const GCM_TAG_LEN: usize = 16;
 
 /// Encrypts `plaintext`, returning `(ciphertext, tag)`. `iv` must be 12 bytes.
 pub fn gcm_encrypt(key: &[u8; 16], iv: &[u8; 12], plaintext: &[u8]) -> (Vec<u8>, [u8; GCM_TAG_LEN]) {
-    let cipher = Aes128Gcm::new(GenericArray::from_slice(key));
     let mut buf = plaintext.to_vec();
-    let tag = cipher
-        .encrypt_in_place_detached(GenericArray::from_slice(iv), b"", &mut buf)
+    let tag = gcm_session(key)
+        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(*iv), Aad::empty(), &mut buf)
         .expect("AES-GCM encryption of an in-memory buffer cannot fail");
     let mut tag_bytes = [0u8; GCM_TAG_LEN];
-    tag_bytes.copy_from_slice(&tag);
+    tag_bytes.copy_from_slice(tag.as_ref());
     (buf, tag_bytes)
 }
 
 /// A keyed cipher, so the AES key schedule is paid once per stream instead of
-/// once per packet.
-pub type GcmSession = Aes128Gcm;
+/// once per packet. ring picks the CPU's AES instructions at run time, on ARM
+/// as well as on x86.
+pub type GcmSession = LessSafeKey;
 
 pub fn gcm_session(key: &[u8; 16]) -> GcmSession {
-    Aes128Gcm::new(GenericArray::from_slice(key))
+    LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key).expect("the key has AES-128's length"))
 }
 
 /// Decrypts `ciphertext` in place. On `None` the tag did not match and the
 /// buffer holds unusable bytes, so the caller must not read it again.
 pub fn gcm_decrypt_in_place(cipher: &GcmSession, iv: &[u8; 12], ciphertext: &mut [u8], tag: &[u8]) -> Option<()> {
-    if tag.len() != GCM_TAG_LEN {
-        return None;
-    }
+    let tag = Tag::try_from(tag).ok()?;
+    let nonce = Nonce::assume_unique_for_key(*iv);
     cipher
-        .decrypt_in_place_detached(
-            GenericArray::from_slice(iv),
-            b"",
-            ciphertext,
-            GenericArray::from_slice(tag),
-        )
+        .open_in_place_separate_tag(nonce, Aad::empty(), tag, ciphertext, 0..)
         .ok()
+        .map(|_| ())
 }
 
 /// Decrypts and authenticates; `None` if the tag doesn't match.
