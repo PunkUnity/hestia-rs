@@ -396,7 +396,7 @@ impl ControlStream {
                                 }
                             }
                             drop(guard);
-                            std::thread::sleep(PING_INTERVAL);
+                            std::thread::park_timeout(PING_INTERVAL);
                         }
                     })?,
             );
@@ -417,9 +417,7 @@ impl ControlStream {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        crate::join_all(&mut self.threads);
         self.lock().enet.disconnect(Duration::from_millis(500));
     }
 }

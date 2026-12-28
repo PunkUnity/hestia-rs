@@ -696,6 +696,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stream_ends_without_waiting_for_the_next_ping() {
+        let key = [0x42u8; 16];
+        let mut slowest = Duration::ZERO;
+        for i in 0..3 {
+            let host = MockHost::stall_video(key, vec![frame(0, 300)], 1392);
+            let events = Arc::new(Events(Mutex::new(Vec::new())));
+            let video = Box::new(Collect(Default::default()));
+            let session = StreamSession::start(test_config(&host, key), video, Box::new(NoAudio), events).unwrap();
+            // At different times between two pings.
+            std::thread::sleep(Duration::from_millis(20 + 130 * i));
+            let started = std::time::Instant::now();
+            session.stop();
+            slowest = slowest.max(started.elapsed());
+        }
+        assert!(slowest < Duration::from_millis(300), "{slowest:?}");
+    }
+
     fn assert_mock_route(addr: std::net::IpAddr) {
         let key = [0x42u8; 16];
         let frames: Vec<Vec<u8>> = (0..5).map(|i| frame(i, 3000 + i * 2500)).collect();
