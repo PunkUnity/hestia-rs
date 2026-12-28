@@ -8,7 +8,8 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A cancelled main build could stop halfway through replacing the nightly.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,6 +74,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: bookworm-${{ matrix.cache }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Vulkan Video decoding links a small static FFmpeg built from source.
       # Build it once per script change rather than in every target dir.
@@ -92,10 +94,10 @@ jobs:
 
       - name: Clippy
         if: matrix.arch == 'x86_64'
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --locked --workspace --all-targets
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build the bundled PyroWave runtime and GStreamer decoder library
         run: |
@@ -103,12 +105,12 @@ jobs:
           scripts/build-gst-decoder.sh target/release/lib
 
       - name: GStreamer decoder library against OpenH264
-        run: HESTIA_GST_LIBRARY="$PWD/target/release/lib/libhestia-gst.so.0" cargo test -p hestia-media gstreamer -- --ignored
+        run: HESTIA_GST_LIBRARY="$PWD/target/release/lib/libhestia-gst.so.0" cargo test --locked -p hestia-media gstreamer -- --ignored
 
       - name: Release build
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
-          cargo build --release -p hestia-app -p hestia-cli
+          cargo build --locked --release -p hestia-app -p hestia-cli
           target/release/hestia --version
           timeout 15s target/release/hestia check-decode --backend software --codec h264 --height 720 --fps 30
 
@@ -126,7 +128,9 @@ jobs:
 
       - name: UI screenshots (headless, software renderer)
         if: matrix.arch == 'x86_64'
-        run: cargo run --release -p hestia-app --example screenshots -- screenshots
+        # The tests built this example already; a release build of it would link
+        # the whole app a second time.
+        run: target/debug/examples/screenshots screenshots
 
       - uses: actions/upload-artifact@v4
         if: matrix.arch == 'x86_64'
@@ -169,7 +173,7 @@ jobs:
           export GALLIUM_OVERRIDE_CPU_CAPS=avx
           # One at a time: Lavapipe now and then crashes or decodes a picture
           # wrong when several tests start it at once.
-          cargo test -p hestia-media --no-default-features decodes_reference_frame_on_vulkan -- --ignored --test-threads=1
+          cargo test --locked -p hestia-media --no-default-features decodes_reference_frame_on_vulkan -- --ignored --test-threads=1
 
   interop:
     name: Interop (ENet vs cgutman/enet)
@@ -246,6 +250,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-ndk30-nasm-${{ matrix.abi }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -257,7 +262,7 @@ jobs:
       # Only the cdylib: Cargo skips LTO for a library that also builds as an
       # rlib, as the manifest lists for the desktop binary.
       - name: Build native library
-        run: cargo ndk -t ${{ matrix.abi }} --platform 26 rustc --release -p hestia-app --lib --crate-type cdylib
+        run: cargo ndk -t ${{ matrix.abi }} --platform 26 rustc --locked --release -p hestia-app --lib --crate-type cdylib
 
       # The .so must not depend on symbols nothing will provide at runtime
       # (dlopen fails with "cannot locate symbol" on the device otherwise).
@@ -499,6 +504,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: optional-webtransport
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             crates/hestia-webtransport -> target
             tools/webtransport-control-spike -> target
@@ -515,7 +521,7 @@ jobs:
         run: cargo test --locked --manifest-path tools/webtransport-control-spike/Cargo.toml
 
       - name: Test the optional WebTransport CLI features
-        run: cargo test -p hestia-cli --no-default-features --features webtransport-status,webtransport-media
+        run: cargo test --locked -p hestia-cli --no-default-features --features webtransport-status,webtransport-media
 
       - name: Compile the browser receiver
         env:
