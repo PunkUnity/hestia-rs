@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hestia_core::nvhttp::{NvHttpError, ServerInfo};
+use hestia_core::presets::{Preset, preset_mode};
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
 use hestia_core::{CodecPreference, CoreError, StreamSettings, VideoRange};
 use hestia_media::{AudioFormat, AudioSink, VideoFormat};
@@ -22,42 +23,83 @@ pub(super) struct Launch {
     pub codec: CodecPreference,
     /// Why the stream is SDR although HDR is on, for the user.
     pub hdr_fallback: Option<&'static str>,
-    /// Started by itself after a drop; such a stream is not resumed again.
-    pub resumed: bool,
+    /// Why it started by itself, if it did.
+    pub restarted: Option<Restart>,
+    /// The preset, and the mode asked for with it.
+    pub preset: Preset,
+    pub mode: (u32, u32, u32),
+    /// The host says that the app goes on when the stream ends. Otherwise the
+    /// stream doesn't follow the screen: that could close a game.
+    pub keeps_app: bool,
     /// Resumed with the microphone off, as it was before the drop.
     pub microphone_off: bool,
     /// The frame rate asked for, when this device decodes only a lower one.
     pub asked_fps: Option<u32>,
 }
 
-pub(super) const RESUME_STATUS: &str = "The connection to the host was lost. Reconnecting…";
+/// Why a stream starts again by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Restart {
+    /// It dropped.
+    Drop,
+    /// Its preset means another mode on the screen it is on now.
+    Screen,
+}
+
+impl Restart {
+    /// On the launch page until the picture is back.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Drop => "The connection to the host was lost. Reconnecting…",
+            Self::Screen => "Fitting the stream to this screen…",
+        }
+    }
+
+    /// Once it is.
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::Drop => "The connection was lost. The stream started again.",
+            Self::Screen => "The stream started again to fit this screen.",
+        }
+    }
+
+    /// When it doesn't come back; "the stream could not start again" follows.
+    pub fn failure(self) -> &'static str {
+        match self {
+            Self::Drop => "The connection was lost",
+            Self::Screen => "The screen changed",
+        }
+    }
+}
+
 /// How long after the drop another attempt may still start.
 const RESUME_WINDOW: Duration = Duration::from_secs(30);
 /// How long the host may take to answer a resume. Hermes drops a session that
 /// nobody connects to after 10 s, so a later answer is no use.
 pub(super) const RESUME_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
-/// The one automatic restart of an app whose stream dropped.
+/// An automatic restart of an app's stream.
 pub(super) struct Resume {
-    /// The launch reserved when the stream dropped, so Back cancels at once.
+    pub why: Restart,
+    /// The launch reserved when the stream ended, so Back cancels at once.
     pub seq: u64,
     pub host_id: String,
     pub app_id: u32,
-    /// Mouse capture was on when the stream dropped.
+    /// Mouse capture was on when the stream ended.
     pub mouse_capture: bool,
     pub dropped_at: Instant,
-    /// Muted when the stream dropped, or not working.
+    /// Muted when the stream ended, or not working.
     pub microphone_off: bool,
-    /// Why the stream dropped, and where its report was saved.
+    /// Why the stream ended, and where its report was saved.
     pub reason: String,
     pub report: Option<PathBuf>,
 }
 
 impl Resume {
-    /// Whether to resume a stream that ended: only one the user was watching,
-    /// that nobody ended, and that is not itself a resumed one.
-    pub fn wanted(dropped: bool, watching: bool, launch: &Launch) -> bool {
-        dropped && watching && !launch.resumed
+    /// Whether a stream starts again: only one the user was watching, and
+    /// after a drop not one that already came back from a drop.
+    pub fn wanted(why: Option<Restart>, watching: bool, launch: &Launch) -> bool {
+        watching && why.is_some_and(|why| why == Restart::Screen || launch.restarted != Some(why))
     }
 
     /// The wait before trying again after `error`, `None` to give up: only
@@ -115,8 +157,20 @@ impl Launch {
         })
     }
 
+    /// The mode its preset means on a screen of `native`, if that is another
+    /// one than was asked for.
+    pub fn other_mode_on(&self, native: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
+        let (w, h, fps, _) = preset_mode(self.preset, native).filter(|_| self.keeps_app)?;
+        Some((w, h, fps)).filter(|mode| *mode != self.mode)
+    }
+
     pub fn status(self, now: Instant, connected: Instant, picture_ready: bool) -> LaunchStatus {
-        let minimum_left = MINIMUM_DISPLAY.saturating_sub(now.duration_since(self.shown_at));
+        // The user watches this one already: back as soon as it can be.
+        let minimum = match self.restarted {
+            Some(Restart::Screen) => Duration::ZERO,
+            _ => MINIMUM_DISPLAY,
+        };
+        let minimum_left = minimum.saturating_sub(now.duration_since(self.shown_at));
         if !minimum_left.is_zero() {
             return LaunchStatus::Wait(minimum_left);
         }
@@ -218,7 +272,10 @@ mod tests {
             mouse_capture: false,
             codec: CodecPreference::Auto,
             hdr_fallback: None,
-            resumed: false,
+            restarted: None,
+            preset: Preset::Custom,
+            mode: (1920, 1080, 60),
+            keeps_app: true,
             microphone_off: false,
             asked_fps: None,
         };
@@ -241,6 +298,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_preset_wants_another_mode_on_another_screen() {
+        let mut launch = Launch {
+            seq: 1,
+            shown_at: Instant::now(),
+            mouse_capture: false,
+            codec: CodecPreference::Auto,
+            hdr_fallback: None,
+            restarted: None,
+            preset: Preset::Balanced,
+            mode: (1920, 1080, 60),
+            keeps_app: true,
+            microphone_off: false,
+            asked_fps: None,
+        };
+        assert_eq!(launch.other_mode_on((1920, 1080, 60)), None);
+        // Balanced stays at 60 fps.
+        assert_eq!(launch.other_mode_on((1920, 1080, 144)), None);
+        assert_eq!(launch.other_mode_on((2560, 1440, 144)), Some((2560, 1440, 60)));
+        launch.preset = Preset::Quality;
+        assert_eq!(launch.other_mode_on((1920, 1080, 144)), Some((1920, 1080, 144)));
+        launch.keeps_app = false;
+        assert_eq!(launch.other_mode_on((1920, 1080, 144)), None);
+        launch.keeps_app = true;
+        launch.preset = Preset::Custom;
+        assert_eq!(launch.other_mode_on((2560, 1440, 144)), None);
+    }
+
+    #[test]
     fn resumes_once_and_only_after_a_drop() {
         let now = Instant::now();
         let first = Launch {
@@ -249,16 +334,29 @@ mod tests {
             mouse_capture: false,
             codec: CodecPreference::Auto,
             hdr_fallback: None,
-            resumed: false,
+            restarted: None,
+            preset: Preset::Custom,
+            mode: (1920, 1080, 60),
+            keeps_app: true,
             microphone_off: false,
             asked_fps: None,
         };
-        assert!(Resume::wanted(true, true, &first));
-        assert!(!Resume::wanted(false, true, &first), "the user or the host ended it");
-        assert!(!Resume::wanted(true, false, &first), "no picture yet");
-        assert!(!Resume::wanted(true, true, &Launch { resumed: true, ..first }));
+        let after = |why| Launch {
+            restarted: Some(why),
+            ..first
+        };
+        let (dropped, screen) = (Some(Restart::Drop), Some(Restart::Screen));
+        assert!(Resume::wanted(dropped, true, &first));
+        assert!(!Resume::wanted(None, true, &first), "the user or the host ended it");
+        assert!(!Resume::wanted(dropped, false, &first), "no picture yet");
+        assert!(!Resume::wanted(dropped, true, &after(Restart::Drop)));
+        // The user changes screens as often as they like.
+        assert!(Resume::wanted(screen, true, &after(Restart::Screen)));
+        assert!(Resume::wanted(screen, true, &after(Restart::Drop)));
+        assert!(Resume::wanted(dropped, true, &after(Restart::Screen)));
 
         let resume = Resume {
+            why: Restart::Drop,
             seq: 2,
             host_id: "host".into(),
             app_id: 1,
@@ -320,7 +418,10 @@ mod tests {
             mouse_capture: false,
             codec: CodecPreference::Auto,
             hdr_fallback: None,
-            resumed: false,
+            restarted: None,
+            preset: Preset::Custom,
+            mode: (1920, 1080, 60),
+            keeps_app: true,
             microphone_off: false,
             asked_fps: None,
         };

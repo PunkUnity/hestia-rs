@@ -32,10 +32,14 @@ pub(crate) fn display_hint_source() -> String {
     }
 }
 
+/// The screen the tests are on, instead of this PC's.
+#[cfg(test)]
+pub(crate) static TEST_SCREEN: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+
 /// Looks again. True if that changed [`native_display`]. May wait for the
 /// compositor: not for the UI thread.
 pub(crate) fn refresh_native_display() -> bool {
-    NATIVE.refresh(detect_display)
+    NATIVE.refresh(look)
 }
 
 /// Runs `changed` whenever [`native_display`] changed by itself.
@@ -68,7 +72,19 @@ fn look_again() {
 }
 
 fn native_display_hint() -> Option<DisplayHint> {
-    NATIVE.get(detect_display)
+    NATIVE.get(look)
+}
+
+fn look() -> Option<DisplayHint> {
+    #[cfg(test)]
+    if let Some(mode) = *TEST_SCREEN.lock().unwrap_or_else(|p| p.into_inner()) {
+        return Some(DisplayHint {
+            mode,
+            source: COMPOSITOR,
+            connector: "TEST-1".into(),
+        });
+    }
+    detect_display()
 }
 
 static CHANGED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();

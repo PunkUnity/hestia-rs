@@ -188,9 +188,26 @@ pub struct SessionPrepareResponse {
     /// Short notices for the user, such as an HDR stream that will be 8-bit
     /// and why. Older hosts send none.
     pub notices: Vec<String>,
+    /// What the launch will apply; null when the host doesn't know the app.
+    pub settings: Option<AppliedSettings>,
+}
+
+/// The part of the host's answer that Hestia uses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppliedSettings {
+    /// What the end of the stream does to the app: "ends_app",
+    /// "runs_commands" or "keeps_app". Older hosts don't say.
+    pub on_disconnect: String,
 }
 
 impl SessionPrepareResponse {
+    /// Whether the host says that nothing happens to the app when the stream
+    /// ends, so that the stream may start again without the user asking.
+    pub fn keeps_app(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| s.on_disconnect == "keeps_app")
+    }
+
     /// At most this many notices are shown.
     pub const MAX_NOTICES: usize = 3;
     /// A notice longer than this many characters is cut.

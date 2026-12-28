@@ -16,7 +16,7 @@ use hestia_core::{StatsLayout, TouchMode, VideoRange};
 use hestia_media::{DecodeStats, DecodingSink, VideoCodec, VideoFormat};
 use log::{info, warn};
 
-use super::launch::{self, Launch, LaunchAudio, LaunchStatus, Resume};
+use super::launch::{Launch, LaunchAudio, LaunchStatus, Restart, Resume};
 use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
 use super::{Controller, Shared, spawn};
@@ -955,12 +955,19 @@ impl SessionListener for Listener {
             } => {
                 info!("stream ended (graceful: {graceful}): {reason}");
                 *self.terminated.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
-                self.controller
-                    .end_stream_as(Some(self.generation), Some(reason), false, dropped);
+                self.controller.end_stream_as(
+                    Some(self.generation),
+                    Some(reason),
+                    false,
+                    dropped.then_some(Restart::Drop),
+                );
             }
         }
     }
 }
+
+/// How long another screen has to stay before the stream follows it.
+const SCREEN_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 
 impl Controller {
     #[cfg(target_os = "android")]
@@ -1376,7 +1383,7 @@ impl Controller {
             ui.set_stream_mouse_capture(capture);
             ui.set_stream_view_only(view_only);
             ui.set_pointer_capture(false);
-            if !launch.resumed {
+            if launch.restarted.is_none() {
                 ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
             }
             c.await_launch_picture(ui, generation, connected);
@@ -1443,6 +1450,8 @@ impl Controller {
                 ui.set_session_busy(false);
                 ui.set_screen(Screen::Stream);
                 revealed.store(true, Ordering::Relaxed);
+                // The screen may have changed since the launch asked for it.
+                self.fit_stream_to_screen();
                 platform::set_gamepads_streaming(true);
                 let stream_notice = launch
                     .hdr_fallback
@@ -1450,9 +1459,7 @@ impl Controller {
                 // The host's notices (why HDR is 8-bit, for one) first, then the
                 // stream's own, in one toast that stays a little longer.
                 let mut lines = Vec::new();
-                if launch.resumed {
-                    lines.push("The connection was lost. The stream started again.".to_owned());
-                }
+                lines.extend(launch.restarted.map(|why| why.notice().to_owned()));
                 lines.extend(host_notices);
                 lines.extend(stream_notice.map(str::to_string));
                 if !lines.is_empty() {
@@ -1478,17 +1485,45 @@ impl Controller {
     /// The app keeps running on the host unless `quit` is set.
     /// Returns whether there was a stream to stop.
     pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) -> bool {
-        self.end_stream_as(generation, reason, quit, false)
+        self.end_stream_as(generation, reason, quit, None)
     }
 
-    /// [`end_stream`](Self::end_stream); a stream that `dropped` starts again
-    /// by itself, once (see [`Resume`]).
+    /// Starts the stream again when its preset means another mode on the
+    /// screen it is on now. For each change of the display.
+    pub(super) fn fit_stream_to_screen(self: &Shared) {
+        let change = self.display_changes.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(unfit) = self.unfit_stream() else { return };
+        let c = self.clone();
+        // Plugging in a screen changes several things one after the other.
+        self.ui_after(SCREEN_SETTLES, move |_| {
+            let settled = c.display_changes.load(Ordering::Relaxed) == change;
+            if !settled || c.unfit_stream() != Some(unfit) {
+                return;
+            }
+            let (generation, (w, h, fps)) = unfit;
+            let reason = format!("the screen changed, {w}x{h} at {fps} fps fits it");
+            c.end_stream_as(Some(generation), Some(reason), false, Some(Restart::Screen));
+        });
+    }
+
+    /// The stream on screen and the mode its preset means there now, if that
+    /// is not the one it asked for.
+    fn unfit_stream(&self) -> Option<(u64, (u32, u32, u32))> {
+        let native = platform::native_display()?;
+        let guard = self.active_stream();
+        let active = guard.as_ref().filter(|a| a.revealed.load(Ordering::Relaxed))?;
+        Some((active.generation, active.launch.other_mode_on(native)?))
+    }
+
+    /// [`end_stream`](Self::end_stream); with a `restart` it starts again by
+    /// itself if that is [`wanted`](Resume::wanted). One that only the screen
+    /// ends goes on when it can't.
     fn end_stream_as(
         self: &Shared,
         generation: Option<u64>,
         reason: Option<String>,
         quit: bool,
-        dropped: bool,
+        restart: Option<Restart>,
     ) -> bool {
         // Register before removing the stream so shutdown sees either the
         // active session or its pending report, even on a remote disconnect.
@@ -1497,32 +1532,38 @@ impl Controller {
         let (mut active, mut resume) = {
             let mut guard = self.active_stream();
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
+            let again = guard.as_ref().filter(|_| !stale).and_then(|active| {
+                let watching = active.revealed.load(Ordering::Relaxed);
+                let why = restart.filter(|_| Resume::wanted(restart, watching, &active.launch))?;
+                Some((why, self.reserve_launch(&active.host_id)?))
+            });
+            if restart == Some(Restart::Screen) && again.is_none() {
+                return false;
+            }
             let active = if stale { None } else { guard.take() };
             let Some(active) = active else { return false };
             // Reserved under the stream's lock: a disconnect finds either the
             // stream or the resume that follows it, and stops that one.
-            let resume = Resume::wanted(dropped, active.revealed.load(Ordering::Relaxed), &active.launch)
-                .then(|| self.reserve_launch(&active.host_id))
-                .flatten()
-                .map(|seq| Resume {
-                    seq,
-                    host_id: active.host_id.clone(),
-                    app_id: active.app_id,
-                    mouse_capture: active.input.capture,
-                    dropped_at: Instant::now(),
-                    microphone_off: active.microphone.state() == Some(false),
-                    reason: reason.clone().unwrap_or_default(),
-                    report: None,
-                });
+            let resume = again.map(|(why, seq)| Resume {
+                why,
+                seq,
+                host_id: active.host_id.clone(),
+                app_id: active.app_id,
+                mouse_capture: active.input.capture,
+                dropped_at: Instant::now(),
+                microphone_off: active.microphone.state() == Some(false),
+                reason: reason.clone().unwrap_or_default(),
+                report: None,
+            });
             (active, resume)
         };
         let resume_seq = resume.as_ref().map(|r| r.seq);
-        if let Some(seq) = resume_seq {
+        if let Some((seq, why)) = resume.as_ref().map(|r| (r.seq, r.why)) {
             // At once, while the old stream still stops: Back cancels it.
             let c = self.clone();
             self.ui(move |ui| {
                 if c.launch_current(seq) {
-                    ui.set_session_lines(vec![launch::RESUME_STATUS.into()]);
+                    ui.set_session_lines(vec![why.status().into()]);
                     ui.set_session_busy(true);
                     ui.set_screen(Screen::Launching);
                 }

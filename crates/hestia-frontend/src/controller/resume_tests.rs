@@ -14,7 +14,7 @@ use hestia_core::stream::mock_host::MockHost;
 use hestia_core::{CodecPreference, HestiaClient, HostAddress, HostRecord, Store, StreamSettings};
 use hestia_crypto::ClientIdentity;
 
-use super::launch::{RESUME_STATUS, Resume};
+use super::launch::{Restart, Resume};
 use super::{Controller, Shared};
 use crate::presentation::GpuWindow;
 use crate::ui::*;
@@ -22,7 +22,6 @@ use hestia_media::DecodedFrame;
 
 const CLIP: &[u8] = include_bytes!("../../../hestia-media/tests/data/red-blue-64x36-high.h264");
 const APP: u32 = 7;
-const STARTED_AGAIN: &str = "The connection was lost. The stream started again.";
 
 // ----------------------------------------------------------------------
 // The window
@@ -204,6 +203,11 @@ impl Microphone {
 #[derive(Default)]
 struct HostState {
     running: u32,
+    /// What a Hermes says happens to the app when the stream ends. Empty for
+    /// another host.
+    on_disconnect: &'static str,
+    /// The mode of each `/launch` and `/resume`.
+    modes: Vec<String>,
     /// The next HTTPS connections closed without an answer.
     https_down: u32,
     /// HTTPS connections are taken and never answered.
@@ -267,12 +271,17 @@ fn serve(mut socket: impl Read + Write, answer: impl FnOnce(&str) -> String) -> 
     let mut reader = BufReader::new(&mut socket);
     let mut first = String::new();
     reader.read_line(&mut first)?;
+    let mut length = 0;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
         }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
     }
+    reader.read_exact(&mut vec![0; length])?;
     let body = answer(first.split(' ').nth(1).unwrap_or_default());
     write!(
         socket,
@@ -293,9 +302,25 @@ fn server_info(state: &HostState, https: u16, paired: bool) -> String {
     )
 }
 
+/// Prepares every session. `on_disconnect` is what its end does to the app.
+fn hestia_api(on_disconnect: &str, target: &str) -> String {
+    if target.ends_with("/capabilities") {
+        r#"{"ok": true, "hestia_protocol": 1, "min_client_protocol": 1, "max_client_protocol": 1}"#.into()
+    } else {
+        format!(r#"{{"ok": true, "session_id": "s", "settings": {{"on_disconnect": "{on_disconnect}"}}}}"#)
+    }
+}
+
 impl FakeHost {
     fn start(reports: PathBuf) -> Self {
-        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // The Hestia API is on the port after it.
+        let (http, api) = loop {
+            let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = http.local_addr().unwrap().port();
+            if let Ok(api) = TcpListener::bind((Ipv4Addr::LOCALHOST, port.wrapping_add(1))) {
+                break (http, api);
+            }
+        };
         let https = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let state = Arc::new(Mutex::new(HostState::default()));
         let host = Self {
@@ -322,6 +347,16 @@ impl FakeHost {
             .with_single_cert(vec![identity().cert_der().to_vec().into()], key.into())
             .unwrap();
         let config = Arc::new(config);
+        let (hermes, tls) = (state.clone(), config.clone());
+        std::thread::spawn(move || {
+            for socket in api.incoming().flatten() {
+                let end = hermes.lock().unwrap().on_disconnect;
+                if !end.is_empty() {
+                    let tls = rustls::ServerConnection::new(tls.clone()).unwrap();
+                    let _ = serve(rustls::StreamOwned::new(tls, socket), |target| hestia_api(end, target));
+                }
+            }
+        });
         std::thread::spawn(move || {
             let mut silenced = Vec::new();
             for socket in https.incoming().flatten() {
@@ -401,6 +436,7 @@ fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: 
         _ => return "<root status_code=\"404\"/>".into(),
     }
     state.running = parameter(target, "appid").parse().unwrap();
+    state.modes.push(parameter(target, "mode").to_owned());
     let key = hestia_crypto::hex::decode(parameter(target, "rikey")).unwrap();
     let key: [u8; 16] = key.try_into().unwrap();
     let packet_size = hestia_core::stream::StreamConfig::LAN_PACKET_SIZE as usize;
@@ -540,7 +576,7 @@ impl App {
 
     fn wait_reconnecting(&self) {
         self.wait("reconnecting page", |shown| {
-            shown.screen == Screen::Launching && shown.busy && shown.lines == [RESUME_STATUS]
+            shown.screen == Screen::Launching && shown.busy && shown.lines == [Restart::Drop.status()]
         });
     }
 
@@ -576,7 +612,9 @@ fn a_dropped_stream_resumes_once() {
         "the first stream's report is saved before the host is asked again"
     );
     assert!(app.shown().fullscreen);
-    app.wait("toast", |shown| shown.toasts.iter().any(|t| t.contains(STARTED_AGAIN)));
+    app.wait("toast", |shown| {
+        shown.toasts.iter().any(|t| t.contains(Restart::Drop.notice()))
+    });
 
     // The second drop is final, and says so.
     app.host.drop_stream();
@@ -696,6 +734,7 @@ fn a_resume_finds_the_host_at_its_other_address() {
     let app = App::open_with("127.0.0.2", &["127.0.0.1"]);
     app.host.state().running = APP;
     let resume = Resume {
+        why: Restart::Drop,
         seq: app.controller.reserve_launch("FAKE").unwrap(),
         host_id: "FAKE".into(),
         app_id: APP,
@@ -815,6 +854,7 @@ fn nothing_is_asked_of_the_host_too_long_after_the_drop() {
     app.host.state().running = APP;
     let seq = app.controller.reserve_launch("FAKE").unwrap();
     let resume = Resume {
+        why: Restart::Drop,
         seq,
         host_id: "FAKE".into(),
         app_id: APP,
@@ -1055,4 +1095,97 @@ fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
         stream_with_microphone(true);
         assert!(app.host.heard());
     }
+}
+
+#[test]
+fn a_stream_with_a_preset_follows_the_screen() {
+    let screen = |app: &App, w, h, hz| {
+        *crate::platform::TEST_SCREEN.lock().unwrap() = Some((w, h, hz));
+        if crate::platform::refresh_native_display() {
+            app.controller.display_changed();
+        }
+    };
+    let modes = |app: &App| app.host.state().modes.clone();
+    let back = |app: &App, streams: usize| {
+        app.until("fitted stream", || {
+            modes(app).len() == streams && app.shown().screen == Screen::Stream
+        });
+    };
+    let app = App::open();
+    let preset = |preset| {
+        let core = app.controller.core().unwrap();
+        let settings = StreamSettings {
+            preset,
+            ..core.settings()
+        };
+        core.set_settings(settings).unwrap();
+    };
+    screen(&app, 1920, 1080, 60);
+    preset(hestia_core::Preset::Quality);
+    app.host.state().on_disconnect = "keeps_app";
+    app.controller.launch(APP);
+    back(&app, 1);
+    // Reports are named after the second their stream started in.
+    std::thread::sleep(Duration::from_secs(1));
+    app.shown().fullscreen = true;
+    app.settle();
+    assert_eq!(modes(&app), ["1920x1080x60"], "nothing changed");
+
+    // Plugged in, and the window moves there.
+    screen(&app, 2560, 1440, 144);
+    app.wait("fitting page", |shown| {
+        shown.screen == Screen::Launching && shown.busy && shown.lines == [Restart::Screen.status()]
+    });
+    back(&app, 2);
+    assert_eq!(app.host.requests(), ["launch", "resume"], "the app keeps running");
+    assert_eq!(modes(&app)[1], "2560x1440x144");
+    assert!(app.shown().fullscreen);
+    app.wait("toast", |shown| {
+        shown.toasts.iter().any(|t| t.contains(Restart::Screen.notice()))
+    });
+
+    // Only for moments, as while a cable is plugged in.
+    for _ in 0..4 {
+        screen(&app, 1920, 1080, 60);
+        std::thread::sleep(Duration::from_millis(40));
+        screen(&app, 2560, 1440, 144);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.settle();
+    assert_eq!(modes(&app).len(), 2);
+
+    // And back, as often as it takes. A drop in between still resumes.
+    screen(&app, 1920, 1080, 60);
+    back(&app, 3);
+    app.host.drop_stream();
+    app.wait_reconnecting();
+    back(&app, 4);
+    screen(&app, 3840, 2160, 120);
+    back(&app, 5);
+    assert_eq!(modes(&app)[2..], ["1920x1080x60", "1920x1080x60", "3840x2160x120"]);
+    let why = "ended: the screen changed, 2560x1440 at 144 fps fits it";
+    assert!(app.reports().iter().any(|report| report.contains(why)));
+
+    // A mode the user picked stays. So does a stream whose end would close the
+    // app, run the host's commands, or do nobody knows what.
+    let mut streams = 5;
+    for (what, on_disconnect) in [
+        (hestia_core::Preset::Custom, "keeps_app"),
+        (hestia_core::Preset::Quality, "ends_app"),
+        (hestia_core::Preset::Quality, "runs_commands"),
+        (hestia_core::Preset::Quality, ""),
+    ] {
+        app.controller.stream_disconnect();
+        app.wait("report", |shown| shown.screen == Screen::Report);
+        preset(what);
+        app.host.state().on_disconnect = on_disconnect;
+        app.controller.launch(APP);
+        streams += 1;
+        back(&app, streams);
+        screen(&app, 1280 + 2 * streams as u32, 720, 60);
+        app.settle();
+        assert_eq!(modes(&app).len(), streams, "{on_disconnect}");
+        assert_eq!(app.shown().screen, Screen::Stream);
+    }
+    *crate::platform::TEST_SCREEN.lock().unwrap() = None;
 }
