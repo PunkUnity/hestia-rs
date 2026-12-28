@@ -1083,6 +1083,28 @@ fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
         told(2);
     }
 
+    // The app is off the screen, so the microphone is closed, when the notice
+    // had its turn: it comes once the microphone is open again.
+    let app = app_with_microphone();
+    let is_on = |t: &String| t.contains(super::microphone::IS_ON);
+    app.controller.toast_for("one", Duration::from_secs(10));
+    app.controller.launch(APP);
+    app.wait("microphone", |shown| {
+        shown.screen == Screen::Stream && shown.microphone == Some(true)
+    });
+    assert!(app.host.heard());
+    app.controller.app_visible(false);
+    app.controller.toast_for("two", Duration::from_secs(1));
+    app.wait("next message", |shown| shown.toasts.iter().any(|t| t == "two"));
+    assert!(!app.shown().toasts.iter().any(is_on));
+    app.controller.app_visible(true);
+    app.wait("notice", |shown| shown.toasts.last().is_some_and(is_on));
+    // Muted: it goes at once.
+    let muted = Instant::now();
+    app.controller.toggle_microphone();
+    app.wait("no notice", |shown| shown.toasts.last().is_some_and(String::is_empty));
+    assert!(muted.elapsed() < Duration::from_secs(2));
+
     // Without one, nothing says that the host can hear it.
     NO_MICROPHONE.store(true, Ordering::Relaxed);
     let app = app_with_microphone();

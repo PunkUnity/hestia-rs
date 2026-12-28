@@ -10,6 +10,7 @@ use hestia_core::stream::MicrophoneSender;
 #[cfg(not(test))]
 use hestia_media::microphone::Microphone;
 
+use super::notes::Kind;
 #[cfg(test)]
 use super::resume_tests::Microphone;
 use super::{Controller, Shared, spawn};
@@ -69,6 +70,7 @@ impl Controller {
             // Closing waits for the device.
             spawn("hestia-microphone-stop", move || drop(open));
             self.show_microphone(generation);
+            self.drop_untrue_notes();
         } else {
             self.open_microphone(generation);
         }
@@ -140,7 +142,31 @@ impl Controller {
                 return;
             }
         }
-        self.toast_for(IS_ON, Duration::from_secs(4));
+        // It may wait for another message, and be off by then.
+        let kind = Kind::Microphone { generation };
+        self.note(kind, IS_ON.into(), Duration::from_secs(4), true);
+    }
+
+    /// On, as the stream's menu says: also while the app is off the screen.
+    pub(super) fn microphone_is_on(&self, generation: u64) -> bool {
+        let guard = self.active_stream();
+        guard
+            .as_ref()
+            .is_some_and(|a| a.generation == generation && a.microphone.state() == Some(true))
+    }
+
+    /// Whether the notice is still true now that its turn has come. With the
+    /// app off the screen, it is for when the microphone opens again.
+    pub(super) fn microphone_notice_holds(&self, generation: u64) -> bool {
+        let mut guard = self.active_stream();
+        let Some(active) = guard.as_mut().filter(|a| a.generation == generation) else {
+            return false;
+        };
+        let microphone = &mut active.microphone;
+        if microphone.waiting {
+            microphone.told = false;
+        }
+        microphone.open.is_some()
     }
 
     fn microphone_failed(self: &Shared, generation: u64, error: &str) {
@@ -152,6 +178,7 @@ impl Controller {
             active.microphone.open = None;
             active.microphone.waiting = false;
         }
+        self.drop_untrue_notes();
         self.toast(format!("The microphone is off: {error}"));
         self.show_microphone(generation);
     }

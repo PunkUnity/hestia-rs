@@ -23,6 +23,10 @@ pub(super) enum Kind {
     Banner {
         generation: u64,
     },
+    /// The host hears the microphone, while it does so in stream `generation`.
+    Microphone {
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,10 +111,15 @@ impl NoteQueue {
     }
 
     /// Drops the banners of streams other than `live` (the running stream, if
-    /// any). Returns the id of such a banner still showing, for the caller to
-    /// end now, so toasts after a stream don't wait behind a hidden banner.
-    pub(super) fn drop_banners(&mut self, live: Option<u64>) -> Option<u64> {
-        let stale = |n: &Note| matches!(n.kind, Kind::Banner { generation } if Some(generation) != live);
+    /// any), and microphone notices unless its microphone is on. Returns the
+    /// id of such a message still showing, for the caller to end now, so
+    /// toasts after a stream don't wait behind it.
+    pub(super) fn drop_untrue(&mut self, live: Option<u64>, microphone_on: bool) -> Option<u64> {
+        let stale = |n: &Note| match n.kind {
+            Kind::Toast => false,
+            Kind::Banner { generation } => Some(generation) != live,
+            Kind::Microphone { generation } => Some(generation) != live || !microphone_on,
+        };
         self.waiting.retain(|n| !stale(n));
         self.showing.as_ref().filter(|(n, _)| stale(n)).map(|(n, _)| n.id)
     }
@@ -136,21 +145,26 @@ impl Controller {
         }
     }
 
-    /// Clears what a stream left in the queue once it has ended.
-    pub(super) fn drop_ended_stream_notes(self: &Shared) {
+    /// Clears what is no longer true once a stream has ended or its
+    /// microphone is off.
+    pub(super) fn drop_untrue_notes(self: &Shared) {
         let live = self.live_stream_generation();
-        let showing = self.notes().drop_banners(live);
+        let microphone_on = live.is_some_and(|generation| self.microphone_is_on(generation));
+        let showing = self.notes().drop_untrue(live, microphone_on);
         if let Some(id) = showing {
-            log::info!("message {id} was the ended stream's banner");
+            log::info!("message {id} is no longer true");
             self.note_done(id);
         }
     }
 
     fn show_note(self: &Shared, note: Note) {
-        // A banner for a stream that has already ended is dropped.
-        if let Kind::Banner { generation } = note.kind
-            && !self.stream_is(generation)
-        {
+        // Dropped if it stopped being true while it waited.
+        let holds = match note.kind {
+            Kind::Toast => true,
+            Kind::Banner { generation } => self.stream_is(generation),
+            Kind::Microphone { generation } => self.microphone_notice_holds(generation),
+        };
+        if !holds {
             return self.note_done(note.id);
         }
         log::info!(
@@ -162,7 +176,7 @@ impl Controller {
         );
         let text = note.text.clone();
         match note.kind {
-            Kind::Toast => self.ui(move |ui| ui.set_toast(text)),
+            Kind::Toast | Kind::Microphone { .. } => self.ui(move |ui| ui.set_toast(text)),
             Kind::Banner { .. } => self.ui(move |ui| ui.set_stream_banner(text)),
         }
         let c = self.clone();
@@ -176,7 +190,7 @@ impl Controller {
         };
         log::info!("message {id} ended; next: {:?}", next.as_ref().map(|n| n.id));
         match finished.kind {
-            Kind::Toast => self.ui(|ui| ui.set_toast(String::new())),
+            Kind::Toast | Kind::Microphone { .. } => self.ui(|ui| ui.set_toast(String::new())),
             Kind::Banner { .. } => self.ui(|ui| ui.set_stream_banner(String::new())),
         }
         if let Some(next) = next {
@@ -214,6 +228,24 @@ mod tests {
         let next = next.unwrap();
         assert_eq!(next.text, "two");
         assert_eq!(q.done_at(next.id, t + S + S).unwrap().1, None);
+    }
+
+    #[test]
+    fn a_microphone_notice_goes_when_the_microphone_is_off() {
+        let kind = Kind::Microphone { generation: 1 };
+        // Waiting behind another message.
+        let mut q = NoteQueue::default();
+        let first = shown(q.push(Kind::Toast, "one".into(), S, true));
+        q.push(kind.clone(), "on".into(), S, true);
+        assert_eq!(q.drop_untrue(Some(1), true), None);
+        assert_eq!(q.waiting.len(), 1);
+        assert_eq!(q.drop_untrue(Some(1), false), None);
+        assert_eq!(q.done(first.id).unwrap().1, None);
+        // Showing: the caller ends it.
+        let notice = shown(q.push(kind, "on".into(), S, true));
+        assert_eq!(q.drop_untrue(Some(1), true), None);
+        assert_eq!(q.drop_untrue(Some(1), false), Some(notice.id));
+        assert_eq!(q.drop_untrue(Some(2), true), Some(notice.id));
     }
 
     #[test]
@@ -314,9 +346,9 @@ mod tests {
         );
         assert_eq!(q.push_at(Kind::Toast, "closed".into(), S, false, t), Push::Wait);
         // While the stream runs, its banner stays.
-        assert_eq!(q.drop_banners(Some(1)), None);
+        assert_eq!(q.drop_untrue(Some(1), false), None);
         // Once it ended, the showing banner ends now and the waiting one goes.
-        assert_eq!(q.drop_banners(None), Some(banner.id));
+        assert_eq!(q.drop_untrue(None, false), Some(banner.id));
         let (finished, next) = q.done_at(banner.id, t).expect("banner was showing");
         assert_eq!(finished.id, banner.id);
         assert_eq!(next.map(|n| n.text), Some("closed".to_string()));

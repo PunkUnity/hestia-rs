@@ -1929,7 +1929,7 @@ impl Controller {
                 ui.set_stream_microphone(None);
             });
             c.apply_stream_guard();
-            c.drop_ended_stream_notes();
+            c.drop_untrue_notes();
             if let Some(resume) = resume {
                 if c.launch_current(resume.seq) {
                     info!("resuming the stream after: {}", resume.reason);
