@@ -24,6 +24,8 @@ pub(super) struct Launch {
     pub resumed: bool,
     /// Resumed with the microphone off, as it was before the drop.
     pub microphone_off: bool,
+    /// The frame rate asked for, when this device decodes only a lower one.
+    pub asked_fps: Option<u32>,
 }
 
 pub(super) const RESUME_STATUS: &str = "The connection to the host was lost. Reconnecting…";
@@ -100,6 +102,15 @@ impl Launch {
         }
     }
 
+    pub fn rate_notice(&self, settings: &StreamSettings) -> Option<String> {
+        self.asked_fps.map(|asked| {
+            format!(
+                "This device can't decode {}×{} at {asked} fps. Streaming at {} fps.",
+                settings.width, settings.height, settings.fps
+            )
+        })
+    }
+
     pub fn status(self, now: Instant, connected: Instant, picture_ready: bool) -> LaunchStatus {
         let minimum_left = MINIMUM_DISPLAY.saturating_sub(now.duration_since(self.shown_at));
         if !minimum_left.is_zero() {
@@ -156,6 +167,7 @@ mod tests {
             hdr_fallback: false,
             resumed: false,
             microphone_off: false,
+            asked_fps: None,
         };
         let early = start + Duration::from_millis(450);
         assert_eq!(
@@ -185,6 +197,7 @@ mod tests {
             hdr_fallback: false,
             resumed: false,
             microphone_off: false,
+            asked_fps: None,
         };
         assert!(Resume::wanted(true, true, &first));
         assert!(!Resume::wanted(false, true, &first), "the user or the host ended it");
@@ -254,6 +267,7 @@ mod tests {
             hdr_fallback: false,
             resumed: false,
             microphone_off: false,
+            asked_fps: None,
         };
 
         let host = |codec_mode_support| ServerInfo {

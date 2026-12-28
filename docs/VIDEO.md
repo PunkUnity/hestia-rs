@@ -81,6 +81,10 @@ next backlog.
 stream starts and tells the host which formats it can take. For SDR,
 turning off **Hardware decoding** selects the OpenH264 fallback.
 
+On Android, when no hardware decoder takes the requested resolution at the
+requested frame rate, the stream runs at the highest lower rate (144, 120, 90, 60
+or 30 fps) that one takes, and a notice says so.
+
 ### Codec "Auto"
 
 With **Codec** on Auto and at least two SDR codecs shared with the host, Hestia

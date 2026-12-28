@@ -1200,6 +1200,7 @@ impl Controller {
                 hdr_fallback: false,
                 resumed: resume.is_some(),
                 microphone_off: resume.as_ref().is_some_and(|r| r.microphone_off),
+                asked_fps: None,
             };
 
             // This display, landscape (streams are), else the window.
@@ -1347,6 +1348,10 @@ impl Controller {
                             let mut effective = settings.clone();
                             let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info)
                                 .map_err(CoreError::Invalid)?;
+                            launch.asked_fps = (effective.fps != settings.fps).then_some(settings.fps);
+                            if let Some(notice) = launch.rate_notice(&effective) {
+                                report::lock(&session_report).field("Launch", "frame rate", notice);
+                            }
                             launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
                             if launch.hdr_fallback {
                                 report::lock(&session_report).field(
