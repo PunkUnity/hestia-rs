@@ -665,6 +665,7 @@ impl View for SlintView<'_> {
         w.set_cfg_allow_tearing(form.allow_tearing);
         w.set_cfg_system_keys(form.system_keys);
         w.set_cfg_controller_model(form.controller_model);
+        w.set_cfg_controller_rumble(form.controller_rumble);
         w.set_cfg_device_motion(form.device_motion);
         w.set_cfg_frame_pacing(form.frame_pacing);
         w.set_cfg_show_video_through_loss(form.show_video_through_loss);
@@ -713,6 +714,7 @@ impl View for SlintView<'_> {
             allow_tearing: w.get_cfg_allow_tearing(),
             system_keys: w.get_cfg_system_keys(),
             controller_model: w.get_cfg_controller_model(),
+            controller_rumble: w.get_cfg_controller_rumble(),
             device_motion: w.get_cfg_device_motion(),
             frame_pacing: w.get_cfg_frame_pacing(),
             show_video_through_loss: w.get_cfg_show_video_through_loss(),

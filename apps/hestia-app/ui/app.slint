@@ -384,6 +384,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-allow-tearing: false;
     in-out property <bool> cfg-system-keys: true;
     in-out property <int> cfg-controller-model;
+    in-out property <bool> cfg-controller-rumble: true;
     in-out property <bool> cfg-device-motion;
     in-out property <int> cfg-frame-pacing;
     in-out property <bool> cfg-show-video-through-loss: false;
@@ -1040,6 +1041,7 @@ export component AppWindow inherits Window {
             allow-tearing <=> root.cfg-allow-tearing;
             system-keys <=> root.cfg-system-keys;
             controller-model <=> root.cfg-controller-model;
+            controller-rumble <=> root.cfg-controller-rumble;
             device-motion <=> root.cfg-device-motion;
             frame-pacing <=> root.cfg-frame-pacing;
             theme <=> root.cfg-theme;

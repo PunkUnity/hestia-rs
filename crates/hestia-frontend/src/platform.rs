@@ -53,6 +53,7 @@ pub(crate) use gamepads::TEST_STREAMS;
 pub use gamepads::controller_deadzones;
 #[cfg(target_os = "android")]
 pub(crate) use gamepads::release_android_gamepads;
+pub(crate) use gamepads::set_controller_rumble;
 #[cfg(target_os = "linux")]
 pub(crate) use gamepads::streaming;
 pub use gamepads::{

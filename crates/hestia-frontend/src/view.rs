@@ -270,6 +270,7 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
         allow_tearing: s.allow_tearing,
         system_keys: s.system_keys,
         controller_model: s.controller_model.map_or(0, |model| model as i32),
+        controller_rumble: s.controller_rumble,
         device_motion: s.device_motion,
         frame_pacing: index(hestia_core::FramePacing::ALL.iter().position(|&p| p == s.frame_pacing)),
         show_video_through_loss: s.show_video_through_loss,
@@ -391,6 +392,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         controller_model: hestia_core::stream::input::ControllerModel::ALL
             .into_iter()
             .find(|m| *m as i32 == form.controller_model),
+        controller_rumble: form.controller_rumble,
         device_motion: form.device_motion,
         frame_pacing: hestia_core::FramePacing::ALL
             .get(form.frame_pacing as usize)
@@ -479,6 +481,7 @@ mod mode_tests {
         s.system_keys = false;
         s.frame_pacing = hestia_core::FramePacing::Balanced;
         s.controller_model = Some(hestia_core::stream::input::ControllerModel::DualShock4);
+        s.controller_rumble = false;
         s.device_motion = true;
         s.show_video_through_loss = true;
         s.strict_gpu_only = true;

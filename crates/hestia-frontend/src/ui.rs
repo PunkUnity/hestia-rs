@@ -202,6 +202,7 @@ pub struct SettingsForm {
     pub system_keys: bool,
     pub frame_pacing: i32,
     pub controller_model: i32,
+    pub controller_rumble: bool,
     pub device_motion: bool,
     pub show_video_through_loss: bool,
     pub strict_gpu_only: bool,

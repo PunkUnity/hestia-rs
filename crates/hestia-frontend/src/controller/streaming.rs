@@ -1355,6 +1355,7 @@ impl Controller {
             self.open_microphone(generation);
         }
         let pad = launched.settings.onscreen_controller;
+        platform::set_controller_rumble(launched.settings.controller_rumble);
         platform::set_device_motion(launched.settings.device_motion);
         if clipboard && launched.settings.clipboard_sync && !view_only {
             self.start_clipboard_sync(generation, clipboard_host);

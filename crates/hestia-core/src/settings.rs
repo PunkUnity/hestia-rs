@@ -440,6 +440,8 @@ pub struct StreamSettings {
     pub onscreen_controller: bool,
     /// None reports each physical controller as detected.
     pub controller_model: Option<hestia_stream::input::ControllerModel>,
+    /// Pass the host's rumble on to controllers.
+    pub controller_rumble: bool,
     /// Controllers without motion sensors use this device's (Android).
     pub device_motion: bool,
     pub orientation: StreamOrientation,
@@ -504,6 +506,7 @@ impl Default for StreamSettings {
             touch_mode: None,
             onscreen_controller: false,
             controller_model: None,
+            controller_rumble: true,
             device_motion: false,
             orientation: StreamOrientation::Landscape,
             shortcuts: crate::shortcuts::Shortcuts::default(),
@@ -556,6 +559,11 @@ impl StreamSettings {
             "Settings",
             "on-screen controller",
             if self.onscreen_controller { "on" } else { "off" },
+        );
+        r.field(
+            "Settings",
+            "controller rumble",
+            if self.controller_rumble { "on" } else { "off" },
         );
         r.field("Settings", "preset", self.preset.label());
         r.field("Settings", "video scale", self.video_scale.label());
@@ -708,6 +716,7 @@ mod tests {
         assert_eq!(partial.width, 1920);
         assert_eq!(partial.frame_pacing, FramePacing::MinLatency);
         assert_eq!(partial.controller_model, None);
+        assert!(partial.controller_rumble);
         assert_eq!(partial.bitrate_for_network(true), partial.bitrate_kbps);
         assert!(partial.show_stats_overlay);
         assert_eq!(partial.stats_layout, StatsLayout::Horizontal);

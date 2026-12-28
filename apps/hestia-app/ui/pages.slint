@@ -1562,6 +1562,7 @@ export component SettingsPage inherits Page {
     in-out property <bool> allow-tearing;
     in-out property <bool> system-keys;
     in-out property <int> controller-model;
+    in-out property <bool> controller-rumble;
     in-out property <bool> device-motion;
     in-out property <int> frame-pacing;
     in-out property <bool> show-video-through-loss;
@@ -1632,9 +1633,10 @@ export component SettingsPage inherits Page {
     private property <int> controller-tester-row: root.gamepad-row + root.gamepad-actions.length;
     private property <int> deadzones-row: root.controller-tester-row + 1;
     private property <int> controller-model-row: root.deadzones-row + 1;
-    private property <int> source-row: root.controller-model-row + 1;
+    private property <int> rumble-row: root.controller-model-row + 1;
+    private property <int> source-row: root.rumble-row + 1;
     // Never on the same platform as the one above.
-    private property <int> device-motion-row: root.controller-model-row + 1;
+    private property <int> device-motion-row: root.rumble-row + 1;
     private property <int> tester-return;
     in-out property <bool> testing-controller;
 
@@ -1696,7 +1698,7 @@ export component SettingsPage inherits Page {
     // 7, Direct video (19), 8, Allow tearing (34), Video through losses (28),
     // Strict GPU-only (48), Vulkan Video decoding (49, desktop), 9…14,
     // Vulkan Video (47), Host audio (16), Microphone (29), Media encryption (44), Optimize (17), 18,
-    // saved profiles (100…), keyboard shortcuts (25…27, 30, 90), controller shortcuts, tester, deadzones and source (50…56), Report (20),
+    // saved profiles (100…), keyboard shortcuts (25…27, 30, 90), controller shortcuts, tester, deadzones, model, rumble and source (50…59), Report (20),
     // Statistics overlay (40, 45, 46), 21…23, then Debug (31…33) once unlocked.
     property <int> nav: -1;
     focus-first => {
@@ -1725,7 +1727,7 @@ export component SettingsPage inherits Page {
     }
     property <int> keyboard-count: root.physical-keyboard ? 3 : 0;
     property <int> shortcut-count: root.keyboard-count + root.gamepad-actions.length
-        + (root.tester-available ? (root.android ? 4 : 3) : 0) + (root.desktop-gamepads ? 1 : 0);
+        + (root.tester-available ? (root.android ? 5 : 4) : 0) + (root.desktop-gamepads ? 1 : 0);
     property <int> debug-count: root.debug-options ? 3 : 0;
     changed debug-options => {
         if (!root.debug-options && root.nav >= 31 && root.nav <= 33) {
@@ -2698,6 +2700,14 @@ export component SettingsPage inherits Page {
                             nav(k) => { return root.move(root.controller-model-row, k); }
                             entered => { root.nav = root.controller-model-row; }
                             open => { root.sheet = root.controller-model-row; }
+                        }
+                        SwitchRow {
+                            label: "Controller rumble";
+                            hint: "Vibrate when the game asks for it";
+                            checked <=> root.controller-rumble;
+                            want-focus: root.at(root.rumble-row);
+                            nav(k) => { return root.move(root.rumble-row, k); }
+                            entered => { root.nav = root.rumble-row; }
                         }
                         if root.android: SwitchRow {
                             label: "Use this device's motion sensors";

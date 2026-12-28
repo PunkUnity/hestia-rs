@@ -198,15 +198,16 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   L3/R3), d-pad, A/B/X/Y, bumpers, analog triggers, Back/Home/Start, every
   finger independent; under the picture in portrait. It takes a controller
   slot like a physical one.
-- **Game controllers**: up to four, with rumble. On Android, rumble goes to
-  the controller's motor or the phone's. On desktop Linux, controllers are
-  read straight from evdev (no SDL or libudev), with force feedback and hot
-  plugging. Virtual keyboards that announce gamepad buttons (uinput tools)
-  don't take a slot. Outside a stream on Linux and Android, use the D-pad
-  to navigate menus, A to confirm and B to go back.
-  Linux also supports the left stick. Hold a direction to repeat, press
-  LB/RB to page through hosts or apps and jump between settings groups,
-  or press X on a host to open its options.
+- **Game controllers**: up to four, with rumble. To stop it on this device,
+  turn off **Settings → Controllers → Controller rumble** and select **Save**.
+  Do that if a TV restarts its apps when a controller rumbles. On desktop
+  Linux, controllers are read straight from evdev (no SDL or libudev), with
+  force feedback and hot plugging. Virtual keyboards that announce gamepad
+  buttons (uinput tools) don't take a slot. Outside a stream on Linux and
+  Android, use the D-pad to navigate menus, A to confirm and B to go back.
+  Linux also supports the left stick. Hold a direction to repeat, press LB/RB
+  to page through hosts or apps and jump between settings groups, or press X on
+  a host to open its options.
 - **Navigation sounds** play when you move, confirm or go back with a
   keyboard, controller or TV remote. To mute them on this device, turn off
   **Settings → Appearance → Navigation sounds** and select **Save**.

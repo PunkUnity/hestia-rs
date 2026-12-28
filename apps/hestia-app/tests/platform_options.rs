@@ -280,7 +280,7 @@ fn settings_follow_the_decoder_and_platform() {
     ui.set_screen(3);
     ui.show().unwrap();
     // Slint excludes clipped controls from accessibility queries.
-    ui.window().set_size(slint::LogicalSize::new(1180.0, 3400.0));
+    ui.window().set_size(slint::LogicalSize::new(1180.0, 3600.0));
     row(&ui, "Orientation", false);
     row(&ui, "Direct video", false);
     row(&ui, "Zero-copy video", false);
@@ -897,10 +897,15 @@ fn android_motion_sensors_can_be_lent_with_a_gamepad() {
     press(Key::UpArrow);
     press(Key::Return);
     assert!(ui.get_cfg_device_motion());
-    // Above it is the virtual controller, then back.
+    // Above it is the rumble switch, then the virtual controller, then back.
+    assert!(ui.get_cfg_controller_rumble());
+    press(Key::UpArrow);
+    press(Key::Return);
+    assert!(!ui.get_cfg_controller_rumble());
     press(Key::UpArrow);
     press(Key::RightArrow);
     assert_eq!(ui.get_cfg_controller_model(), 1);
+    press(Key::DownArrow);
     press(Key::DownArrow);
     press(Key::Return);
     assert!(!ui.get_cfg_device_motion());
@@ -944,12 +949,12 @@ fn linux_controller_source_can_be_changed_with_a_gamepad_and_saved() {
     settle();
     assert_eq!(ui.get_cfg_gamepad_source(), GamepadSource::Direct.index());
     press(Key::DownArrow);
-    // Jump to Controllers, then move past the tester, the deadzones and the
-    // virtual controller.
+    // Jump to Controllers, then move past the tester, the deadzones, the
+    // virtual controller and the rumble switch.
     for _ in 0..9 {
         press(Key::PageDown);
     }
-    for _ in 0..3 {
+    for _ in 0..4 {
         press(Key::DownArrow);
     }
     row(&ui, "Controller source", true);
