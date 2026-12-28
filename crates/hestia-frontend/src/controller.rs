@@ -217,6 +217,12 @@ pub type Shared = Arc<Controller>;
 const RUNNING_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const RUNNING_CHECK_LIMIT: Duration = Duration::from_secs(60);
 
+/// Whether the grid can show which app runs. One added on the host since the
+/// list was read has no card here, so there is nothing to resume or quit.
+fn lists(apps: &[AppInfo], running_app: u32) -> bool {
+    running_app != 0 && apps.iter().any(|app| app.id == running_app)
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
         warn!("failed to spawn {name}: {e}");
@@ -1039,7 +1045,9 @@ impl Controller {
                 state.apps.clone_from(&apps);
             }
             let cards = apps.iter().map(|app| view::app_card(app, running_app)).collect();
+            let listed = lists(&apps, running_app);
             c.ui_for_apps(generation, &id, move |_, ui| {
+                ui.set_app_running(listed);
                 ui.set_apps(cards);
                 ui.set_apps_loading(false);
             });
@@ -1106,8 +1114,12 @@ impl Controller {
                     let controller = c.clone();
                     let id = id.clone();
                     c.ui(move |ui| {
-                        if controller.state().current_host.as_deref() == Some(id.as_str()) {
-                            ui.set_app_running(running_app != 0);
+                        let listed = {
+                            let st = controller.state();
+                            (st.current_host.as_deref() == Some(id.as_str())).then(|| lists(&st.apps, running_app))
+                        };
+                        if let Some(listed) = listed {
+                            ui.set_app_running(listed);
                             ui.set_running_app(running_app);
                         }
                     });

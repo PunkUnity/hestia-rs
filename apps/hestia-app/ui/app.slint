@@ -606,6 +606,9 @@ export component AppWindow inherits Window {
     changed pair-failed => {
         if (root.pair-failed && !root.pair-otp-mode && root.pair-visible && Nav.keyboard) {
             root.dlg = 2;
+        } else if (!root.pair-failed && !root.pair-otp-mode && root.dlg == 2) {
+            // "Try again" is gone.
+            root.dlg = 1;
         }
     }
 

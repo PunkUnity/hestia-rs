@@ -1367,6 +1367,12 @@ export component SessionPage inherits Page {
 
     // Focus: 0 Back / Cancel, 1 Quit app.
     property <int> nav: -1;
+    changed busy => {
+        // "Quit app" is gone.
+        if (root.busy && root.nav == 1) {
+            root.nav = 0;
+        }
+    }
     focus-first => {
         if (root.nav == -1) {
             root.nav = 0;
@@ -3103,6 +3109,20 @@ export component ToolsPage inherits Page {
         root.nav = -1;
     }
     property <int> command-count: root.commands.length;
+    // The rows change when the host answers: the focus goes to what is there.
+    changed command-count => {
+        if (root.nav == 3 && root.command-count > 0) {
+            root.nav = 100;
+        } else if (root.nav >= 100 + root.command-count) {
+            root.nav = root.command-count > 0 ? 99 + root.command-count : 3;
+        }
+    }
+    property <int> diagnostics-count: root.diagnostics.length;
+    changed diagnostics-count => {
+        if (root.nav == 8 && root.diagnostics-count == 0) {
+            root.nav = 7;
+        }
+    }
     pure function next(i: int) -> int {
         return i == 9 ? 0 : i == 0 ? 1 : i == 1 ? 10 : i == 10 ? 2
             : i == 2 ? 11 : i == 11 ? (root.command-count > 0 ? 100 : 3)

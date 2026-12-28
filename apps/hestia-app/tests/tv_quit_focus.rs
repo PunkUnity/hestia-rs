@@ -440,3 +440,81 @@ fn add_host_dialog_restores_the_header_button() {
     press(&ui, Key::Return);
     assert!(ui.get_add_visible());
 }
+
+#[test]
+fn trying_to_pair_again_leaves_the_remote_on_cancel() {
+    let ui = tv_window();
+    let retried = Rc::new(Cell::new(0));
+    let retries = retried.clone();
+    ui.on_pair_retry(move || retries.set(retries.get() + 1));
+    let cancelled = Rc::new(Cell::new(false));
+    let cancel = cancelled.clone();
+    ui.on_pair_cancel(move || cancel.set(true));
+    settle();
+    // With a remote, not by touch.
+    press(&ui, Key::DownArrow);
+    ui.set_pair_visible(true);
+    ui.set_pair_busy(true);
+    settle();
+    ui.set_pair_busy(false);
+    ui.set_pair_failed(true);
+    settle();
+    press(&ui, Key::Return);
+    assert_eq!(retried.get(), 1, "a failure puts the focus on Try again");
+    ui.set_pair_failed(false);
+    ui.set_pair_busy(true);
+    settle();
+    press(&ui, Key::Return);
+    assert!(cancelled.get(), "Cancel is all there is while it tries");
+}
+
+#[test]
+fn quitting_an_app_after_a_stream_leaves_the_remote_on_cancel() {
+    let ui = tv_window();
+    let quit = Rc::new(Cell::new(0));
+    let quits = quit.clone();
+    ui.on_quit_app(move || quits.set(quits.get() + 1));
+    let left = Rc::new(Cell::new(0));
+    let back = left.clone();
+    ui.on_back_to_apps(move || back.set(back.get() + 1));
+    ui.set_session_busy(false);
+    ui.set_screen(2);
+    settle();
+    for key in [Key::DownArrow, Key::RightArrow, Key::Return] {
+        press(&ui, key);
+    }
+    assert_eq!((quit.get(), left.get()), (1, 0));
+    ui.set_session_busy(true);
+    settle();
+    press(&ui, Key::Return);
+    assert_eq!((quit.get(), left.get()), (1, 1));
+}
+
+#[test]
+fn the_remote_stays_on_the_server_commands_when_they_arrive() {
+    let ui = tv_window();
+    ui.set_screen(5);
+    let ran = Rc::new(Cell::new(0));
+    let last = ran.clone();
+    ui.on_tools_run_command(move |id| last.set(id));
+    settle();
+    // Status, web UI, report, HDR check, recover, bandwidth, "Checking…".
+    for _ in 0..7 {
+        press(&ui, Key::DownArrow);
+    }
+    let command = |id: i32| hestia_app::CommandRow {
+        id,
+        name: format!("Command {id}").into(),
+        ..Default::default()
+    };
+    ui.set_tools_commands(ModelRc::new(VecModel::from(vec![command(7), command(8)])));
+    settle();
+    press(&ui, Key::Return);
+    assert_eq!(ran.replace(0), 7);
+    // The last one goes away.
+    press(&ui, Key::DownArrow);
+    ui.set_tools_commands(ModelRc::new(VecModel::from(vec![command(7)])));
+    settle();
+    press(&ui, Key::Return);
+    assert_eq!(ran.get(), 7);
+}
