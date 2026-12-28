@@ -40,6 +40,7 @@ struct Shown {
     mouse_capture: (bool, bool),
     running_app: Option<u32>,
     microphone: Option<bool>,
+    tools_clipboard: String,
 }
 
 struct Window(Arc<Mutex<Shown>>);
@@ -96,6 +97,9 @@ impl View for Window {
     fn set_stream_microphone(&self, on: Option<bool>) {
         self.shown().microphone = on;
     }
+    fn set_tools_clipboard_text(&self, text: String) {
+        self.shown().tools_clipboard = text;
+    }
     fn stream_show_stats(&self) -> bool {
         false
     }
@@ -121,7 +125,7 @@ impl View for Window {
 
     ignored! {
         (bool) set_window_fullscreen set_starting set_debug_options set_debug_verbose_log set_scanning set_add_visible set_add_busy set_pair_visible set_pair_busy set_pair_failed set_pair_otp_mode set_host_edit_visible set_host_hermes set_apps_loading set_app_running set_report_can_send set_report_busy set_tools_loading set_tools_busy set_tools_display_allowed set_tools_commands_allowed set_tools_clipboard_allowed set_stream_show_stats set_stream_menu_open set_has_touch_input set_stream_pad_visible set_stream_clipboard set_stream_zoom_mode set_stream_keyboard_open set_stream_show_menu_button set_stream_soft_keyboard set_stream_pointer_capture_available set_physical_keyboard;
-        (String) set_starting_text set_version_text set_client_id set_data_dir set_debug_info set_add_error set_add_address set_pair_host_name set_pair_pin set_pair_status set_otp_pin set_otp_passphrase set_host_name show_shared_band_warning set_host_edit_name set_host_edit_address set_host_edit_connection_name set_host_edit_error set_host_detail set_session_title set_session_subtitle set_report_title set_report_path set_report_export_label set_tools_message set_tools_display_status set_tools_clipboard_text set_tools_permissions set_stream_stats set_stream_status set_stream_banner set_settings_host_name;
+        (String) set_starting_text set_version_text set_client_id set_data_dir set_debug_info set_add_error set_add_address set_pair_host_name set_pair_pin set_pair_status set_otp_pin set_otp_passphrase set_host_name show_shared_band_warning set_host_edit_name set_host_edit_address set_host_edit_connection_name set_host_edit_error set_host_detail set_session_title set_session_subtitle set_report_title set_report_path set_report_export_label set_tools_message set_tools_display_status set_tools_permissions set_stream_stats set_stream_status set_stream_banner set_settings_host_name;
         (Vec<HostCard>) set_hosts;
         (Vec<String>) set_host_edit_connections set_host_chips set_apps_profile_options set_report_summary set_report_log_tail set_tools_diagnostics set_tools_status_lines;
         (Vec<AppCard>) set_apps;
@@ -221,6 +225,9 @@ struct HostState {
     /// The `/launch`, `/resume` and `/cancel` requests, with the reports saved by then.
     requests: Vec<(String, usize)>,
     https_dropped: u32,
+    /// The tools API keeps its answers back, and how many it has given.
+    tools_held: bool,
+    tools_answers: u32,
     stream: Option<MockHost>,
 }
 
@@ -295,7 +302,15 @@ fn server_info(state: &HostState, https: u16, paired: bool) -> String {
 
 impl FakeHost {
     fn start(reports: PathBuf) -> Self {
-        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // The tools API is on the port after the plain one.
+        let (http, tools) = std::iter::repeat_with(|| {
+            let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let next = http.local_addr().unwrap().port().wrapping_add(1);
+            Some((http, TcpListener::bind((Ipv4Addr::LOCALHOST, next)).ok()?))
+        })
+        .take(100)
+        .find_map(|pair| pair)
+        .expect("two free ports in a row");
         let https = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let state = Arc::new(Mutex::new(HostState::default()));
         let host = Self {
@@ -322,6 +337,22 @@ impl FakeHost {
             .with_single_cert(vec![identity().cert_der().to_vec().into()], key.into())
             .unwrap();
         let config = Arc::new(config);
+        let (tools_config, tools_state) = (config.clone(), state.clone());
+        std::thread::spawn(move || {
+            for socket in tools.incoming().flatten() {
+                let tls = rustls::ServerConnection::new(tools_config.clone()).unwrap();
+                let state = tools_state.clone();
+                std::thread::spawn(move || {
+                    let _ = serve(rustls::StreamOwned::new(tls, socket), |target| {
+                        while state.lock().unwrap().tools_held {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        state.lock().unwrap().tools_answers += 1;
+                        tools_answer(target).into()
+                    });
+                });
+            }
+        });
         std::thread::spawn(move || {
             let mut silenced = Vec::new();
             for socket in https.incoming().flatten() {
@@ -378,6 +409,16 @@ impl FakeHost {
     /// Loses the control connection of the stream running now.
     fn drop_stream(&self) {
         self.state().stream.as_ref().unwrap().hang_up();
+    }
+}
+
+fn tools_answer(target: &str) -> &'static str {
+    match target.trim_start_matches("/api/hestia/v1") {
+        "/client/permissions" => r#"{"ok": true, "permissions": {"server_commands": true, "clipboard_sync": true}}"#,
+        "/commands" => r#"{"commands": [{"id": 3, "name": "Lights off"}]}"#,
+        "/clipboard" => r#"{"ok": true, "text": "from the first host"}"#,
+        "/diagnostics/report" => "Hermes says it is fine",
+        _ => "{}",
     }
 }
 
@@ -1055,4 +1096,58 @@ fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
         stream_with_microphone(true);
         assert!(app.host.heard());
     }
+}
+
+#[test]
+fn the_tools_page_takes_only_its_own_hosts_answers() {
+    let app = App::open();
+    let commands = || app.controller.state().tools_commands.len();
+    app.controller.open_tools();
+    app.until("the host's commands", || commands() == 1);
+    app.controller.tools_fetch_clipboard();
+    app.wait("the host's clipboard", |shown| !shown.tools_clipboard.is_empty());
+
+    // The host is slow this time, and another one's tools are opened.
+    let before = app.host.state().tools_answers;
+    app.host.state().tools_held = true;
+    app.controller.open_tools();
+    app.controller.tools_fetch_clipboard();
+    assert_eq!(commands(), 0);
+    app.wait("an empty page", |shown| shown.tools_clipboard.is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    app.controller.state().current_host = Some("OTHER".into());
+    app.host.state().tools_held = false;
+    app.until("the slow answers", || app.host.state().tools_answers == before + 5);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(commands(), 0, "a tap would run the first host's command on this one");
+    assert_eq!(app.shown().tools_clipboard, "");
+}
+
+#[test]
+fn a_late_host_report_does_not_cover_the_stream() {
+    let app = App::open();
+    app.controller.open_tools();
+    app.controller.tools_host_report();
+    app.wait("the host's report", |shown| shown.screen == Screen::Report);
+    app.host.state().tools_held = true;
+    app.controller.open_tools();
+    app.controller.tools_host_report();
+    app.controller.back_to_apps();
+    app.controller.launch(APP);
+    app.wait("the stream", |shown| shown.screen == Screen::Stream);
+    app.host.state().tools_held = false;
+    app.until("the late report", || app.reports().len() == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(app.shown().screen, Screen::Stream);
+
+    // The app log covers the stream's report only until that is asked for.
+    app.controller.stream_disconnect();
+    app.wait("the stream's report", |shown| shown.screen == Screen::Report);
+    let title = |c: &Controller| c.reports.lock().unwrap().shown().unwrap().title().to_owned();
+    let stream = title(&app.controller);
+    app.controller.ui(|ui| ui.set_screen(Screen::Settings));
+    app.controller.open_app_log();
+    app.until("the app log", || title(&app.controller) == "App log");
+    app.controller.open_last_report();
+    assert_eq!(title(&app.controller), stream);
 }
