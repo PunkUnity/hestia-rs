@@ -1,61 +1,114 @@
 //! Display capabilities and the system window mode used for streaming.
 
+use std::sync::Mutex;
+
 #[cfg(target_os = "android")]
 use super::android::{with_activity, with_helper};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct DisplayHint {
     mode: (u32, u32, u32),
     source: &'static str,
+    /// "HDMI-A-1", empty where that isn't known.
+    connector: String,
 }
 
 /// [`DisplayHint::source`] of a mode the compositor says the screen is in.
 const COMPOSITOR: &str = "Compositor's current mode";
 
 /// This device's display as `(width, height, refresh)`, landscape, for the
-/// streaming presets. As of the start or the last
-/// [`refresh_native_display`]; `None` when it can't be told.
+/// streaming presets. `None` when it can't be told. On Wayland it follows
+/// screens plugged in or set to another mode, and the window to another
+/// screen; elsewhere it is as of the last [`refresh_native_display`].
 pub fn native_display() -> Option<(u32, u32, u32)> {
     native_display_hint().map(|hint| hint.mode)
 }
 
-pub(crate) fn display_hint_source() -> &'static str {
-    native_display_hint().map_or("Window dimensions or defaults, assumed 60 Hz", |hint| hint.source)
+pub(crate) fn display_hint_source() -> String {
+    match native_display_hint() {
+        Some(DisplayHint { source, connector, .. }) if connector.is_empty() => source.to_owned(),
+        Some(DisplayHint { source, connector, .. }) => format!("{source} ({connector})"),
+        None => "Window dimensions or defaults, assumed 60 Hz".to_owned(),
+    }
 }
 
-/// Looks again, for a screen plugged in or set to another mode since. True
-/// if that changed [`native_display`]. Asks the compositor: not for the UI
-/// thread.
+/// Looks again. True if that changed [`native_display`]. May wait for the
+/// compositor: not for the UI thread.
 pub(crate) fn refresh_native_display() -> bool {
     NATIVE.refresh(detect_display)
+}
+
+/// Runs `changed` whenever [`native_display`] changed by itself.
+pub(crate) fn on_native_display_change(changed: impl Fn() + Send + Sync + 'static) {
+    let _ = CHANGED.set(Box::new(changed));
+}
+
+/// The connector of the screen the window is on, from the desktop shell.
+/// Cheap to repeat.
+pub fn set_window_screen(connector: Option<String>) {
+    let mut window = WINDOW_SCREEN.lock().unwrap_or_else(|p| p.into_inner());
+    // Between two screens it is on none.
+    if connector.is_none() || *window == connector {
+        return;
+    }
+    *window = connector;
+    drop(window);
+    let look = std::thread::Builder::new().name("hestia-display".into());
+    if let Err(e) = look.spawn(look_again) {
+        log::warn!("could not look at the display: {e}");
+    }
+}
+
+fn look_again() {
+    if refresh_native_display()
+        && let Some(changed) = CHANGED.get()
+    {
+        changed();
+    }
 }
 
 fn native_display_hint() -> Option<DisplayHint> {
     NATIVE.get(detect_display)
 }
 
-static NATIVE: NativeDisplay = NativeDisplay(std::sync::Mutex::new(None));
+static CHANGED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+static WINDOW_SCREEN: Mutex<Option<String>> = Mutex::new(None);
+static NATIVE: NativeDisplay = NativeDisplay::new();
 
-/// The display found last; `None` before the first look.
-struct NativeDisplay(std::sync::Mutex<Option<Option<DisplayHint>>>);
+struct NativeDisplay {
+    /// The display found last; `None` before the first look.
+    known: Mutex<Option<Option<DisplayHint>>>,
+    /// Held for a whole look, so an older answer can't replace a newer one.
+    looking: Mutex<()>,
+}
 
 impl NativeDisplay {
+    const fn new() -> Self {
+        Self {
+            known: Mutex::new(None),
+            looking: Mutex::new(()),
+        }
+    }
+
     fn get(&self, detect: impl FnOnce() -> Option<DisplayHint>) -> Option<DisplayHint> {
-        let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        *known.get_or_insert_with(|| {
-            let found = detect().map(landscape);
-            log::info!("native display: {found:?}");
-            found
-        })
+        let mut known = self.known.lock().unwrap_or_else(|p| p.into_inner());
+        known
+            .get_or_insert_with(|| {
+                let found = detect().map(landscape);
+                log::info!("native display: {found:?}");
+                found
+            })
+            .clone()
     }
 
     fn refresh(&self, detect: impl FnOnce() -> Option<DisplayHint>) -> bool {
-        // Without the lock: the UI thread reads the last answer meanwhile.
-        // No screen at all is a moment between two.
+        let _looking = self.looking.lock().unwrap_or_else(|p| p.into_inner());
+        // Without the other lock: the UI thread reads the last answer
+        // meanwhile. No screen at all is a moment between two.
         let Some(found) = detect().map(landscape) else {
             return false;
         };
-        let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut known = self.known.lock().unwrap_or_else(|p| p.into_inner());
         // A compositor too busy to answer leaves the EDID's rate, which is
         // no news about a screen of that size.
         let guess = |old: &DisplayHint| {
@@ -63,7 +116,8 @@ impl NativeDisplay {
                 && found.source != COMPOSITOR
                 && (old.mode.0, old.mode.1) == (found.mode.0, found.mode.1)
         };
-        if *known == Some(Some(found)) || known.flatten().as_ref().is_some_and(guess) {
+        let old = known.as_ref().and_then(Option::as_ref);
+        if old == Some(&found) || old.is_some_and(guess) {
             return false;
         }
         log::info!("native display is now {found:?}");
@@ -78,15 +132,18 @@ fn landscape(mut hint: DisplayHint) -> DisplayHint {
     hint
 }
 
-/// The largest connected screen's native size, at the refresh rate the
-/// compositor runs it at when that is known.
+/// The screen the window is on, else the largest, in its current mode.
 #[cfg(target_os = "linux")]
 fn detect_display() -> Option<DisplayHint> {
-    let outputs = hestia_media::wayland_output::current_modes().unwrap_or_else(|e| {
+    static SCREENS: std::sync::OnceLock<hestia_media::wayland_output::Screens> = std::sync::OnceLock::new();
+    let screens = SCREENS.get_or_init(|| hestia_media::wayland_output::Screens::watch(look_again));
+    let outputs = screens.modes().unwrap_or_else(|e| {
         log::info!("screen modes: {e}");
         Vec::new()
     });
-    with_current_refresh(drm_display(), &outputs)
+    let window = WINDOW_SCREEN.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let connected = connected_screens(std::path::Path::new("/sys/class/drm"));
+    choose_display(connected, &outputs, window.as_deref())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -94,82 +151,113 @@ fn detect_display() -> Option<DisplayHint> {
     None
 }
 
-/// `drm` (from [`drm_display`]) at its current refresh rate. The size stays:
-/// a desktop run below the panel's size says nothing about the rate at that
-/// size, so only a screen in that very mode counts. Without a DRM connector,
-/// the largest of the compositor's screens.
+/// Of the `connected` screens, the one the window is on, else the largest
+/// that is switched on. The mode it is in counts when the compositor tells:
+/// a TV run at 1080p120 shows no more than that, whatever its panel has.
 #[cfg(target_os = "linux")]
-fn with_current_refresh(
-    drm: Option<(DisplayHint, String)>,
+fn choose_display(
+    mut connected: Vec<DisplayHint>,
     outputs: &[hestia_media::wayland_output::OutputMode],
+    window: Option<&str>,
 ) -> Option<DisplayHint> {
-    let current = |w, h, hz| DisplayHint {
-        mode: (w, h, hz),
-        source: COMPOSITOR,
-    };
-    let known = || outputs.iter().filter(|o| o.refresh > 0);
-    let Some((hint, connector)) = drm else {
-        return known()
-            .max_by_key(|o| u64::from(o.width) * u64::from(o.height))
-            .map(|o| current(o.width, o.height, o.refresh));
-    };
-    let (w, h, _) = hint.mode;
+    use hestia_media::wayland_output::OutputMode;
+
+    let pixels = |w: u32, h: u32| u64::from(w) * u64::from(h);
     // GNOME calls the kernel's "HDMI-A-1" "HDMI-1".
     let plain = |name: &str| name.replacen("HDMI-A-", "HDMI-", 1);
-    let is_connector = |o: &hestia_media::wayland_output::OutputMode| plain(&o.name) == plain(&connector);
-    let named = outputs.iter().any(is_connector);
-    let refresh = known()
-        .filter(|o| !named || is_connector(o))
-        // Some compositors turn the mode with the screen.
-        .filter(|o| (o.width, o.height) == (w, h) || (o.height, o.width) == (w, h))
-        .map(|o| o.refresh)
-        // Can't tell which of several is meant: one they can all show.
-        .min();
-    Some(refresh.map_or(hint, |hz| current(w, h, hz)))
-}
+    let shown = |connector: &str| outputs.iter().find(|o| plain(&o.name) == plain(connector));
+    let current = |o: &OutputMode| {
+        (o.refresh > 0).then(|| DisplayHint {
+            mode: (o.width, o.height, o.refresh),
+            source: COMPOSITOR,
+            connector: o.name.clone(),
+        })
+    };
 
-/// Largest connected screen and its connector's name, from the kernel's DRM
-/// connectors: the EDID's preferred mode, or the first listed mode at 60 Hz
-/// without one.
-#[cfg(target_os = "linux")]
-fn drm_display() -> Option<(DisplayHint, String)> {
-    let mut best: Option<(DisplayHint, String)> = None;
-    for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
-        let dir = entry.path();
-        let connected = std::fs::read_to_string(dir.join("status")).is_ok_and(|s| s.trim() == "connected");
-        if !connected {
-            continue;
-        }
-        let from_edid = std::fs::read(dir.join("edid"))
-            .ok()
-            .and_then(|edid| hestia_core::presets::edid_preferred_mode(&edid))
-            .map(|mode| DisplayHint {
-                mode,
-                source: "DRM connector EDID preferred mode",
-            });
-        let mode = from_edid.or_else(|| {
-            let modes = std::fs::read_to_string(dir.join("modes")).ok()?;
-            let (w, h) = modes.lines().next()?.split_once('x')?;
-            Some(DisplayHint {
-                mode: (w.trim().parse().ok()?, h.trim().trim_end_matches('i').parse().ok()?, 60),
-                source: "DRM connector mode list, assumed 60 Hz",
-            })
-        });
-        if let Some(hint) = mode {
-            let (w, h, _) = hint.mode;
-            if best
-                .as_ref()
-                .is_none_or(|(b, _)| u64::from(w) * u64::from(h) > u64::from(b.mode.0) * u64::from(b.mode.1))
-            {
-                // "card0-DSI-1" is the compositor's "DSI-1".
-                let entry = entry.file_name();
-                let entry = entry.to_string_lossy();
-                let connector = entry.split_once('-').map_or("", |(_, name)| name).to_owned();
-                best = Some((hint, connector));
-            }
+    // A closed laptop's screen is connected, but no output.
+    if connected.iter().any(|c| shown(&c.connector).is_some()) {
+        connected.retain(|c| shown(&c.connector).is_some());
+    }
+    // X11 numbers its connectors differently: only a name the compositor has.
+    if let Some(output) = window.filter(|w| !w.is_empty()).and_then(shown) {
+        let connector = || connected.iter().find(|c| plain(&c.connector) == plain(&output.name));
+        if let Some(hint) = current(output).or_else(|| connector().cloned()) {
+            return Some(hint);
         }
     }
-    best
+    let Some(mut largest) = connected
+        .into_iter()
+        .max_by_key(|c| (pixels(c.mode.0, c.mode.1), c.mode.2))
+    else {
+        return outputs
+            .iter()
+            .filter(|o| o.refresh > 0)
+            .max_by_key(|o| pixels(o.width, o.height))
+            .and_then(current);
+    };
+    if let Some(output) = shown(&largest.connector) {
+        return Some(current(output).unwrap_or(largest));
+    }
+    // Can't tell which output it is: a rate that all of its size can show.
+    let (w, h, _) = largest.mode;
+    let refresh = outputs
+        .iter()
+        // Some compositors turn the mode with the screen.
+        .filter(|o| o.refresh > 0 && ((o.width, o.height) == (w, h) || (o.height, o.width) == (w, h)))
+        .map(|o| o.refresh)
+        .min();
+    if let Some(refresh) = refresh {
+        largest.mode.2 = refresh;
+        largest.source = COMPOSITOR;
+    }
+    Some(largest)
+}
+
+/// The connected screens, from the kernel's DRM connectors: the EDID's
+/// preferred mode, or the first listed mode at 60 Hz without one. Those that
+/// show no picture count only when all say so, as some drivers have it.
+#[cfg(target_os = "linux")]
+fn connected_screens(drm: &std::path::Path) -> Vec<DisplayHint> {
+    let Ok(connectors) = std::fs::read_dir(drm) else {
+        return Vec::new();
+    };
+    let screen = |entry: std::fs::DirEntry| {
+        let dir = entry.path();
+        let says = |file, what| std::fs::read_to_string(dir.join(file)).is_ok_and(|s| s.trim() == what);
+        if !says("status", "connected") {
+            return None;
+        }
+        let on = says("enabled", "enabled");
+        // "card0-DSI-1" is the compositor's "DSI-1".
+        let connector = entry.file_name().to_string_lossy().split_once('-')?.1.to_owned();
+        if let Some(mode) = std::fs::read(dir.join("edid"))
+            .ok()
+            .and_then(|edid| hestia_core::presets::edid_preferred_mode(&edid))
+        {
+            let source = "DRM connector EDID preferred mode";
+            return Some((
+                on,
+                DisplayHint {
+                    mode,
+                    source,
+                    connector,
+                },
+            ));
+        }
+        let modes = std::fs::read_to_string(dir.join("modes")).ok()?;
+        let (w, h) = modes.lines().next()?.split_once('x')?;
+        let hint = DisplayHint {
+            mode: (w.trim().parse().ok()?, h.trim().trim_end_matches('i').parse().ok()?, 60),
+            source: "DRM connector mode list, assumed 60 Hz",
+            connector,
+        };
+        Some((on, hint))
+    };
+    let mut screens: Vec<_> = connectors.flatten().filter_map(screen).collect();
+    if screens.iter().any(|(on, _)| *on) {
+        screens.retain(|(on, _)| *on);
+    }
+    screens.into_iter().map(|(_, hint)| hint).collect()
 }
 
 /// `Display.getMode()`: the physical panel size, with the highest refresh
@@ -214,6 +302,7 @@ fn detect_display() -> Option<DisplayHint> {
     found.map(|mode| DisplayHint {
         mode,
         source: "Android panel dimensions and highest matching supported refresh",
+        connector: String::new(),
     })
 }
 
@@ -495,12 +584,16 @@ mod tests {
 
     const ASSUMED: &str = "DRM connector mode list, assumed 60 Hz";
 
-    fn drm(w: u32, h: u32, hz: u32, connector: &str) -> Option<(DisplayHint, String)> {
-        let hint = DisplayHint {
-            mode: (w, h, hz),
-            source: ASSUMED,
-        };
-        Some((hint, connector.into()))
+    fn hint(source: &'static str, connector: &str, mode: (u32, u32, u32)) -> DisplayHint {
+        DisplayHint {
+            mode,
+            source,
+            connector: connector.into(),
+        }
+    }
+
+    fn drm(connector: &str, w: u32, h: u32, hz: u32) -> DisplayHint {
+        hint(ASSUMED, connector, (w, h, hz))
     }
 
     fn output(name: &str, width: u32, height: u32, refresh: u32) -> OutputMode {
@@ -512,76 +605,131 @@ mod tests {
         }
     }
 
-    fn mode(drm: Option<(DisplayHint, String)>, outputs: &[OutputMode]) -> Option<(u32, u32, u32)> {
-        with_current_refresh(drm, outputs).map(|hint| hint.mode)
+    fn mode(connected: &[DisplayHint], outputs: &[OutputMode], window: Option<&str>) -> Option<(u32, u32, u32)> {
+        choose_display(connected.to_vec(), outputs, window).map(|hint| hint.mode)
     }
 
     #[test]
     fn another_screen_is_found_on_the_next_look() {
-        let from = |source, mode| Some(DisplayHint { mode, source });
-        let hint = |w, h, hz| from(COMPOSITOR, (w, h, hz));
-        let display = NativeDisplay(std::sync::Mutex::new(None));
+        let at = |w, h, hz| Some(hint(COMPOSITOR, "", (w, h, hz)));
+        let assumed = |w, h, hz| Some(hint(ASSUMED, "", (w, h, hz)));
+        let display = NativeDisplay::new();
         let known = || display.get(|| panic!("looked already")).map(|h| h.mode);
-        assert_eq!(display.get(|| hint(1920, 1080, 60)), hint(1920, 1080, 60));
-        assert!(!display.refresh(|| hint(1920, 1080, 60)));
-        assert!(display.refresh(|| hint(2160, 3840, 144)));
+        assert_eq!(display.get(|| at(1920, 1080, 60)), at(1920, 1080, 60));
+        assert!(!display.refresh(|| at(1920, 1080, 60)));
+        assert!(display.refresh(|| at(2160, 3840, 144)));
         assert_eq!(known(), Some((3840, 2160, 144)));
         // Between two screens there may be none.
         assert!(!display.refresh(|| None));
         // Or a compositor that doesn't answer in time.
-        assert!(!display.refresh(|| from(ASSUMED, (3840, 2160, 60))));
+        assert!(!display.refresh(|| assumed(3840, 2160, 60)));
         assert_eq!(known(), Some((3840, 2160, 144)));
-        assert!(display.refresh(|| from(ASSUMED, (1920, 1080, 60))));
-        assert!(display.refresh(|| hint(1920, 1080, 120)));
+        assert!(display.refresh(|| assumed(1920, 1080, 60)));
+        assert!(display.refresh(|| at(1920, 1080, 120)));
         assert_eq!(known(), Some((1920, 1080, 120)));
     }
 
     #[test]
     fn a_120_hz_panel_is_not_taken_for_60() {
-        let panel = || drm(1752, 2800, 60, "DSI-1");
-        let hint = with_current_refresh(panel(), &[output("DSI-1", 1752, 2800, 120)]).unwrap();
-        assert_eq!(hint.mode, (1752, 2800, 120));
-        assert!(!hint.source.contains("assumed"));
-        // Reported the way it is turned.
-        assert_eq!(
-            mode(panel(), &[output("DSI-1", 2800, 1752, 120)]),
-            Some((1752, 2800, 120))
-        );
-    }
-
-    #[test]
-    fn the_drm_hint_stays_without_a_known_rate_at_its_size() {
-        for outputs in [
-            vec![],
-            vec![output("DSI-1", 1752, 2800, 0)],
-            // A TV at 1080p120 may not do its own 4K at 120.
-            vec![output("DSI-1", 1920, 1080, 120)],
-            // Another screen of that size says nothing about this one.
-            vec![output("DSI-1", 1920, 1080, 120), output("DP-1", 1752, 2800, 144)],
-        ] {
-            let hint = with_current_refresh(drm(1752, 2800, 60, "DSI-1"), &outputs).unwrap();
+        let panel = [drm("DSI-1", 1752, 2800, 60)];
+        let hint = choose_display(panel.to_vec(), &[output("DSI-1", 1752, 2800, 120)], None).unwrap();
+        assert_eq!((hint.mode, hint.source), ((1752, 2800, 120), COMPOSITOR));
+        // Without a rate from the compositor the kernel's answer stays.
+        for outputs in [vec![], vec![output("DSI-1", 1752, 2800, 0)]] {
+            let hint = choose_display(panel.to_vec(), &outputs, Some("DSI-1")).unwrap();
             assert_eq!((hint.mode, hint.source), ((1752, 2800, 60), ASSUMED), "{outputs:?}");
         }
     }
 
     #[test]
-    fn the_rate_is_the_chosen_screens() {
-        let outputs = [
-            output("HDMI-A-1", 2560, 1440, 60),
-            output("DP-1", 2560, 1440, 144),
-            output("eDP-1", 1920, 1200, 165),
+    fn the_windows_screen_counts_not_the_largest() {
+        let connected = [
+            drm("eDP-1", 2880, 1800, 120),
+            drm("HDMI-A-1", 1920, 1080, 60),
+            drm("DP-2", 3840, 2160, 60),
         ];
-        assert_eq!(mode(drm(2560, 1440, 60, "DP-1"), &outputs), Some((2560, 1440, 144)));
+        let outputs = [
+            output("eDP-1", 2880, 1800, 120),
+            output("HDMI-A-1", 1920, 1080, 60),
+            output("DP-2", 3840, 2160, 144),
+        ];
+        assert_eq!(mode(&connected, &outputs, Some("eDP-1")), Some((2880, 1800, 120)));
+        assert_eq!(mode(&connected, &outputs, Some("HDMI-A-1")), Some((1920, 1080, 60)));
+        assert_eq!(mode(&connected, &outputs, Some("DP-2")), Some((3840, 2160, 144)));
+        // Not known yet, or a name of X11's: the largest.
+        for window in [None, Some(""), Some("DP-0")] {
+            assert_eq!(mode(&connected, &outputs, window), Some((3840, 2160, 144)));
+        }
         // GNOME's name for "HDMI-A-1".
-        let gnome = [output("HDMI-1", 2560, 1440, 144), output("DP-1", 2560, 1440, 60)];
-        assert_eq!(mode(drm(2560, 1440, 60, "HDMI-A-1"), &gnome), Some((2560, 1440, 144)));
-        // Names that don't match (or none): a rate both screens can show.
-        assert_eq!(mode(drm(2560, 1440, 75, "DP-9"), &outputs), Some((2560, 1440, 60)));
-        // No DRM: the largest.
+        let gnome = [output("eDP-1", 2880, 1800, 120), output("HDMI-1", 1920, 1080, 75)];
+        assert_eq!(mode(&connected, &gnome, Some("HDMI-1")), Some((1920, 1080, 75)));
+    }
+
+    #[test]
+    fn the_mode_the_screen_is_in_counts() {
+        // A 4K TV that the desktop runs at 1080p120.
+        let tv = [drm("HDMI-A-1", 3840, 2160, 60)];
+        let outputs = [output("HDMI-A-1", 1920, 1080, 120)];
+        assert_eq!(mode(&tv, &outputs, None), Some((1920, 1080, 120)));
+    }
+
+    #[test]
+    fn a_screen_that_is_off_does_not_count() {
+        // A laptop with its lid closed on a 1080p TV.
+        let connected = [drm("eDP-1", 2880, 1800, 120), drm("HDMI-A-1", 1920, 1080, 60)];
+        let outputs = [output("HDMI-A-1", 1920, 1080, 60)];
+        assert_eq!(mode(&connected, &outputs, None), Some((1920, 1080, 60)));
+    }
+
+    #[test]
+    fn a_connected_screen_without_a_picture_does_not_count() {
+        // A handheld in Steam's game mode on a TV: no compositor to ask.
+        let drm = std::env::temp_dir().join(format!("hestia-drm-{}", std::process::id()));
+        let connector = |name: &str, status: &str, enabled: &str, mode: &str| {
+            let dir = drm.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, text) in [("status", status), ("enabled", enabled), ("modes", mode)] {
+                std::fs::write(dir.join(file), format!("{text}\n")).unwrap();
+            }
+        };
+        let found = || {
+            let mut names: Vec<_> = connected_screens(&drm).into_iter().map(|c| c.connector).collect();
+            names.sort();
+            names
+        };
+        std::fs::create_dir_all(drm.join("renderD128")).unwrap();
+        connector("card0-DP-1", "disconnected", "disabled", "");
+        connector("card0-eDP-1", "connected", "disabled", "2560x1600");
+        connector("card0-HDMI-A-1", "connected", "enabled", "1920x1080");
+        assert_eq!(found(), ["HDMI-A-1"]);
+        assert_eq!(mode(&connected_screens(&drm), &[], None), Some((1920, 1080, 60)));
+        // A driver that doesn't tell.
+        connector("card0-HDMI-A-1", "connected", "disabled", "1920x1080");
+        assert_eq!(found(), ["HDMI-A-1", "eDP-1"]);
+        std::fs::remove_dir_all(&drm).unwrap();
+    }
+
+    #[test]
+    fn screens_without_matching_names() {
+        let outputs = [
+            output("a", 2560, 1440, 60),
+            output("b", 1440, 2560, 144),
+            output("c", 1920, 1200, 165),
+        ];
+        // A rate both screens of that size can show.
         assert_eq!(
-            mode(None, &[output("a", 1280, 720, 60), output("b", 1920, 1080, 75)]),
-            Some((1920, 1080, 75))
+            mode(&[drm("DP-9", 2560, 1440, 75)], &outputs, None),
+            Some((2560, 1440, 60))
         );
-        assert_eq!(mode(None, &[]), None);
+        // Another size says nothing about it.
+        assert_eq!(
+            mode(&[drm("DP-9", 3840, 2160, 75)], &outputs, None),
+            Some((3840, 2160, 75))
+        );
+        // No DRM: the largest.
+        let nested = [output("a", 1280, 720, 60), output("b", 1920, 1080, 75)];
+        assert_eq!(mode(&[], &nested, None), Some((1920, 1080, 75)));
+        assert_eq!(mode(&[], &nested, Some("a")), Some((1280, 720, 60)));
+        assert_eq!(mode(&[], &[], None), None);
     }
 }

@@ -105,6 +105,17 @@ pub fn preset_mode(preset: Preset, native: (u32, u32, u32)) -> Option<(u32, u32,
     Some((w, h, fps, kbps))
 }
 
+/// Sets the chosen preset's mode and bitrate for a display of `native`. True
+/// if that changed them. A custom mode stays.
+pub fn fit(settings: &mut crate::StreamSettings, native: (u32, u32, u32)) -> bool {
+    let Some(mode) = preset_mode(settings.preset, native) else {
+        return false;
+    };
+    let old = (settings.width, settings.height, settings.fps, settings.bitrate_kbps);
+    (settings.width, settings.height, settings.fps, settings.bitrate_kbps) = mode;
+    old != mode
+}
+
 /// `(width, height, refresh)` of the preferred mode in an EDID blob (its
 /// first detailed timing descriptor), as Linux exposes it in
 /// `/sys/class/drm/*/edid`.
@@ -153,6 +164,25 @@ mod tests {
         assert_eq!(default_bitrate_kbps(1280, 800, 90), 13_000);
         assert_eq!(default_bitrate_kbps(320, 240, 30), 1_000, "never below the table");
         assert_eq!(default_bitrate_kbps(7680, 4320, 60), 80_000, "never above it");
+    }
+
+    #[test]
+    fn a_preset_follows_the_screen_and_a_custom_mode_does_not() {
+        let mut settings = crate::StreamSettings {
+            preset: Preset::Quality,
+            ..Default::default()
+        };
+        let mode = |s: &crate::StreamSettings| (s.width, s.height, s.fps);
+        assert!(fit(&mut settings, (1920, 1080, 60)));
+        assert_eq!(mode(&settings), (1920, 1080, 60));
+        assert!(!fit(&mut settings, (1920, 1080, 60)));
+        let bitrate = settings.bitrate_kbps;
+        assert!(fit(&mut settings, (3840, 2160, 120)));
+        assert_eq!(mode(&settings), (3840, 2160, 120));
+        assert!(settings.bitrate_kbps > bitrate);
+        settings.preset = Preset::Custom;
+        assert!(!fit(&mut settings, (1280, 720, 60)));
+        assert_eq!(mode(&settings), (3840, 2160, 120));
     }
 
     #[test]

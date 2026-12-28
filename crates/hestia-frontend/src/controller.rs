@@ -372,14 +372,36 @@ impl Controller {
             let c = self.clone();
             spawn("hestia-display", move || {
                 if platform::refresh_native_display() {
-                    c.ui(move |ui| {
-                        // Keeps what was edited in the meantime.
-                        let edited = view::read_settings_from(ui, &core.settings());
-                        view::load_settings_into(ui, &edited, platform::native_display());
-                    });
+                    c.display_changed();
                 }
             });
         }
+    }
+
+    /// What a stream from this host asks for now, the name of the host's
+    /// stream profile, if it has one, and whether the preset was fitted to
+    /// another screen than it was saved on. Looks at the screen: not for the
+    /// UI thread.
+    fn settings_to_ask_for(core: &HestiaClient, id: &str) -> (hestia_core::StreamSettings, Option<String>, bool) {
+        let (mut settings, profile) = core.settings_for_host(id);
+        // Apply this build's supported choices to imported profiles as well.
+        settings.codec = view::client_codec(settings.codec);
+        platform::refresh_native_display();
+        let fitted = platform::native_display().is_some_and(|native| presets::fit(&mut settings, native));
+        (settings, profile, fitted)
+    }
+
+    /// Another screen, or another mode: Settings shows what its presets mean
+    /// there. The next stream asks for itself.
+    fn display_changed(self: &Shared) {
+        let Some(core) = self.core() else { return };
+        self.ui(move |ui| {
+            if ui.screen() == Screen::Settings {
+                // Keeps what was edited in the meantime.
+                let edited = view::read_settings_from(ui, &core.settings());
+                view::load_settings_into(ui, &edited, platform::native_display());
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -438,6 +460,12 @@ impl Controller {
             // the compositor may take its time to answer.
             #[cfg(target_os = "linux")]
             platform::native_display();
+            let changed = Arc::downgrade(&c);
+            platform::on_native_display_change(move || {
+                if let Some(c) = changed.upgrade() {
+                    c.display_changed();
+                }
+            });
             let _ = c.core.set(core.clone());
             // Keep the log on disk too, so a killed app leaves it behind.
             if let Err(e) = hestia_core::logcapture::persist(&platform::reports_dir(core.data_dir())) {
@@ -1235,6 +1263,10 @@ impl Controller {
                 #[cfg(not(target_os = "android"))]
                 let _pending = pending;
                 let Some(core) = c.core() else { return };
+                let asked = Self::settings_to_ask_for(&core, &id);
+                if let Some((w, h, hz)) = platform::native_display() {
+                    (device.display_width, device.display_height, device.refresh_rate) = (w, h, hz);
+                }
                 let session_report = report::begin(&title, &host_name, &device);
                 if let Some(resume) = &resume {
                     let mut report = report::lock(&session_report);
@@ -1251,11 +1283,23 @@ impl Controller {
                     );
                 }
                 let failure: String;
-                // The host's stream profile, if it has one, over the settings.
-                let (mut settings, profile) = core.settings_for_host(&id);
-                // Apply this build's supported choices to imported profiles as well.
-                settings.codec = view::client_codec(settings.codec);
+                #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+                let (mut settings, profile, fitted) = asked;
                 launch.codec = settings.codec;
+                if fitted {
+                    info!(
+                        "{} for this screen: {}x{}@{}",
+                        settings.preset.label(),
+                        settings.width,
+                        settings.height,
+                        settings.fps
+                    );
+                    report::lock(&session_report).field(
+                        "Settings",
+                        "preset fitted to this screen",
+                        settings.preset.label(),
+                    );
+                }
                 #[cfg(target_os = "android")]
                 let configured = settings.clone();
                 #[cfg(target_os = "android")]
@@ -1822,9 +1866,7 @@ impl Controller {
             let native = platform::native_display();
             let mut settings = view::read_settings_from(ui, &core.settings());
             settings.preset = preset;
-            if let Some((w, h, fps, kbps)) = presets::preset_mode(preset, native.unwrap_or((1920, 1080, 60))) {
-                (settings.width, settings.height, settings.fps, settings.bitrate_kbps) = (w, h, fps, kbps);
-            }
+            presets::fit(&mut settings, native.unwrap_or((1920, 1080, 60)));
             view::load_settings_into(ui, &settings, native);
         });
     }

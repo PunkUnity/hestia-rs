@@ -236,6 +236,12 @@ impl CustomApplicationHandler for Handler {
         _slint_window: Option<&slint::Window>,
         event: &WindowEvent,
     ) -> EventResult {
+        // Wayland tells of no move to another screen; what follows it does.
+        #[cfg(target_os = "linux")]
+        if let Some(window) = _winit_window {
+            let screen = window.current_monitor().and_then(|screen| screen.name());
+            hestia_frontend::platform::set_window_screen(screen);
+        }
         #[cfg(target_os = "linux")]
         if game_mode::scales()
             && let Some(window) = _slint_window

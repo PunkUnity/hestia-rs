@@ -69,9 +69,7 @@ impl Controller {
         self.ui(|ui| ui.set_tools_busy(true));
         let c = self.clone();
         spawn("hestia-hdr-compatibility", move || {
-            let (mut settings, _) = core.settings_for_host(&id);
-            // As a launch does.
-            settings.codec = crate::view::client_codec(settings.codec);
+            let (settings, ..) = Self::settings_to_ask_for(&core, &id);
             let info = core.query_server_info(&id);
             let summary = check.check(&settings, info.as_ref().map_err(ToString::to_string), &c.gpu_window);
             let text = summary.join("\n");
@@ -104,7 +102,7 @@ impl Controller {
         });
         let c = self.clone();
         spawn("hestia-media-bandwidth-test", move || {
-            let (settings, _) = core.settings_for_host(&id);
+            let (settings, ..) = Self::settings_to_ask_for(&core, &id);
             #[cfg(target_os = "android")]
             let metered = platform::stream_network_metered().unwrap_or(false);
             #[cfg(not(target_os = "android"))]
