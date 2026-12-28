@@ -207,7 +207,7 @@ pub struct Controller {
     /// ([`Controller::stream_raw_pointer`]), below the toolkit.
     raw_touch: AtomicBool,
     /// The report screen's content.
-    last_report: Mutex<Option<report::LastReport>>,
+    reports: Mutex<report::Reports>,
     /// Toasts and the stream banner, shown one at a time.
     notes: Mutex<notes::NoteQueue>,
 }
@@ -261,7 +261,7 @@ impl Controller {
             gpu_window,
             touch_mode: AtomicU8::new(0),
             raw_touch: AtomicBool::new(false),
-            last_report: Mutex::new(None),
+            reports: Mutex::default(),
             notes: Mutex::new(notes::NoteQueue::default()),
         })
     }

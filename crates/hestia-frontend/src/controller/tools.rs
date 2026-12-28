@@ -44,7 +44,14 @@ impl Controller {
 
     /// The open host's Hermes tools page.
     pub fn open_tools(self: &Shared) {
+        {
+            // Nothing of the host whose tools were open before.
+            let mut st = self.state();
+            st.tools_commands = Vec::new();
+            st.tools_armed = None;
+        }
         self.ui(|ui| {
+            ui.set_tools_clipboard_text(String::new());
             ui.set_tools_message(String::new());
             ui.set_tools_display_status(String::new());
             ui.set_tools_permissions(String::new());
@@ -55,6 +62,12 @@ impl Controller {
             ui.set_screen(Screen::Tools);
         });
         self.tools_refresh();
+    }
+
+    /// Whether `id` is still the open host. An answer for another one must not
+    /// reach the page: its commands would run on this host.
+    fn is_open_host(&self, id: &str) -> bool {
+        self.state().current_host.as_deref() == Some(id)
     }
 
     /// Queries the selected host and this device without starting an app.
@@ -83,7 +96,7 @@ impl Controller {
             let controller = c.clone();
             c.ui(move |ui| {
                 ui.set_tools_busy(false);
-                if ui.screen() == Screen::Tools && controller.state().current_host.as_ref() == Some(&id) {
+                if ui.screen() == Screen::Tools && controller.is_open_host(&id) {
                     controller.show_text_report("HDR compatibility".to_owned(), text, path, summary);
                 }
             });
@@ -136,7 +149,7 @@ impl Controller {
             let controller = c.clone();
             c.ui(move |ui| {
                 ui.set_tools_busy(false);
-                if ui.screen() != Screen::Tools || controller.state().current_host.as_ref() != Some(&id) {
+                if ui.screen() != Screen::Tools || !controller.is_open_host(&id) {
                     return;
                 }
                 match result {
@@ -170,9 +183,12 @@ impl Controller {
                 Ok(parts) => parts,
                 Err(e) => {
                     let text = format!("Could not reach the host: {e}");
+                    let controller = c.clone();
                     c.ui(move |ui| {
-                        ui.set_tools_loading(false);
-                        ui.set_tools_message(text.into());
+                        if controller.is_open_host(&id) {
+                            ui.set_tools_loading(false);
+                            ui.set_tools_message(text.into());
+                        }
                     });
                     return;
                 }
@@ -223,12 +239,19 @@ impl Controller {
 
             {
                 let mut st = c.state();
+                if st.current_host.as_ref() != Some(&id) {
+                    return;
+                }
                 st.tools_commands = command_list;
                 st.tools_armed = None;
             }
             c.push_commands();
             let message = notes.join("\n");
+            let controller = c.clone();
             c.ui(move |ui| {
+                if !controller.is_open_host(&id) {
+                    return;
+                }
                 ui.set_tools_loading(false);
                 ui.set_tools_message(message.into());
                 ui.set_tools_permissions(perm_text.into());
@@ -341,7 +364,14 @@ impl Controller {
             c.ui(|ui| ui.set_tools_busy(false));
             match result {
                 Ok(Ok(text)) if text.is_empty() => c.toast("The host's clipboard is empty"),
-                Ok(Ok(text)) => c.ui(move |ui| ui.set_tools_clipboard_text(text.into())),
+                Ok(Ok(text)) => {
+                    let controller = c.clone();
+                    c.ui(move |ui| {
+                        if controller.is_open_host(&id) {
+                            ui.set_tools_clipboard_text(text.into());
+                        }
+                    });
+                }
                 Ok(Err(e)) => c.toast(api_error("Clipboard", &e)),
                 Err(e) => c.toast(format!("Clipboard: {e}")),
             }
@@ -395,7 +425,15 @@ impl Controller {
                 format!("Fetched {}", hestia_core::report::utc(now)),
                 format!("{} lines, {} KiB", text.lines().count(), text.len().div_ceil(1024)),
             ];
-            c.show_text_report(format!("Hermes report — {host}"), text, path, summary);
+            let controller = c.clone();
+            c.ui(move |ui| {
+                // By now a stream may be starting or on the screen.
+                if ui.screen() == Screen::Tools && controller.is_open_host(&id) {
+                    controller.show_text_report(format!("Hermes report — {host}"), text, path, summary);
+                } else {
+                    log::info!("the Hermes report from {host} is saved, but its page was left");
+                }
+            });
         });
     }
 }
