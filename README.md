@@ -504,7 +504,7 @@ rustup target add aarch64-linux-android
 cargo install cargo-ndk cargo-apk
 # native library and APK with picture-in-picture (set ANDROID_KEYSTORE and
 # ANDROID_KEYSTORE_PASSWORD to sign it for installation)
-cargo ndk -t arm64-v8a --platform 26 -o target/android-libs build --release -p hestia-app --lib
+cargo ndk -t arm64-v8a --platform 26 -o target/android-libs rustc --release -p hestia-app --lib --crate-type cdylib
 scripts/android-package.sh target/android-libs target/android-apks 1 0.1.0-dev
 # or a quick arm64 APK with the stock NativeActivity
 cargo apk build --release -p hestia-app --lib
