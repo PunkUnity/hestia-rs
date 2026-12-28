@@ -1878,6 +1878,7 @@ impl HestiaClient {
         };
         request.hdr = settings.video_range.is_hdr();
         request.virtual_display = settings.virtual_display && server_info.virtual_display_capable;
+        request.variable_refresh = cfg!(target_os = "linux") && settings.variable_refresh;
         request.prefer_vulkan_video = settings.prefers_vulkan_encoder();
         request.strict_gpu_only = settings.strict_gpu_only;
         request.media_mirror = media_mirror;

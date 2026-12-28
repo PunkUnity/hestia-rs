@@ -268,6 +268,7 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
         gpu_video: s.gpu_video,
         direct_video: s.direct_video,
         allow_tearing: s.allow_tearing,
+        variable_refresh: s.variable_refresh,
         system_keys: s.system_keys,
         controller_model: s.controller_model.map_or(0, |model| model as i32),
         device_motion: s.device_motion,
@@ -387,6 +388,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         gpu_video: form.gpu_video,
         direct_video: form.direct_video,
         allow_tearing: form.allow_tearing,
+        variable_refresh: form.variable_refresh,
         system_keys: form.system_keys,
         controller_model: hestia_core::stream::input::ControllerModel::ALL
             .into_iter()
@@ -476,6 +478,7 @@ mod mode_tests {
         s.gpu_video = false;
         s.direct_video = false;
         s.allow_tearing = true;
+        s.variable_refresh = true;
         s.system_keys = false;
         s.frame_pacing = hestia_core::FramePacing::Balanced;
         s.controller_model = Some(hestia_core::stream::input::ControllerModel::DualShock4);

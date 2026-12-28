@@ -382,6 +382,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-gpu-video: true;
     in-out property <bool> cfg-direct-video: true;
     in-out property <bool> cfg-allow-tearing: false;
+    in-out property <bool> cfg-variable-refresh: false;
     in-out property <bool> cfg-system-keys: true;
     in-out property <int> cfg-controller-model;
     in-out property <bool> cfg-device-motion;
@@ -1038,6 +1039,7 @@ export component AppWindow inherits Window {
             gpu-video <=> root.cfg-gpu-video;
             direct-video <=> root.cfg-direct-video;
             allow-tearing <=> root.cfg-allow-tearing;
+            variable-refresh <=> root.cfg-variable-refresh;
             system-keys <=> root.cfg-system-keys;
             controller-model <=> root.cfg-controller-model;
             device-motion <=> root.cfg-device-motion;

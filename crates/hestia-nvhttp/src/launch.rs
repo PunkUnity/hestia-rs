@@ -88,6 +88,9 @@ pub struct LaunchRequest {
     pub hdr: bool,
     /// Apollo/Hermes: stream from a virtual display sized to this client.
     pub virtual_display: bool,
+    /// Hermes: this client shows the virtual display with variable refresh, so
+    /// the host may use it there too. Hosts that don't know it ignore it.
+    pub variable_refresh: bool,
     /// Ask Hermes Auto to try Vulkan Video first for this stream.
     pub prefer_vulkan_video: bool,
     /// Hermes: refuse the stream unless every frame stays in GPU memory on
@@ -118,6 +121,7 @@ impl LaunchRequest {
             persist_gamepads_after_disconnect: false,
             hdr: false,
             virtual_display: false,
+            variable_refresh: false,
             prefer_vulkan_video: false,
             strict_gpu_only: false,
             media_mirror: MediaMirrorRequest::Off,
@@ -160,6 +164,9 @@ impl LaunchRequest {
         ]);
         if self.virtual_display {
             q.push(("virtualDisplay", "1".into()));
+            if self.variable_refresh {
+                q.push(("clientVrrRequested", "1".into()));
+            }
         }
         if self.prefer_vulkan_video {
             q.push(("preferVulkanVideo", "1".into()));
@@ -330,6 +337,20 @@ mod tests {
         }
         let root = crate::xml::parse("<root><sessionUrl0>rtsp://192.0.2.5:48010</sessionUrl0></root>").unwrap();
         assert!(WebTransportMediaOffer::from_launch(&root, peer).is_none());
+    }
+
+    #[test]
+    fn asks_for_variable_refresh_only_with_a_virtual_display() {
+        let asked = |virtual_display, variable_refresh| {
+            let mut request = LaunchRequest::new(1, 1920, 1080, 120);
+            request.virtual_display = virtual_display;
+            request.variable_refresh = variable_refresh;
+            request.query_pairs().contains(&("clientVrrRequested", "1".into()))
+        };
+        assert!(asked(true, true));
+        assert!(!asked(true, false));
+        // The host's own monitor keeps the user's choice.
+        assert!(!asked(false, true));
     }
 
     #[test]

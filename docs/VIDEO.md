@@ -461,6 +461,13 @@ full-screen window when Display settings → "Allow tearing in full screen"
 is on; elsewhere the hint changes nothing. The report counts the frames the
 compositor showed that way.
 
+Settings → Decoding → **Variable refresh on the host** (desktop, beta, off by
+default) is for a client whose screen uses variable refresh. With a virtual
+display, the launch says `clientVrrRequested=1`, and a host that supports it
+refreshes that display when the game has a picture. The requested rate stays
+the upper limit. Nothing changes on the client: its compositor decides when
+its own screen refreshes, and the report says what it reported.
+
 Settings → **Video frame pacing** decides which native picture a refresh
 draws (Direct video on Android has its own schedule, `pacing.rs`):
 

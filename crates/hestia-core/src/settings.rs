@@ -407,6 +407,10 @@ pub struct StreamSettings {
     /// where the compositor allows it (KWin's "Allow tearing in full
     /// screen"). Pictures can tear; each one shows up to a refresh sooner.
     pub allow_tearing: bool,
+    /// Beta, desktop: this screen uses variable refresh, so ask the host to
+    /// use it on the stream's virtual display. This changes nothing here: the
+    /// compositor decides when this screen does.
+    pub variable_refresh: bool,
     /// Desktop on Wayland: in full screen, the desktop's own key combinations
     /// (Alt+Tab, Super) go to the host.
     pub system_keys: bool,
@@ -495,6 +499,7 @@ impl Default for StreamSettings {
             gpu_video: true,
             direct_video: true,
             allow_tearing: false,
+            variable_refresh: false,
             system_keys: true,
             frame_pacing: FramePacing::default(),
             show_video_through_loss: false,
@@ -602,6 +607,11 @@ impl StreamSettings {
                 "Settings",
                 "tearing",
                 if self.allow_tearing { "allowed" } else { "off" },
+            );
+            r.field(
+                "Settings",
+                "variable refresh on the host",
+                if self.variable_refresh { "on" } else { "off" },
             );
             r.field(
                 "Settings",
