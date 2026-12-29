@@ -36,10 +36,12 @@ pub const ABS_GAS: u16 = 0x09;
 pub const ABS_BRAKE: u16 = 0x0a;
 pub const ABS_HAT0X: u16 = 0x10;
 pub const ABS_HAT0Y: u16 = 0x11;
+pub const ABS_HAT2X: u16 = 0x14;
+pub const ABS_HAT2Y: u16 = 0x15;
 
 /// Axes a controller may have, to query their ranges.
-pub const AXES: [u16; 10] = [
-    ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE, ABS_HAT0X, ABS_HAT0Y,
+pub const AXES: [u16; 12] = [
+    ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE, ABS_HAT0X, ABS_HAT0Y, ABS_HAT2X, ABS_HAT2Y,
 ];
 
 /// GameStream's bit for an evdev button (the kernel's gamepad layout:
@@ -104,17 +106,28 @@ pub struct Layout {
     /// BTN_NORTH and its BTN_Y is BTN_WEST, the reverse of where an Xbox
     /// controller has them.
     pub xy_by_name: bool,
+    /// The hat is a d-pad. See [`hat_is_dpad`].
+    pub hat_dpad: bool,
+}
+
+/// Whether a hat with `range` is a d-pad. On Valve's controllers it is where
+/// the finger rests on the left trackpad, and the d-pad has its own buttons.
+pub fn hat_is_dpad(range: Option<Range>, has_dpad_buttons: bool) -> bool {
+    !(has_dpad_buttons && range.is_some_and(|(min, max)| min < -1 || max > 1))
 }
 
 impl Layout {
     /// From the axes the controller has: the usual RX/RY right stick with
     /// Z/RZ (or brake/gas) triggers; DirectInput-style pads put the right
-    /// stick on Z/RZ instead.
+    /// stick on Z/RZ instead. Valve's have the triggers on a second hat, the
+    /// left one on its Y axis.
     pub fn detect(has: impl Fn(u16) -> bool) -> Self {
         let triggers = if has(ABS_BRAKE) && has(ABS_GAS) {
             Some((ABS_BRAKE, ABS_GAS))
         } else if has(ABS_RX) && has(ABS_RY) && has(ABS_Z) && has(ABS_RZ) {
             Some((ABS_Z, ABS_RZ))
+        } else if has(ABS_RX) && has(ABS_RY) && has(ABS_HAT2X) && has(ABS_HAT2Y) {
+            Some((ABS_HAT2Y, ABS_HAT2X))
         } else {
             None
         };
@@ -127,6 +140,7 @@ impl Layout {
             right,
             triggers,
             xy_by_name: false,
+            hat_dpad: true,
         }
     }
 
@@ -180,8 +194,8 @@ impl PadState {
         match code {
             ABS_X => self.left.0 = stick(value, range),
             ABS_Y => self.left.1 = stick(value, range).saturating_neg(),
-            ABS_HAT0X => self.hat.0 = value.signum(),
-            ABS_HAT0Y => self.hat.1 = value.signum(),
+            ABS_HAT0X if layout.hat_dpad => self.hat.0 = value.signum(),
+            ABS_HAT0Y if layout.hat_dpad => self.hat.1 = value.signum(),
             c if c == layout.right.0 => self.right.0 = stick(value, range),
             c if c == layout.right.1 => self.right.1 = stick(value, range).saturating_neg(),
             c if layout.triggers.is_some_and(|(l, _)| l == c) => self.triggers.0 = Some(trigger(value, range)),
@@ -295,6 +309,36 @@ mod tests {
         assert_eq!(right.0, 32767);
         assert!(right.1.abs() < 200, "centred: {}", right.1);
         assert_eq!(triggers, (255, 0));
+    }
+
+    #[test]
+    fn valve_trackpad_and_triggers() {
+        let pad_range = (-32767, 32767);
+        let layout = Layout {
+            hat_dpad: hat_is_dpad(Some(pad_range), true),
+            ..Layout::detect(|c| {
+                [ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_HAT0X, ABS_HAT0Y, ABS_HAT2X, ABS_HAT2Y].contains(&c)
+            })
+        };
+        // The Steam Controller's range, then the Steam Deck's.
+        for max in [255, 32767] {
+            let mut s = PadState::default();
+            s.axis(&layout, ABS_HAT0X, 9000, pad_range);
+            s.axis(&layout, ABS_HAT0Y, -9000, pad_range);
+            s.axis(&layout, ABS_HAT2Y, max / 2 + 1, (0, max));
+            assert_eq!(s.snapshot(), (0, (0, 0), (0, 0), (128, 0)));
+            s.axis(&layout, ABS_HAT2X, max, (0, max));
+            s.key(&layout, BTN_DPAD_UP, true);
+            assert_eq!(s.snapshot(), (buttons::UP, (0, 0), (0, 0), (128, 255)));
+        }
+    }
+
+    #[test]
+    fn ordinary_hats_are_dpads() {
+        assert!(hat_is_dpad(Some((-1, 1)), false));
+        assert!(hat_is_dpad(Some((-1, 1)), true));
+        assert!(hat_is_dpad(Some((-127, 127)), false), "the only d-pad it has");
+        assert!(hat_is_dpad(None, true));
     }
 
     #[test]

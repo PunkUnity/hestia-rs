@@ -80,6 +80,8 @@ struct Pad {
     rumble: Option<i16>,
     can_rumble: bool,
     menu: crate::navigation::MenuInput,
+    /// Another window has the controller: it counts as let go here.
+    away: bool,
     grabbed: bool,
     grab_error: Option<io::ErrorKind>,
     motion: Option<Motion>,
@@ -98,11 +100,28 @@ struct RumbleQueue {
 static RUMBLE: LazyLock<RumbleQueue> = LazyLock::new(RumbleQueue::new);
 static STREAM_SERIAL: AtomicUsize = AtomicUsize::new(0);
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
+/// The window was in front, and another one is now. Not the same as the
+/// above: a seat without a keyboard never gives a window the focus. One that
+/// loses its last keyboard takes the focus away, which looks the same as
+/// another window here. It is rare: a power button counts as a keyboard.
+static WINDOW_LEFT: AtomicBool = AtomicBool::new(false);
 
 /// Only direct mode requests exclusive evdev access, and only
 /// while this window is in front. The reader owns all device descriptors.
 pub fn set_window_focused(focused: bool) {
-    WINDOW_FOCUSED.store(focused, Ordering::Release);
+    let was = WINDOW_FOCUSED.swap(focused, Ordering::AcqRel);
+    if was != focused {
+        WINDOW_LEFT.store(!focused, Ordering::Release);
+    }
+}
+
+/// Another program has the controllers while its window is in front. evdev
+/// gives them to everyone, so without this they would go on playing here too.
+fn follow_window(pads: &mut [Pad], left: bool) {
+    for pad in pads.iter_mut().filter(|pad| pad.away != left) {
+        pad.away = left;
+        pad.report();
+    }
 }
 
 pub fn stream_started() {
@@ -169,7 +188,11 @@ fn gamepad_capabilities(keys: &[u8], axes: &[u8]) -> bool {
         && !key(KEY_A)
         && ((axis(padmap::ABS_X) && axis(padmap::ABS_Y))
             || (axis(padmap::ABS_HAT0X) && axis(padmap::ABS_HAT0Y))
-            || (padmap::BTN_DPAD_UP..=padmap::BTN_DPAD_RIGHT).all(key))
+            || has_dpad_buttons(keys))
+}
+
+fn has_dpad_buttons(keys: &[u8]) -> bool {
+    (padmap::BTN_DPAD_UP..=padmap::BTN_DPAD_RIGHT).all(|code| has_bit(keys, usize::from(code)))
 }
 
 fn abs_info(fd: RawFd, axis: u16) -> io::Result<libc::input_absinfo> {
@@ -478,6 +501,7 @@ impl Pad {
         }
         let layout = Layout {
             xy_by_name: xy_by_name(identity.as_ref(), &name, driver(&path).as_deref()),
+            hat_dpad: padmap::hat_is_dpad(ranges[usize::from(padmap::ABS_HAT0X)], has_dpad_buttons(&keys)),
             ..Layout::detect(|axis| ranges.get(usize::from(axis)).is_some_and(Option::is_some))
         };
 
@@ -524,6 +548,7 @@ impl Pad {
             rumble: None,
             can_rumble,
             menu: Default::default(),
+            away: false,
             grabbed: false,
             grab_error: None,
             motion: None,
@@ -641,7 +666,11 @@ impl Pad {
     /// Only live reports drive navigation. Initial and resync snapshots
     /// update the held buttons without turning them into menu actions.
     fn report(&mut self) -> u32 {
-        let now = self.state.snapshot();
+        let now = if self.away {
+            Default::default()
+        } else {
+            self.state.snapshot()
+        };
         if self.sent == Some(now) {
             return 0;
         }
@@ -963,6 +992,8 @@ fn run(navigate: impl Fn(Navigation)) {
         if ready < 0 {
             continue;
         }
+        // Before the events below: the window may have changed since.
+        follow_window(&mut pads, WINDOW_LEFT.load(Ordering::Acquire));
         let (gamepad_fds, sensor_fds) = fds.split_at(pads.len());
         for (fd, &(i, _)) in sensor_fds.iter().zip(&sensors) {
             if fd.revents != 0 {
@@ -1002,6 +1033,42 @@ mod tests {
     use crate::gamepad::Controllers;
     use crate::padmap::{ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z};
 
+    #[test]
+    fn another_window_takes_the_controller() {
+        use crate::padmap::{BTN_EAST, BTN_SOUTH};
+        let mut pads = [pad(1, "pad")];
+        let held = |pads: &[Pad; 1]| pads[0].sent.unwrap().0;
+        let layout = pads[0].layout;
+        pads[0].state.key(&layout, BTN_SOUTH, true);
+        pads[0].report();
+        assert_ne!(held(&pads), 0);
+        follow_window(&mut pads, true);
+        assert_eq!(held(&pads), 0, "let go");
+        pads[0].state.key(&layout, BTN_EAST, true);
+        assert_eq!(pads[0].report(), 0);
+        assert_eq!(held(&pads), 0, "not for this window");
+        // Back again: what is held now counts.
+        pads[0].state.key(&layout, BTN_SOUTH, false);
+        follow_window(&mut pads, false);
+        let state = pads[0].state.snapshot();
+        assert_eq!(pads[0].sent, Some(state));
+        assert_ne!(state.0, 0);
+    }
+
+    #[test]
+    fn only_a_window_that_had_the_focus_can_be_left() {
+        // The only test that sets these.
+        let left = || WINDOW_LEFT.load(Ordering::Acquire);
+        set_window_focused(false);
+        assert!(!left(), "no keyboard on this seat");
+        set_window_focused(true);
+        assert!(!left());
+        set_window_focused(false);
+        assert!(left());
+        set_window_focused(true);
+        assert!(!left());
+    }
+
     pub(super) fn pad(id: i32, name: &str) -> Pad {
         let mut ranges = [None; 0x20];
         for axis in [ABS_X, ABS_Y, ABS_RX, ABS_RY] {
@@ -1027,6 +1094,7 @@ mod tests {
             rumble: None,
             can_rumble: false,
             menu: Default::default(),
+            away: false,
             grabbed: false,
             grab_error: None,
         }

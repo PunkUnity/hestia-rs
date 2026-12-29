@@ -115,6 +115,8 @@ fn axis_name(code: u16) -> &'static str {
         padmap::ABS_GAS => "ABS_GAS",
         padmap::ABS_HAT0X => "ABS_HAT0X",
         padmap::ABS_HAT0Y => "ABS_HAT0Y",
+        padmap::ABS_HAT2X => "ABS_HAT2X",
+        padmap::ABS_HAT2Y => "ABS_HAT2Y",
         _ => "ABS",
     }
 }
