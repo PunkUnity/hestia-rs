@@ -74,6 +74,8 @@ pub(crate) struct Failed {
     pub plain: bool,
     /// It gave at least one picture.
     pub pictured: bool,
+    /// Its Direct surface has been replaced, and it didn't take the new one.
+    pub surface_replaced: bool,
     /// Direct HDR was already opened again once.
     pub restarted: bool,
     /// Without the keys no picture came either, so they aren't what it fails on.
@@ -83,13 +85,14 @@ pub(crate) struct Failed {
 /// The outputs to try after `failed`, and whether the first one is opened
 /// without the low-latency keys. A decoder that never gave a picture gets the
 /// same output once more without them: they may be what it fails on. If that
-/// doesn't help, the other outputs don't lose time on it.
+/// doesn't help, the other outputs don't lose time on it. One whose surface was
+/// replaced is opened again on the new surface.
 pub(crate) fn next_outputs(failed: Failed, gpu: bool) -> (&'static [Output], bool) {
-    let keys_suspected = failed.realtek_hdr || !failed.pictured && !failed.keys_cleared;
+    let keys_suspected = failed.realtek_hdr || (!failed.pictured && !failed.keys_cleared && !failed.surface_replaced);
     let drop_keys = !failed.plain && keys_suspected && (failed.output != Output::Gpu || gpu);
     // The other outputs cannot present Main 10.
     let direct_hdr = failed.ten_bit && failed.output == Output::Direct;
-    let again = drop_keys || (direct_hdr && !failed.realtek_hdr && !failed.restarted);
+    let again = drop_keys || failed.surface_replaced || (direct_hdr && !failed.realtek_hdr && !failed.restarted);
     let outputs = if direct_hdr {
         &[Output::Direct]
     } else {
@@ -151,6 +154,7 @@ mod tests {
         realtek_hdr: false,
         plain: false,
         pictured: false,
+        surface_replaced: false,
         restarted: false,
         keys_cleared: false,
     };
@@ -199,6 +203,26 @@ mod tests {
                 (Output::Buffers, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_replaced_surface_is_not_the_keys_fault() {
+        for ten_bit in [false, true] {
+            for (pictured, restarted) in [(false, false), (false, true), (true, true)] {
+                for plain in [false, true] {
+                    let failed = Failed {
+                        ten_bit,
+                        plain,
+                        pictured,
+                        surface_replaced: true,
+                        restarted,
+                        ..FAILED
+                    };
+                    let (outputs, without_keys) = next_outputs(failed, true);
+                    assert_eq!((outputs.first(), without_keys), (Some(&Output::Direct), plain));
+                }
+            }
+        }
     }
 
     #[test]

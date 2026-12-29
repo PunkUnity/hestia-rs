@@ -553,6 +553,7 @@ impl MediaCodecDecoder {
                 let component = component.as_deref();
                 let realtek_hdr = realtek_hdr_direct(format, output, component);
                 let plain = std::mem::take(&mut plain);
+                let surface = crate::direct_video::surface_generation();
                 match self.start_or_plain(output, component, plain) {
                     Ok(running) => {
                         self.running = Some(running);
@@ -561,7 +562,10 @@ impl MediaCodecDecoder {
                     Err(e) => {
                         warn!("MediaCodec {output:?} output for {:?} failed: {e}", format.codec);
                         error = e;
-                        self.keys_cleared |= plain;
+                        // Without a surface it can't start, whatever the keys.
+                        self.keys_cleared |= plain
+                            && (output != Output::Direct
+                                || surface.is_some() && surface == crate::direct_video::surface_generation());
                         if realtek_hdr {
                             break;
                         }
@@ -617,15 +621,16 @@ impl MediaCodecDecoder {
             return self.start_output(&[], false, why);
         };
         // A surface replaced under the decoder says nothing about the keys.
-        let pictured = running.pictured
-            || (running.direct.as_ref()).is_some_and(|(generation, _)| !crate::direct_video::is_current(*generation));
-        self.keys_cleared |= running.plain && !pictured;
+        let surface_replaced =
+            (running.direct.as_ref()).is_some_and(|(generation, _)| !crate::direct_video::is_current(*generation));
+        self.keys_cleared |= running.plain && !running.pictured && !surface_replaced;
         let failed = Failed {
             output: running.output,
             ten_bit: self.config.is_some_and(|(format, ..)| format.ten_bit),
             realtek_hdr: running.realtek_hdr,
             plain: running.plain,
-            pictured,
+            pictured: running.pictured,
+            surface_replaced,
             restarted: self.restarted_direct_hdr,
             keys_cleared: self.keys_cleared,
         };
@@ -637,7 +642,7 @@ impl MediaCodecDecoder {
         if outputs.first() == Some(&failed.output) {
             // Reopened on the same output: it can take the recovery keyframe.
             info!("Restarting MediaCodec {:?} output", failed.output);
-            self.restarted_direct_hdr |= failed.output == Output::Direct;
+            self.restarted_direct_hdr |= failed.output == Output::Direct && !surface_replaced;
         } else if failed.output == Output::Gpu
             && let Some(output) = &self.gpu_output
         {
