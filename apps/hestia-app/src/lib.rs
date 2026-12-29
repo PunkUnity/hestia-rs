@@ -154,6 +154,9 @@ fn android_main(app: slint::android::AndroidApp) {
         let visible = match event {
             PollEvent::Main(MainEvent::Start) => true,
             PollEvent::Main(MainEvent::Stop) => false,
+            PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                return hestia_frontend::platform::android_window_created();
+            }
             _ => return,
         };
         let controller = CONTROLLER.with_borrow(std::sync::Weak::upgrade);

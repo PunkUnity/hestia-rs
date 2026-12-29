@@ -37,8 +37,9 @@
         android:extractNativeLibs="true"
         android:appCategory="game">
 
-        <!-- Rotation, keyboards and display changes must not recreate the
-             activity (that would restart the native app mid-stream).
+        <!-- Rotation, keyboards, display changes and the system's font and
+             language settings must not recreate the activity (that would
+             restart the native app mid-stream).
              The default theme has an action bar. It is never drawn, but on
              Android 11 and later it pushes Direct video down the screen. -->
         <activity
@@ -48,7 +49,7 @@
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|touchscreen">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|touchscreen|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|grammaticalGender">
             <meta-data android:name="android.app.lib_name" android:value="hestia_app" />
         </activity>
         <!-- Keep the launcher component from earlier APKs. NativeActivity

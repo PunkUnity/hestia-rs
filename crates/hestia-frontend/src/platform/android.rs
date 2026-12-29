@@ -1,5 +1,6 @@
 //! Android activity, JNI, and the shared Java helper.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use hestia_media::VideoCodec;
@@ -402,6 +403,50 @@ extern "system" fn native_delete_before(
 ) {
     if count > 0 {
         ime_event(ImeEvent::DeleteBefore(count as usize));
+    }
+}
+
+/// The rate the app's window asks for while a stream runs, 0 for none.
+static WINDOW_RATE: AtomicU32 = AtomicU32::new(0);
+
+/// Also with Direct video on, which can fall back to the window while a
+/// stream runs. Its surface asks for itself.
+pub(super) fn set_stream_fps(fps: u32) {
+    let rate = super::display_rate::window_rate(fps);
+    WINDOW_RATE.store(rate, Ordering::Relaxed);
+    ask_window_rate(rate);
+}
+
+/// The app has a new window (it came back from the background), which has not
+/// asked for a rate yet.
+pub fn android_window_created() {
+    let rate = WINDOW_RATE.load(Ordering::Relaxed);
+    if rate > 0 {
+        ask_window_rate(rate);
+    }
+}
+
+fn ask_window_rate(rate: u32) {
+    use jni::objects::{JObject, JValue};
+
+    let Some(window) = android_app().and_then(|app| app.native_window()) else {
+        return;
+    };
+    let result = with_helper(|env, _, helper| {
+        // SAFETY: the environment is this thread's, and the call returns a new
+        // local reference to a Surface.
+        let surface = unsafe { JObject::from_raw(window.to_surface(env.get_raw().cast()).cast()) };
+        env.call_static_method(
+            helper,
+            "askFrameRate",
+            "(Landroid/view/Surface;I)V",
+            &[JValue::Object(&surface), JValue::Int(rate as i32)],
+        )?;
+        env.call_method(&surface, "release", "()V", &[])?;
+        Ok(())
+    });
+    if let Err(e) = result {
+        log::warn!("asking for a display rate failed: {e}");
     }
 }
 
