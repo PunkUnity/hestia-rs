@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
+use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{ClientSessionMemoryCache, Resumption};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
@@ -71,27 +71,8 @@ impl ServerCertVerifier for PinnedServerCert {
     }
 }
 
-/// Small per-host ticket cache. One per host is enough: a client talks to a
-/// single name, and the cache is dropped when its pin changes.
-pub fn session_cache() -> Arc<ClientSessionMemoryCache> {
-    Arc::new(ClientSessionMemoryCache::new(4))
-}
-
-/// Shared tickets for one host, so separate [`crate::NvHttpClient`]s for it
-/// can resume instead of re-handshaking. Name kept out of rustls for callers.
-pub type TlsSessions = Arc<ClientSessionMemoryCache>;
-
 /// Builds a client config that presents `identity` and trusts only `server_cert_der`.
-///
-/// `sessions` is where the host's session tickets go. Sharing one cache across
-/// requests lets the next connection resume instead of running another full
-/// mTLS handshake; rustls only resumes with a server it already pinned, and
-/// the cache is per host, so re-pairing (a new pin) starts a fresh one.
-pub fn client_config_with_sessions(
-    identity: &ClientIdentity,
-    server_cert_der: &[u8],
-    sessions: Arc<ClientSessionMemoryCache>,
-) -> Result<Arc<ClientConfig>, rustls::Error> {
+pub fn client_config(identity: &ClientIdentity, server_cert_der: &[u8]) -> Result<Arc<ClientConfig>, rustls::Error> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedServerCert::new(server_cert_der.to_vec(), &provider));
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -102,13 +83,10 @@ pub fn client_config_with_sessions(
             vec![CertificateDer::from(identity.cert_der().to_vec())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der().to_vec())),
         )?;
-    config.resumption = Resumption::store(sessions);
+    // Some GameStream hosts reject resumed handshakes. Each new socket is
+    // authenticated in full.
+    config.resumption = Resumption::disabled();
     Ok(Arc::new(config))
-}
-
-/// Builds a client config with a private, throwaway session cache.
-pub fn client_config(identity: &ClientIdentity, server_cert_der: &[u8]) -> Result<Arc<ClientConfig>, rustls::Error> {
-    client_config_with_sessions(identity, server_cert_der, session_cache())
 }
 
 /// True when an I/O error came from our pin rejecting the host certificate.

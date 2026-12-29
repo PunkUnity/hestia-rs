@@ -157,8 +157,8 @@ component QuickTile inherits Focusable {
 }
 
 // Full-window video with input capture. Keyboard, mouse and touch go to the
-// host; Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+S toggles statistics,
-// Ctrl+Alt+Shift+Z captures the mouse (desktop). Touch acts as a trackpad
+// host, except the shortcuts to disconnect, show statistics, capture the mouse
+// and open the menu (desktop). Touch acts as a trackpad
 // (relative cursor, tap = click, hold = right click, tap-then-drag = drag)
 // unless direct mode is chosen. Physical keys and every finger are also read
 // below Slint by the app (keys by position, fingers each with its own id);
@@ -175,6 +175,9 @@ export component StreamView inherits Rectangle {
     in property <int> stats-position;
     // Shown over the video while there is no picture yet.
     in property <string> status;
+    in property <string> shortcut-disconnect;
+    in property <string> shortcut-stats;
+    in property <string> shortcut-capture;
     // What's streaming, for the menu's header: the app and the host.
     in property <string> title;
     in property <string> subtitle;
@@ -949,7 +952,7 @@ export component StreamView inherits Rectangle {
                 if root.mouse-capture-available: QuickRow {
                     icon: "mouse";
                     text: "Capture mouse";
-                    value: "Ctrl+Alt+Shift+Z";
+                    value: root.shortcut-capture;
                     state: root.mouse-capture ? 1 : 0;
                     want-focus: root.menu-focus == root.mouse-row;
                     nav(key) => {
@@ -1074,7 +1077,7 @@ export component StreamView inherits Rectangle {
                     }
                 }
                 if !Theme.compact && root.mouse-capture-available: Text {
-                    text: "Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+S shows statistics, Ctrl+Alt+Shift+Z captures the mouse";
+                    text: root.shortcut-disconnect + " disconnects, " + root.shortcut-stats + " shows statistics, " + root.shortcut-capture + " captures the mouse";
                     color: Theme.faint;
                     font-size: Theme.caption-size;
                     horizontal-alignment: center;

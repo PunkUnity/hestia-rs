@@ -24,6 +24,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use log::{LevelFilter, Log, Metadata, Record};
 
+use crate::redact::redact_host_names;
+
 /// Lines kept in memory (about 2–3 MB at most).
 pub const CAPACITY: usize = 20_000;
 
@@ -117,7 +119,7 @@ fn push_line(line: String) {
         let text = if log.written + line.len() as u64 + 1 >= MAX_FILE_BYTES {
             "[log file full; later lines are only in the app]\n".to_owned()
         } else {
-            format!("{line}\n")
+            format!("{}\n", redact_host_names(&line))
         };
         if log.file.write_all(text.as_bytes()).is_ok() {
             log.written += text.len() as u64;
@@ -138,6 +140,7 @@ pub fn persist(dir: &Path) -> io::Result<()> {
     let mut file = File::create(&current)?;
     let mut written = 0;
     for line in lines_since(0) {
+        let line = redact_host_names(&line);
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
         written += line.len() as u64 + 1;
@@ -368,16 +371,22 @@ mod tests {
     fn persists_and_keeps_the_previous_run() {
         let dir = std::env::temp_dir().join(format!("hestia-logfile-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        note("first run line");
+        crate::redact::note_host_names(["log-test.example.net".to_owned()]);
+        note("first run line about log-test.example.net");
         persist(&dir).unwrap();
         note("written live");
+        note("log-test.example.net did not answer");
         let current = fs::read_to_string(dir.join(CURRENT_LOG)).unwrap();
         assert!(
             current.contains("first run line") && current.contains("written live"),
             "{current}"
         );
         persist(&dir).unwrap();
-        assert!(previous_run(&dir).unwrap().contains("written live"));
+        let previous = previous_run(&dir).unwrap();
+        assert!(previous.contains("written live"));
+        // The next run may not know this host any more.
+        assert!(!previous.contains("log-test.example.net"), "{previous}");
+        assert!(lines_since(0).iter().any(|line| line.contains("log-test.example.net")));
         *FILE.lock().unwrap() = None;
         let _ = fs::remove_dir_all(&dir);
     }

@@ -589,6 +589,12 @@ impl RtspClient<'_> {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !buf.is_empty() => break,
+                // Linux says "Resource temporarily unavailable".
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out waiting for an answer").into(),
+                    );
+                }
                 Err(e) => return Err(e.into()),
             }
         }

@@ -222,8 +222,19 @@ fn race(addrs: Vec<SocketAddr>, timeout: Duration) -> io::Result<TcpStream> {
 
 /// Writes the request and reads the full response from `stream`.
 pub fn exchange<S: Read + Write>(stream: &mut S, host_header: &str, request: &Request<'_>) -> io::Result<Response> {
-    write_request(stream, host_header, request, "close")?;
-    read_response(&mut BufReader::new(stream), request.method.eq_ignore_ascii_case("HEAD"))
+    write_request(stream, host_header, request, "close")
+        .and_then(|()| read_response(&mut BufReader::new(stream), request.method.eq_ignore_ascii_case("HEAD")))
+        .map_err(name_timeout)
+}
+
+/// Linux says "Resource temporarily unavailable" when a socket's time limit
+/// is over.
+pub fn name_timeout(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for an answer")
+    } else {
+        error
+    }
 }
 
 /// The same reader is kept for the lifetime of a reusable connection.
@@ -232,8 +243,9 @@ pub(crate) fn exchange_keep_alive<S: Read + Write>(
     host_header: &str,
     request: &Request<'_>,
 ) -> io::Result<(Response, bool)> {
-    write_request(reader.get_mut(), host_header, request, "keep-alive")?;
-    let (response, framed) = read_framed_response(reader, false)?;
+    let (response, framed) = write_request(reader.get_mut(), host_header, request, "keep-alive")
+        .and_then(|()| read_framed_response(reader, false))
+        .map_err(name_timeout)?;
     // This client never pipelines. Extra bytes do not belong to a known request.
     Ok((response, framed && reader.buffer().is_empty()))
 }

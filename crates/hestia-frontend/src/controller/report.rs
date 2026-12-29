@@ -250,7 +250,8 @@ impl Controller {
                 all.len(),
                 logcapture::PREVIOUS_LOG
             );
-            text += &tail.join("\n");
+            // Masked when it was written, with the numbers of that run.
+            text += &tail.join("\n").replace("[host name ", "[earlier host name ");
         }
         let path = match report::save_named(&platform::reports_dir(core.data_dir()), "app", now, &text) {
             Ok(path) => Some(path),

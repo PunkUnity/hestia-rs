@@ -420,9 +420,9 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **VA-API** decodes H.264, HEVC and AV1 on AMD (Mesa, measured on a Radeon
   RX 6700 XT) and NVIDIA (nvidia-vaapi-driver, whose pictures are copied
   out rather than drawn in place). Intel's driver hasn't been tried.
-- **ARM Linux** builds are tested in CI on ARM64 runners and the GUI has run
-  under emulation, but no physical board has streamed yet: GStreamer's
-  hardware decoders are checked only through its software decoder.
+- **ARM Linux** builds are tested in CI on ARM64 runners and have streamed on
+  a few devices, one of them through a V4L2 hardware decoder. Most boards are
+  untested.
 - **HDR on Linux** is a beta that hasn't been checked on an HDR screen yet. It
   shows HDR10; HDR10+ and Dolby Vision are Android only
   ([docs/VIDEO.md](docs/VIDEO.md#hdr-on-linux-beta)).
@@ -432,7 +432,7 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 
 ```
 crates/
-  hestia-crypto      identity (RSA-2048 + self-signed cert), pairing crypto — pure Rust
+  hestia-crypto      identity (RSA-2048 + self-signed cert), pairing crypto
   hestia-nvhttp      GameStream HTTP(S): serverinfo, pairing, applist, box art, launch/quit
   hestia-api         Hermes "Hestia protocol v1" client (/api/hestia/v1/*)
   hestia-discovery   mDNS discovery (legacy-unicast queries, no multicast lock needed)
