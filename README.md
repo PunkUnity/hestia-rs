@@ -117,7 +117,9 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **Clipboard sync** (Settings → Clipboard sync): while streaming, what's
   copied on either side can be pasted on the other; the stream menu also
   sends or fetches it once. Android reads the clipboard only when it changed;
-  Linux uses wl-clipboard or xclip.
+  Linux uses wl-clipboard or xclip. GNOME gives it out to the window in front
+  only, so there Hestia reads it when you come back to the stream. It does the
+  same on KDE Plasma 6.5 and newer with a wl-clipboard older than 2.3.
 
 ### Streaming
 

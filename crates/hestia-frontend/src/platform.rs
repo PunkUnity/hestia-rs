@@ -35,7 +35,7 @@ pub use android::{set_android_app, video_decoders};
 /// there is no platform pointer to hide behind the stream.
 #[cfg(not(target_os = "android"))]
 pub(crate) fn set_pointer_hidden(_hidden: bool) {}
-pub use clipboard::{clipboard_stamp, clipboard_text, set_clipboard_text};
+pub use clipboard::{clipboard_stamp, clipboard_text, set_clipboard_text, window_in_front};
 #[cfg(target_os = "android")]
 pub use controller_tester::{controller_tester_active, controller_tester_preview, controller_tester_report};
 

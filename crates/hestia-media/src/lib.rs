@@ -84,6 +84,8 @@ mod vk_gpu;
 #[cfg(all(feature = "vulkan-video", target_os = "linux"))]
 pub mod vulkan_video;
 #[cfg(target_os = "linux")]
+pub mod wayland_clipboard;
+#[cfg(target_os = "linux")]
 pub mod wayland_colour;
 #[cfg(target_os = "linux")]
 pub mod wayland_output;

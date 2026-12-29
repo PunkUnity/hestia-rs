@@ -2,8 +2,8 @@
 //! I/O): what to send, what to take, and never echo back what just came
 //! from the other side.
 //!
-//! Each round reads the local clipboard (on Android only after it changed,
-//! see `platform::clipboard_stamp`) and the host's. Local news goes to the
+//! Each round reads the local clipboard (where reading it can be noticed,
+//! only after it may have changed: see `platform::clipboard_stamp`) and the host's. Local news goes to the
 //! host first, so the device's clipboard wins when a stream starts (as in
 //! Artemis); otherwise news from the host lands locally.
 
@@ -11,6 +11,8 @@
 #[derive(Debug, Default)]
 pub struct ClipSync {
     synced: Option<String>,
+    /// Read, but the host didn't take it yet.
+    unsent: Option<String>,
     stamp: Option<i64>,
     max_bytes: usize,
     too_big_noted: bool,
@@ -39,8 +41,10 @@ impl ClipSync {
     }
 
     /// The local clipboard holds `text`: what to send to the host, if
-    /// anything. Call [`sent`](Self::sent) once it went through.
+    /// anything. Call [`sent`](Self::sent) once it went through, or
+    /// [`send_failed`](Self::send_failed).
     pub fn local(&mut self, text: Option<String>) -> Option<String> {
+        self.unsent = None;
         let text = text.filter(|t| !t.is_empty() && self.synced.as_deref() != Some(t.as_str()))?;
         if text.len() > self.max_bytes {
             if !self.too_big_noted {
@@ -60,9 +64,14 @@ impl ClipSync {
         self.synced = Some(text);
     }
 
-    /// Sending failed: read the local clipboard again next round.
-    pub fn send_failed(&mut self) {
-        self.stamp = None;
+    /// Sending failed: `text` goes again next round.
+    pub fn send_failed(&mut self, text: String) {
+        self.unsent = Some(text);
+    }
+
+    /// What didn't go through, when the local clipboard isn't read again.
+    pub fn unsent(&mut self) -> Option<String> {
+        self.unsent.take()
     }
 
     /// The host's clipboard holds `text`: what to put on the local one.
@@ -75,6 +84,7 @@ impl ClipSync {
     /// stamp (our own write, not news to send back).
     pub fn taken(&mut self, text: String, stamp: Option<i64>) {
         self.synced = Some(text);
+        self.unsent = None;
         if let Some(s) = stamp {
             self.stamp = Some(s);
         }
@@ -119,11 +129,22 @@ mod tests {
     fn a_failed_send_is_retried() {
         let mut s = ClipSync::new(1024);
         assert!(s.should_read_local(Some(5)));
-        assert!(s.local(Some("x".into())).is_some());
-        s.send_failed();
-        assert!(s.should_read_local(Some(5)), "read again after a failure");
-        let send = s.local(Some("x".into())).unwrap();
+        let text = s.local(Some("x".into())).unwrap();
+        s.send_failed(text);
+        assert!(!s.should_read_local(Some(5)), "the text is known, it isn't read again");
+        let again = s.unsent();
+        let send = s.local(again).unwrap();
+        assert_eq!(send, "x");
         s.sent(send);
+        assert_eq!(s.unsent(), None);
         assert_eq!(s.local(Some("x".into())), None);
+
+        // Something else was copied since: that goes, not the old text.
+        let text = s.local(Some("old".into())).unwrap();
+        s.send_failed(text);
+        assert!(s.should_read_local(Some(6)));
+        let send = s.local(Some("new".into())).unwrap();
+        s.sent(send);
+        assert_eq!(s.unsent(), None);
     }
 }
