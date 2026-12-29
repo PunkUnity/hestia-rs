@@ -162,6 +162,8 @@ to a `PcmOutput`. Libopus and MediaCodec decode multistream packets into
 GameStream speaker order. On Linux, ALSA playback maps PCM to the speaker
 positions on the default device, with cpal as the stereo fallback. AAudio
 opens a positional 5.1 or 7.1 stream when the Android API and route allow it.
+Its low-latency stereo stream keeps two device bursts waiting, and one more
+after each device underrun.
 The FIFO preserves the decoded channels and measures latency in frames.
 Its target starts at 30 ms and grows 15 ms at each underrun, up to 120 ms
 (shrinking back after 10 s without one), so a link that goes quiet now and

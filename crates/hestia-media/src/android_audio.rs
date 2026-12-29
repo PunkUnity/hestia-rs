@@ -168,8 +168,17 @@ impl Decoder {
     }
 }
 
+/// Packets in a row the codec failed on, after which it is taken for dead
+/// (the system's codec process ended, or it is in its error state), and the
+/// least time between two new ones.
+const DEAD_AFTER_ERRORS: u32 = 10;
+const REBUILD_INTERVAL: Duration = Duration::from_secs(2);
+
 pub struct MediaCodecOpusDecoder {
     decoder: Option<Decoder>,
+    format: Option<AudioFormat>,
+    errors_in_a_row: u32,
+    rebuilt_at: Option<Instant>,
     pcm: Vec<f32>,
     frame_samples: usize,
     pts_us: u64,
@@ -182,6 +191,9 @@ impl Default for MediaCodecOpusDecoder {
     fn default() -> Self {
         Self {
             decoder: None,
+            format: None,
+            errors_in_a_row: 0,
+            rebuilt_at: None,
             pcm: Vec::with_capacity(5760 * 8),
             frame_samples: 240,
             pts_us: 0,
@@ -192,10 +204,31 @@ impl Default for MediaCodecOpusDecoder {
     }
 }
 
+impl MediaCodecOpusDecoder {
+    /// A codec that only fails doesn't recover by itself.
+    fn replace_dead_decoder(&mut self) {
+        let Some(format) = &self.format else { return };
+        if self.errors_in_a_row < DEAD_AFTER_ERRORS || self.rebuilt_at.is_some_and(|at| at.elapsed() < REBUILD_INTERVAL)
+        {
+            return;
+        }
+        self.rebuilt_at = Some(Instant::now());
+        match Decoder::new(format) {
+            Ok(decoder) => {
+                warn!("the Opus decoder kept failing: started a new one");
+                self.decoder = Some(decoder);
+                self.errors_in_a_row = 0;
+            }
+            Err(e) => warn!("the Opus decoder keeps failing, and a new one too: {e}"),
+        }
+    }
+}
+
 impl AudioDecoder for MediaCodecOpusDecoder {
     fn configure(&mut self, format: &AudioFormat) -> Result<(), String> {
         self.cleanup();
         self.decoder = Some(Decoder::new(format)?);
+        self.format = Some(*format);
         self.frame_samples = (format.samples_per_frame as usize).clamp(120, 5760);
         self.frame_us = self.frame_samples as u64 * 1_000_000 / u64::from(SAMPLE_RATE);
         info!(
@@ -206,6 +239,7 @@ impl AudioDecoder for MediaCodecOpusDecoder {
     }
 
     fn decode(&mut self, packet: &[u8]) -> Result<DecodedAudio<'_>, String> {
+        self.replace_dead_decoder();
         let decoder = self.decoder.as_mut().ok_or("Opus decoder is not configured")?;
         self.pts_us += self.frame_us;
         self.pcm.clear();
@@ -227,8 +261,12 @@ impl AudioDecoder for MediaCodecOpusDecoder {
                 decoder.drain(&mut self.pcm)
             })
         };
+        if result.is_ok() {
+            self.errors_in_a_row = 0;
+        }
         if let Err(e) = result {
             self.errors += 1;
+            self.errors_in_a_row += 1;
             self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
             if self.errors <= 5 || self.errors.is_multiple_of(500) {
                 warn!("audio decode ({} errors): {e}", self.errors);
@@ -243,6 +281,9 @@ impl AudioDecoder for MediaCodecOpusDecoder {
 
     fn cleanup(&mut self) {
         self.decoder = None;
+        self.format = None;
+        self.errors_in_a_row = 0;
+        self.rebuilt_at = None;
         self.pts_us = 0;
         self.errors = 0;
     }

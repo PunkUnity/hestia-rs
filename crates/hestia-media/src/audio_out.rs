@@ -109,10 +109,48 @@ impl Output {
         if matches!(self, Self::Surround | Self::AlsaStereo) {
             let channels = if self == Self::Surround { reader.channels() } else { 2 };
             let output = crate::alsa_surround::SurroundOutput::open(channels)?;
+            // It plays on this thread, where the others have a callback.
+            raise_callback_once();
             started();
             return output.play(reader, stop).map_err(|e| e.to_string());
         }
         play_cpal(reader, stop, self == Self::CpalFixed, started)
+    }
+}
+
+/// Which output comes after one that failed.
+struct Outputs {
+    /// The first one that played for a while: the right one for this device.
+    /// When the sound server restarts, it comes back as soon as it can be
+    /// opened, instead of whatever the fallbacks had arrived at by then.
+    proven: Option<Output>,
+    spare: Output,
+}
+
+impl Outputs {
+    fn new(first: Output) -> Self {
+        Self {
+            proven: None,
+            spare: first.fallback(),
+        }
+    }
+
+    /// What to try next, and whether to wait before.
+    fn after(&mut self, failed: Output, played_for: Duration) -> (Output, bool) {
+        let steady = played_for >= MAX_RETRY;
+        if steady && self.proven.is_none() {
+            self.proven = Some(failed);
+            self.spare = failed.fallback();
+        }
+        match self.proven {
+            None => (failed.fallback(), true),
+            Some(proven) if failed == proven && !steady => {
+                let spare = self.spare;
+                self.spare = spare.fallback();
+                (spare, false)
+            }
+            Some(proven) => (proven, true),
+        }
     }
 }
 
@@ -125,6 +163,7 @@ fn run_output(reader: PcmReader, stop: Arc<AtomicBool>, ready: mpsc::Sender<Resu
     if reader.channels() > 2 {
         output = Output::Surround;
     }
+    let mut outputs = Outputs::new(output);
     let mut ready = Some(ready);
     let mut delay = FIRST_RETRY;
     while !stop.load(Ordering::Relaxed) {
@@ -142,7 +181,7 @@ fn run_output(reader: PcmReader, stop: Arc<AtomicBool>, ready: mpsc::Sender<Resu
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let next = output.fallback();
+        let mut next = output.fallback();
         if let Some(tx) = &ready {
             // Keep setup synchronous. Never make the network thread wait for retries.
             if output == Output::CpalDefault {
@@ -151,18 +190,25 @@ fn run_output(reader: PcmReader, stop: Arc<AtomicBool>, ready: mpsc::Sender<Resu
             }
             info!("audio output: {output:?} unavailable ({error}), trying {next:?}");
         } else {
-            if let Some(start) = opened {
+            let played_for = opened.map_or(Duration::ZERO, |start| start.elapsed());
+            if opened.is_some() {
                 reader.stats().output_errors.fetch_add(1, Ordering::Relaxed);
-                if start.elapsed() >= MAX_RETRY {
-                    delay = FIRST_RETRY;
+            }
+            if played_for >= MAX_RETRY {
+                delay = FIRST_RETRY;
+            }
+            let wait;
+            (next, wait) = outputs.after(output, played_for);
+            if wait {
+                warn!("audio output: {output:?} failed ({error}), retrying {next:?} in {delay:?}");
+                let deadline = Instant::now() + delay;
+                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
                 }
+                delay = (delay * 2).min(MAX_RETRY);
+            } else {
+                warn!("audio output: {output:?} failed ({error}), trying {next:?}");
             }
-            warn!("audio output: {output:?} failed ({error}), retrying {next:?} in {delay:?}");
-            let deadline = Instant::now() + delay;
-            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-            }
-            delay = (delay * 2).min(MAX_RETRY);
         }
         output = next;
     }
@@ -272,6 +318,30 @@ mod tests {
         .join()
         .unwrap();
         assert!(failure.get().unwrap().to_string().contains("POLLERR"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_output_that_played_comes_back_after_a_break() {
+        use Output::*;
+        let (long, short, never) = (Duration::from_secs(3600), Duration::from_millis(50), Duration::ZERO);
+        // The sound server restarts: surround again, not stereo for good.
+        let mut outputs = Outputs::new(Surround);
+        assert_eq!(outputs.after(Surround, long), (Surround, true));
+        // Not back yet. The others are tried in between, without a wait.
+        assert_eq!(outputs.after(Surround, never), (CpalFixed, false));
+        assert_eq!(outputs.after(CpalFixed, never), (Surround, true));
+        assert_eq!(outputs.after(Surround, never), (CpalDefault, false));
+        // Stereo played meanwhile: surround is still the first choice.
+        assert_eq!(outputs.after(CpalDefault, long), (Surround, true));
+        assert_eq!(outputs.after(Surround, short), (AlsaStereo, false));
+
+        // A fixed buffer that never worked here stays out of it.
+        let mut outputs = Outputs::new(CpalFixed);
+        assert_eq!(outputs.after(CpalFixed, short), (CpalDefault, true));
+        assert_eq!(outputs.after(CpalDefault, long), (CpalDefault, true));
+        assert_eq!(outputs.after(CpalDefault, never), (AlsaStereo, false));
+        assert_eq!(outputs.after(AlsaStereo, never), (CpalDefault, true));
     }
 
     #[cfg(target_os = "linux")]
