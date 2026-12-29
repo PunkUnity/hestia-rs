@@ -350,8 +350,8 @@ run time, so GStreamer stays optional.
   again on a new pipeline at once; if it fails there too, OpenH264 takes over,
   as for VA-API's H.264.
 * **Checked** in CI through FFmpeg's software decoder (`avdec_h264`) in the
-  same pipeline: its pictures, as NV12 and I420, must equal OpenH264's. The
-  hardware decoders themselves have not been tried on a board yet.
+  same pipeline: its pictures, as NV12 and I420, must equal OpenH264's. Of
+  the hardware decoders, only `v4l2h264dec` has been tried, on one device.
 
 ### MediaCodec Direct video (Android)
 

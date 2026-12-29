@@ -268,6 +268,14 @@ pub fn network_hint(error: &str) -> Option<&'static str> {
     }
 }
 
+/// What to check when the host started the app, but no stream came about.
+pub fn stream_hint(error: &str) -> Option<&'static str> {
+    error.contains("RTSP connection failed").then_some(
+        "The host answered, but not on its stream port. Check that its firewall lets Hermes in \
+         (TCP 48010; UDP 47998-48000).",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +291,9 @@ mod tests {
         assert!(network_hint("network error: No route to host (os error 113)").is_some());
         assert_eq!(network_hint("host refused pairing (stage 1)"), None);
         assert_eq!(network_hint("That PIN didn't match"), None);
+        assert!(network_hint("network error: timed out waiting for an answer").is_some());
+        assert!(stream_hint("RTSP connection failed: connection timed out").is_some_and(|h| h.contains("48010")));
+        assert_eq!(stream_hint("RTSP SETUP failed with status 454"), None);
     }
     use serde_json::json;
 

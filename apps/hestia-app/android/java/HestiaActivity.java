@@ -1,5 +1,6 @@
 package com.mroz59.hestia.rs;
 
+import android.app.KeyguardManager;
 import android.app.NativeActivity;
 import android.app.PictureInPictureParams;
 import android.content.ActivityNotFoundException;
@@ -8,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.util.Rational;
@@ -328,11 +330,17 @@ public final class HestiaActivity extends NativeActivity {
         }
     }
 
+    private boolean screenLocked() {
+        return !getSystemService(PowerManager.class).isInteractive()
+                || getSystemService(KeyguardManager.class).isKeyguardLocked();
+    }
+
     @Override
     protected void onStop() {
         // Expanding goes back through onResume. Removing the PiP window
         // stops the Activity, even if the platform keeps its task around.
-        if (pipSession || (streaming && isInPictureInPictureMode())) {
+        // So does the lock screen, which the window comes back from.
+        if (!screenLocked() && (pipSession || (streaming && isInPictureInPictureMode()))) {
             pipSession = false;
             streaming = false;
             aspect = DEFAULT_ASPECT;

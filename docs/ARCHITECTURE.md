@@ -20,8 +20,8 @@ and video presentation.)
 ## Principles
 
 - **Pure Rust protocol stack.** No OpenSSL, no `moonlight-common-c`: the same
-  code cross-compiles to Android without native dependencies. TLS is rustls
-  (ring), RSA/AES/SHA come from RustCrypto.
+  code cross-compiles to Android without native dependencies. TLS (rustls)
+  and AES-GCM use ring; RSA, SHA and the other AES modes come from RustCrypto.
 - **UI-agnostic core, toolkit behind a port.** `hestia-core` exposes blocking,
   thread-safe calls; front ends run them on worker threads and never see wire
   formats. The graphical client's logic lives in `hestia-frontend`, which knows
@@ -44,7 +44,10 @@ Apollo/Hermes OTP proof).
 
 ### hestia-nvhttp
 GameStream HTTP control plane. A small HTTP/1.1 client over `std::net` +
-rustls (one request per connection, as hosts expect), a forgiving XML reader,
+rustls (one request per connection, as hosts expect, except that HTTPS reads
+reuse one for Hestia API capabilities and diagnostics, and for GameStream when
+the host sends `X-Hestia-Read-Keep-Alive`; not on Android, where each request
+may take another network), a forgiving XML reader,
 Happy Eyeballs connections (RFC 8305: IPv6 first, unique-local first, families
 alternating, a new attempt every 250 ms),
 and typed calls: `serverinfo` (HTTPS when paired, HTTP fallback), the five-stage
@@ -250,9 +253,7 @@ Hermes tools, and the same stream reports and data directory as the app.
 
 - `third_party/i-slint-backend-android-activity`: Slint's Android backend
   (pinned to the Slint version in the root `Cargo.toml`, used through
-  `[patch.crates-io]`) with three changes listed in its `PATCHES.md`: an
-  input hook for game controllers, a mouse-wheel fix, and remote/controller
-  keys for the UI.
+  `[patch.crates-io]`) with the changes listed in its `PATCHES.md`.
 - `third_party/cros-codecs`: ChromeOS's codec crate (path dependency of
   `hestia-media`), its H.264 and H.265 decoders given a low-delay mode, and
   cros-libva taken from git for libva 2.23; its `PATCHES.md` lists the

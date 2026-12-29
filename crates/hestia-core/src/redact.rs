@@ -32,8 +32,14 @@ pub fn note_host_names(addresses: impl IntoIterator<Item = String>) {
 /// `text` with the addresses described above masked. Masking twice changes
 /// nothing more.
 pub fn redact(text: &str) -> String {
+    mask_addresses(&redact_host_names(text))
+}
+
+/// [`redact`] for the domain names only. A host that is removed later is not
+/// known any more in the next run, so its name must not be kept with the log.
+pub(crate) fn redact_host_names(text: &str) -> String {
     let names = HOST_NAMES.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    mask_addresses(&mask_names(text, &names))
+    mask_names(text, &names)
 }
 
 /// Whether a lowercase host name leads somewhere outside the local network.
@@ -64,8 +70,8 @@ fn mask_names(text: &str, names: &[String]) -> String {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let in_word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
-    let mut found: Vec<(Range<usize>, &str)> = Vec::new();
-    for name in names {
+    let mut found: Vec<(Range<usize>, usize)> = Vec::new();
+    for (name, number) in names.iter().zip(1..) {
         for (start, _) in lower.match_indices(name.as_str()) {
             let end = start + name.len();
             let continues = bytes.get(end).is_some_and(|b| {
@@ -74,15 +80,16 @@ fn mask_names(text: &str, names: &[String]) -> String {
             let continued = start.checked_sub(1).is_some_and(|i| in_word(&bytes[i]))
                 && !(2..=3).any(|n| start >= n && escape_len(&bytes[start - n..]) == n);
             if !continues && !continued {
-                found.push((start..end, name));
+                found.push((start..end, number));
             }
         }
     }
     // Where one name ends another (pc.example.net, example.net), the longer one.
     found.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
-    let mut masked = Masked::new(text);
-    for (range, name) in found {
-        masked.replace(range, "host name", name);
+    let mut masked = Masked::<()>::new(text);
+    // By its place in the list: the same one in every line masked by itself.
+    for (range, number) in found {
+        masked.put(range, "host name", number);
     }
     masked.finish()
 }
@@ -105,13 +112,18 @@ impl<'a, K: std::hash::Hash + Eq> Masked<'a, K> {
         }
     }
 
-    /// Ranges come in order; one that overlaps the last is ignored.
+    /// Numbered in the order of their first use.
     fn replace(&mut self, range: Range<usize>, kind: &'static str, key: K) {
+        let next = self.numbers.keys().filter(|(k, _)| *k == kind).count() + 1;
+        let number = *self.numbers.entry((kind, key)).or_insert(next);
+        self.put(range, kind, number);
+    }
+
+    /// Ranges come in order; one that overlaps the last is ignored.
+    fn put(&mut self, range: Range<usize>, kind: &'static str, number: usize) {
         if range.start < self.copied {
             return;
         }
-        let next = self.numbers.keys().filter(|(k, _)| *k == kind).count() + 1;
-        let number = *self.numbers.entry((kind, key)).or_insert(next);
         self.out += &self.text[self.copied..range.start];
         self.out += &format!("[{kind} {number}]");
         self.copied = range.end;
@@ -348,7 +360,7 @@ mod tests {
         );
         assert_eq!(
             mask_names(r"a\nexample.net http%3A%2F%2Fexample.net%3A80 \nnexample.net", &names),
-            r"a\n[host name 1] http%3A%2F%2F[host name 1]%3A80 \nnexample.net"
+            r"a\n[host name 2] http%3A%2F%2F[host name 2]%3A80 \nnexample.net"
         );
         assert!(is_domain("pc.tail1234.ts.net"));
         for local in [
@@ -364,9 +376,12 @@ mod tests {
         }
 
         note_host_names(["Redact-Test.Example.org.".to_owned(), "redact-test.local".to_owned()]);
-        assert_eq!(
-            redact("redact-test.example.org is redact-test.local or 203.0.113.7"),
-            "[host name 1] is redact-test.local or [public IPv4 1]"
+        // Other tests note names too, so its number is not known here.
+        let masked = redact("redact-test.example.org is redact-test.local or 203.0.113.7");
+        assert!(masked.starts_with("[host name "), "{masked}");
+        assert!(
+            masked.ends_with("] is redact-test.local or [public IPv4 1]"),
+            "{masked}"
         );
     }
 }

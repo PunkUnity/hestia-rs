@@ -23,7 +23,6 @@ pub mod shortcuts;
 pub mod store;
 pub mod wol;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,7 +35,7 @@ use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
     AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LAUNCH_TIMEOUT, LaunchRequest, LaunchResponse,
-    NvHttpClient, PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
+    NvHttpClient, PairingOutcome, PairingPin, ServerInfo, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -830,10 +829,6 @@ pub struct HestiaClient {
     identity: Arc<ClientIdentity>,
     hosts: Mutex<Vec<HostRecord>>,
     settings: Mutex<StreamSettings>,
-    /// TLS tickets per host, kept for the life of the pin: hosts are polled
-    /// repeatedly (serverinfo, clipboard) through fresh clients, and without a
-    /// shared cache every one of those requests runs a full mTLS handshake.
-    tls_sessions: Mutex<HashMap<String, (Vec<u8>, TlsSessions)>>,
 }
 
 fn now_secs() -> u64 {
@@ -872,7 +867,6 @@ impl HestiaClient {
             identity: Arc::new(identity),
             hosts: Mutex::new(hosts),
             settings: Mutex::new(settings),
-            tls_sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1308,24 +1302,6 @@ impl HestiaClient {
         NvHttpClient::new(address.address.clone(), address.http_port, self.identity.clone())
             .with_https_port(record.https_port)
             .with_server_cert(record.server_cert_der())
-            .with_session_store(self.tls_sessions(record))
-    }
-
-    /// The ticket cache for a host, valid while its pinned certificate is the
-    /// same. Re-pairing starts a new one, so an old ticket can't resume a
-    /// connection to a host that changed its certificate.
-    fn tls_sessions(&self, record: &HostRecord) -> TlsSessions {
-        let Some(cert) = record.server_cert_der() else {
-            return hestia_nvhttp::tls::session_cache();
-        };
-        let mut cache = self.tls_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = cache
-            .entry(record.id.clone())
-            .or_insert_with(|| (cert.clone(), hestia_nvhttp::tls::session_cache()));
-        if entry.0 != cert {
-            *entry = (cert.clone(), hestia_nvhttp::tls::session_cache());
-        }
-        entry.1.clone()
     }
 
     /// Asks every known address of the host for `/serverinfo` at once and
@@ -1929,6 +1905,12 @@ impl HestiaClient {
             }
         })?;
         if let Err(why) = strict_gpu_only_confirmed(request.strict_gpu_only, response.strict_gpu_only) {
+            // Not one that ran before: it may hold a game.
+            if !response.resumed
+                && let Err(e) = client.quit_app()
+            {
+                warn!("the app just started keeps running on {}: {e}", record.name);
+            }
             if prepared.is_some() {
                 release_hermes_session(&client);
             }

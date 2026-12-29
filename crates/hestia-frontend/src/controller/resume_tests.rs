@@ -629,13 +629,22 @@ fn mouse_capture_comes_back_with_the_stream() {
         return;
     }
     for captured in [true, false] {
-        let app = App::streaming();
+        let app = App::open();
+        let core = app.controller.core().unwrap();
+        let mut settings = core.settings();
+        settings.shortcuts.mouse_capture = hestia_core::shortcuts::ShortcutBinding::parse("F9").unwrap();
+        core.set_settings(settings).unwrap();
+        app.controller.launch(APP);
+        app.wait("the first stream", |shown| shown.screen == Screen::Stream);
         let mouse = |menu, locked| {
             app.wait("mouse capture change", |shown| shown.mouse_capture == (menu, locked));
         };
         app.controller.stream_input_focus(true);
         app.controller.toggle_mouse_capture();
         mouse(true, true);
+        app.wait("its shortcut", |shown| {
+            shown.toasts.iter().any(|t| t.contains("F9 frees it"))
+        });
         if !captured {
             app.controller.toggle_mouse_capture();
             mouse(false, false);
@@ -663,6 +672,25 @@ fn mouse_capture_comes_back_with_the_stream() {
         app.settle();
         assert_eq!(app.shown().mouse_capture, (false, false));
     }
+}
+
+#[test]
+fn an_app_started_for_nothing_is_closed_again() {
+    let app = App::open();
+    let core = app.controller.core().unwrap();
+    // This host doesn't know the setting, so it doesn't confirm it.
+    let settings = StreamSettings {
+        strict_gpu_only: true,
+        ..core.settings()
+    };
+    let launch = || core.launch_with("FAKE", APP, &hestia_core::DeviceInfo::default(), settings.clone());
+    assert!(launch().is_err());
+    assert_eq!(app.host.requests(), ["launch", "cancel"]);
+
+    // One that was there before stays.
+    app.host.state().running = APP;
+    assert!(launch().is_err());
+    assert_eq!(app.host.requests(), ["launch", "cancel", "resume"]);
 }
 
 #[test]

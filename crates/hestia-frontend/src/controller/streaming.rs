@@ -19,7 +19,7 @@ use log::{info, warn};
 use super::launch::{self, Launch, LaunchAudio, LaunchStatus, Resume};
 use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
-use super::{Controller, Shared, spawn};
+use super::{Controller, Shared, shortcut_labels, spawn};
 use crate::controller_mouse::{self, ControllerMouse};
 use crate::gamepad::{MAX_CONTROLLERS, ShortcutState};
 use crate::input::{PointerPhase, RawPointer};
@@ -31,14 +31,6 @@ use crate::video_backend::StreamVideo;
 use crate::virtual_pad::PadState;
 use crate::{hostinfo, keymap, platform, typing};
 
-/// Whether the on-screen keyboard should type printable ASCII as key taps.
-///
-/// Hermes on Linux types UTF-8 text as Ctrl+Shift+U, the code point and
-/// Return, which only an input method understands: the lock screen and the
-/// login greeter see digits and a Return per character, so a password can't
-/// be typed and each attempt counts as a failed login. The Hestia API that
-/// fills `capabilities` is often unreachable from outside the home network,
-/// so the Hermes-only fields of the paired `/serverinfo` count as well.
 /// "yes" when no picture went through CPU memory, "no" otherwise, and "-"
 /// before any picture was decoded.
 fn pixel_path_verdict(gpu_pictures: u64, cpu_pictures: u64) -> &'static str {
@@ -49,6 +41,14 @@ fn pixel_path_verdict(gpu_pictures: u64, cpu_pictures: u64) -> &'static str {
     }
 }
 
+/// Whether the on-screen keyboard should type printable ASCII as key taps.
+///
+/// Hermes on Linux types UTF-8 text as Ctrl+Shift+U, the code point and
+/// Return, which only an input method understands: the lock screen and the
+/// login greeter see digits and a Return per character, so a password can't
+/// be typed and each attempt counts as a failed login. The Hestia API that
+/// fills `capabilities` is often unreachable from outside the home network,
+/// so the Hermes-only fields of the paired `/serverinfo` count as well.
 fn types_ascii_as_keys(snapshot: &HostSnapshot) -> bool {
     snapshot.capabilities.is_some()
         || snapshot
@@ -558,7 +558,7 @@ struct Listener {
     provenance_requested: AtomicBool,
     // The supervisor can terminate before connect() hands us the session.
     terminated: Mutex<Option<String>>,
-    /// Seconds in a row with frames arriving and none decoded.
+    /// Seconds with frames arriving and none decoded, since one last was.
     undecoded_secs: AtomicU32,
     /// The audio playback path's counters (its output, for the radio watch).
     audio: Arc<hestia_media::AudioStats>,
@@ -857,8 +857,13 @@ impl SessionListener for Listener {
                     let undecoded = sample.fps >= 10.0 && sample.decoded_fps.is_some_and(|f| f < 0.5);
                     let secs = if undecoded {
                         self.undecoded_secs.fetch_add(1, Ordering::Relaxed) + 1
+                    } else if sample.decoded_fps.is_some_and(|f| f >= 0.5) {
+                        if self.undecoded_secs.swap(0, Ordering::Relaxed) >= 3 {
+                            self.controller.ui(|ui| ui.set_stream_status(String::new()));
+                        }
+                        0
                     } else {
-                        self.undecoded_secs.store(0, Ordering::Relaxed);
+                        // Hardly any frames came: no reason to take it back.
                         0
                     };
                     if secs == 3 {
@@ -1171,6 +1176,7 @@ impl Controller {
         let show_menu_button = launched.settings.show_menu_button;
         let show_stats_overlay = launched.settings.show_stats_overlay;
         let stats_position = launched.settings.stats_position;
+        let shortcuts = launched.settings.shortcuts;
         if direct {
             platform::set_direct_video(true, width, height, config.fps, scale);
         }
@@ -1187,6 +1193,7 @@ impl Controller {
             ui.set_stream_show_stats(show_stats_overlay);
             ui.set_stream_stats_position(stats_position as i32);
             ui.set_stream_status("Waiting for video…".into());
+            ui.set_shortcut_labels(shortcut_labels(shortcuts));
         });
         // The counting playback sink, held silent until the reveal.
         let revealed = Arc::new(AtomicBool::new(false));
@@ -2131,7 +2138,7 @@ impl Controller {
         self.push_pad_view();
     }
 
-    /// Menu → Mouse, or Ctrl+Alt+Shift+Z: the host gets relative motion from
+    /// Menu → Capture mouse, or its shortcut: the host gets relative motion from
     /// a captured pointer (games, 3D apps) or follows where the mouse points.
     pub fn toggle_mouse_capture(self: &Shared) {
         if !platform::has_pointer_capture() {
@@ -2158,12 +2165,16 @@ impl Controller {
         let c = self.clone();
         self.ui(move |ui| {
             // Focus may have changed while this request waited in the UI queue.
-            let (mode, engaged) = {
+            let (mode, engaged, shortcut) = {
                 let guard = c.active_stream();
                 let Some(active) = guard.as_ref().filter(|a| a.generation == generation) else {
                     return;
                 };
-                (active.input.capture, active.input.captured())
+                (
+                    active.input.capture,
+                    active.input.captured(),
+                    active.out.shortcuts.mouse_capture,
+                )
             };
             if !ui.set_pointer_capture(engaged) && engaged {
                 let mut guard = c.active_stream();
@@ -2179,11 +2190,11 @@ impl Controller {
             ui.set_stream_mouse_capture(mode);
             if notify {
                 c.toast(if engaged {
-                    "Mouse captured for the host. Ctrl+Alt+Shift+Z frees it."
+                    format!("Mouse captured for the host. {} frees it.", shortcut.label())
                 } else if mode {
-                    "Mouse capture will start when the stream has focus."
+                    "Mouse capture will start when the stream has focus.".into()
                 } else {
-                    "Mouse free: the host's cursor goes where you point."
+                    "Mouse free: the host's cursor goes where you point.".into()
                 });
             }
         });

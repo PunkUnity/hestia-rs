@@ -223,6 +223,12 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// The PIN is used up, or was for another attempt.
+fn clear_otp(ui: &dyn View) {
+    ui.set_otp_pin(String::new());
+    ui.set_otp_passphrase(String::new());
+}
+
 /// The shortcut editor's labels, in [`ShortcutAction::ALL`] order.
 fn shortcut_labels(shortcuts: Shortcuts) -> [String; 4] {
     ShortcutAction::ALL.map(|action| shortcuts.get(action).label())
@@ -460,6 +466,8 @@ impl Controller {
             // the compositor may take its time to answer.
             #[cfg(target_os = "linux")]
             platform::native_display();
+            // The settings page needs it too, and it opens a Vulkan device.
+            hestia_media::video_decoder::pyrowave_device_supported();
             let changed = Arc::downgrade(&c);
             platform::on_native_display_change(move || {
                 if let Some(c) = changed.upgrade() {
@@ -854,7 +862,10 @@ impl Controller {
             let failure = match result {
                 Ok((PairingOutcome::Paired { .. }, new_id)) => {
                     c.state().pairing_host = None;
-                    c.ui(|ui| ui.set_pair_visible(false));
+                    c.ui(|ui| {
+                        ui.set_pair_visible(false);
+                        clear_otp(ui);
+                    });
                     c.toast("Paired");
                     c.after_pairing(new_id);
                     return;
@@ -914,6 +925,7 @@ impl Controller {
         };
         self.state().pair_generation += 1;
         self.ui(|ui| {
+            clear_otp(ui);
             ui.set_pair_otp_mode(true);
             ui.set_pair_busy(false);
             ui.set_pair_failed(false);
@@ -959,8 +971,7 @@ impl Controller {
         };
         self.ui(|ui| {
             ui.set_pair_visible(false);
-            ui.set_otp_pin(String::new());
-            ui.set_otp_passphrase(String::new());
+            clear_otp(ui);
         });
         if let Some(id) = id {
             let c = self.clone();
@@ -1530,6 +1541,7 @@ impl Controller {
                                     ));
                                     out.extend(p.warnings.iter().map(|w| format!("Warning: {w}")));
                                 }
+                                out.extend(crate::hostinfo::stream_hint(&e.to_string()).map(str::to_owned));
                                 out.push("The app keeps running on the host until you quit it.".into());
                                 out
                             }
