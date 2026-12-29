@@ -156,9 +156,26 @@ impl Store {
     }
 
     pub fn load_hosts(&self) -> io::Result<Vec<HostRecord>> {
-        let hosts = self.read::<StoredHosts>("hosts.json")?.unwrap_or_default().hosts;
-        note_host_names(&hosts);
+        Ok(self.saved_hosts()?.unwrap_or_default())
+    }
+
+    /// The host list on disk, `None` before the first save.
+    pub fn saved_hosts(&self) -> io::Result<Option<Vec<HostRecord>>> {
+        let hosts = self.read::<StoredHosts>("hosts.json")?.map(|saved| saved.hosts);
+        note_host_names(hosts.as_deref().unwrap_or_default());
         Ok(hosts)
+    }
+
+    /// Waits for another Hestia that is changing the host list. This one's
+    /// turn lasts until the file is dropped.
+    pub fn lock_hosts(&self) -> io::Result<fs::File> {
+        // Not hosts.json: each save puts a new file in its place.
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("hosts.lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     pub fn save_hosts(&self, hosts: &[HostRecord]) -> io::Result<()> {

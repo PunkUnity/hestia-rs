@@ -2916,6 +2916,7 @@ mod tests {
             capabilities: None,
             diagnostics: None,
             error: None,
+            answered_by: None,
         };
         // Nothing says Hermes: other hosts keep UTF-8 text for any layout.
         assert!(!super::types_ascii_as_keys(&snapshot));

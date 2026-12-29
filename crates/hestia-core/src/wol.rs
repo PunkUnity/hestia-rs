@@ -53,16 +53,18 @@ pub fn destinations(address: Option<IpAddr>) -> Vec<IpAddr> {
 }
 
 /// Sends the packet to every destination and port; returns how many went
-/// out. `before_send` runs once per destination (Android uses it to pick
-/// the Wi-Fi network for LAN addresses).
+/// out. `before_send` gets the host's address first (Android uses it to pick
+/// the Wi-Fi network for LAN addresses, for the sockets made after it).
 pub fn wake(mac: [u8; 6], address: Option<IpAddr>, before_send: impl Fn(&SocketAddr)) -> io::Result<usize> {
+    if let Some(ip) = address {
+        before_send(&SocketAddr::new(ip, PORTS[0]));
+    }
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.set_broadcast(true)?;
     let packet = magic_packet(mac);
     let mut sent = 0;
     let mut last_err = None;
     for ip in destinations(address).into_iter().filter(IpAddr::is_ipv4) {
-        before_send(&SocketAddr::new(ip, PORTS[0]));
         for port in PORTS {
             match socket.send_to(&packet, SocketAddr::new(ip, port)) {
                 Ok(_) => sent += 1,
@@ -109,6 +111,15 @@ mod tests {
     #[test]
     fn no_ipv6_interface_sends_nothing() {
         assert_eq!(wake_ipv6([1, 2, 3, 4, 5, 6], &[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_network_is_chosen_for_the_host_only() {
+        let chosen = std::cell::RefCell::new(Vec::new());
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let _ = wake([1, 2, 3, 4, 5, 6], Some(ip), |to| chosen.borrow_mut().push(to.ip()));
+        let _ = wake([1, 2, 3, 4, 5, 6], None, |to| chosen.borrow_mut().push(to.ip()));
+        assert_eq!(chosen.into_inner(), [ip]);
     }
 
     #[test]

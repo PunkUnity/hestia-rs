@@ -161,6 +161,7 @@ mod apps_view_tests {
             capabilities: None,
             diagnostics: None,
             error: None,
+            answered_by: None,
         };
         let mut state = State::default();
         let running = |state: &State| state.snapshots["host"].info.as_ref().unwrap().current_game;
@@ -586,12 +587,18 @@ impl Controller {
     }
 
     fn refresh_host(self: &Shared, id: String) {
+        self.check_host(id, true);
+    }
+
+    /// With `follow`, another host that answers in its place is checked next.
+    fn check_host(self: &Shared, id: String, follow: bool) {
         self.state().checking.insert(id.clone());
         self.push_hosts();
         let c = self.clone();
         spawn("hestia-refresh", move || {
             let Some(core) = c.core() else { return };
             let result = core.refresh(&id);
+            let mut next = None;
             {
                 let mut st = c.state();
                 st.checking.remove(&id);
@@ -605,12 +612,18 @@ impl Controller {
                         st.current_host = Some(snapshot.record.id.clone());
                     }
                     st.keep_snapshot(snapshot.clone());
+                    next = snapshot.answered_by.clone().filter(|other| {
+                        follow && !st.checking.contains(other) && st.snapshots.get(other).is_none_or(|s| !s.online)
+                    });
                 }
             }
             if let Err(e) = result {
                 warn!("refresh of {id} failed: {e}");
             }
-            c.push_hosts();
+            match next {
+                Some(other) => c.check_host(other, false),
+                None => c.push_hosts(),
+            }
         });
     }
 
@@ -666,7 +679,12 @@ impl Controller {
                 ));
                 self.refresh_host(id);
             }
-            None => self.toast(format!("Still contacting {name}…")),
+            None => {
+                self.toast(format!("Still contacting {name}…"));
+                if !self.state().checking.contains(&id) {
+                    self.refresh_host(id);
+                }
+            }
         }
     }
 

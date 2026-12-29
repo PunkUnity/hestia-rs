@@ -90,6 +90,24 @@ pub(crate) fn deserialize_video_range<'de, D: serde::Deserializer<'de>>(d: D) ->
     })
 }
 
+/// For what is saved with the hosts: a choice that this version doesn't know,
+/// from a newer one, is its default. Without the host list, the pairings in it
+/// would be lost too.
+pub(crate) fn known_or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let saved = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
+/// [`known_or_default`] for [`deserialize_video_range`].
+pub(crate) fn known_video_range<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VideoRange, D::Error> {
+    let saved = serde_json::Value::deserialize(d)?;
+    Ok(deserialize_video_range(saved).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioLayout {
