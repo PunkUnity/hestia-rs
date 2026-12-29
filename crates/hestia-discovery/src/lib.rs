@@ -5,7 +5,8 @@
 //! (Avahi, which Hermes/Sunshine publish through) answer by unicast. That
 //! avoids binding port 5353 next to the system's own responder and, on
 //! Android, receiving multicast — which would need a `WifiManager` multicast
-//! lock. Queries go out over IPv4 and over IPv6 on every interface that has
+//! lock. Queries go out over IPv4 (on Linux on every interface that has it,
+//! not only the default route's) and over IPv6 on every interface that has
 //! it, so IPv6-only networks are browsed too.
 
 pub mod dns;
@@ -147,16 +148,66 @@ impl Sockets {
     /// Sends a query to the IPv4 group and, on every interface with IPv6,
     /// to the link-local IPv6 group (the scope id picks the interface).
     fn send(&self, packet: &[u8]) {
-        if let Err(e) = self.v4.send_to(packet, MDNS_V4) {
-            debug!("mDNS query send failed: {e}");
-        }
+        let locals = netif::local_addresses();
+        send_v4(&self.v4, packet, MDNS_V4, &netif::ipv4_interfaces(&locals));
         let Some(v6) = &self.v6 else { return };
-        for interface in netif::ipv6_interfaces(&netif::local_addresses()) {
+        for interface in netif::ipv6_interfaces(&locals) {
             let group = SocketAddrV6::new(MDNS_V6_GROUP, MDNS_PORT, 0, interface);
             if let Err(e) = v6.send_to(packet, group) {
                 debug!("mDNS query send failed on interface {interface}: {e}");
             }
         }
+    }
+}
+
+/// Sends to an IPv4 group on each of `interfaces`: the default route may lead
+/// into a VPN, or there may be none.
+#[cfg(target_os = "linux")]
+fn send_v4(socket: &UdpSocket, packet: &[u8], group: SocketAddr, interfaces: &[u32]) {
+    let mut sent = false;
+    for &interface in interfaces {
+        match multicast_interface(socket, interface).and_then(|()| socket.send_to(packet, group)) {
+            Ok(_) => sent = true,
+            Err(e) => debug!("mDNS query send failed on interface {interface}: {e}"),
+        }
+    }
+    if !sent && let Err(e) = multicast_interface(socket, 0).and_then(|()| socket.send_to(packet, group)) {
+        debug!("mDNS query send failed: {e}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_v4(socket: &UdpSocket, packet: &[u8], group: SocketAddr, _interfaces: &[u32]) {
+    if let Err(e) = socket.send_to(packet, group) {
+        debug!("mDNS query send failed: {e}");
+    }
+}
+
+/// Where IPv4 multicast goes out; 0 leaves it to the routes.
+#[cfg(target_os = "linux")]
+fn multicast_interface(socket: &UdpSocket, interface: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let any = libc::in_addr { s_addr: 0 };
+    let request = libc::ip_mreqn {
+        imr_multiaddr: any,
+        imr_address: any,
+        imr_ifindex: interface as libc::c_int,
+    };
+    // SAFETY: the option reads one ip_mreqn, whose size is given.
+    let status = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            (&raw const request).cast(),
+            size_of_val(&request) as libc::socklen_t,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -320,6 +371,26 @@ mod tests {
     fn labels() {
         assert_eq!(instance_label("cachy._nvstream._tcp.local"), "cachy");
         assert_eq!(instance_label("other"), "other");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv4_queries_go_to_the_interface_not_the_default_route() {
+        // Only what goes out on loopback arrives here.
+        let receiver = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        receiver
+            .join_multicast_v4(&Ipv4Addr::new(224, 0, 0, 251), &Ipv4Addr::LOCALHOST)
+            .unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let group = SocketAddr::new(MDNS_V4.ip(), receiver.local_addr().unwrap().port());
+        // SAFETY: the name is NUL-terminated.
+        let loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+        let sender = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        // An interface that is gone doesn't stop the others.
+        send_v4(&sender, b"query", group, &[i32::MAX as u32, loopback]);
+        let mut buf = [0; 16];
+        let len = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"query");
     }
 
     #[test]
