@@ -30,9 +30,12 @@ impl Controller {
             info!("clipboard sync on");
             while c.stream_is(generation) {
                 // Local news first: the device's clipboard wins at the start.
-                if sync.should_read_local(platform::clipboard_stamp())
-                    && let Some(text) = sync.local(platform::clipboard_text())
-                {
+                let text = if sync.should_read_local(platform::clipboard_stamp()) {
+                    platform::clipboard_text()
+                } else {
+                    sync.unsent()
+                };
+                if let Some(text) = sync.local(text) {
                     match core.with_api(&host_id, |api| api.set_clipboard(&text)) {
                         Ok(Ok(())) => {
                             debug!("clipboard → host ({} bytes)", text.len());
@@ -41,11 +44,11 @@ impl Controller {
                         Ok(Err(e)) if refused(&e) => return c.clipboard_refused(&e),
                         Ok(Err(e)) => {
                             note(e.to_string());
-                            sync.send_failed();
+                            sync.send_failed(text);
                         }
                         Err(e) => {
                             note(e.to_string());
-                            sync.send_failed();
+                            sync.send_failed(text);
                         }
                     }
                 }

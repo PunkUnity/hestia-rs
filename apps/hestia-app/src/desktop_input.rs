@@ -320,6 +320,9 @@ impl CustomApplicationHandler for Handler {
             #[cfg(target_os = "linux")]
             WindowEvent::Focused(focused) => {
                 hestia_frontend::desktop_pads::set_window_focused(*focused);
+                if *focused {
+                    hestia_frontend::platform::window_in_front();
+                }
                 menu_keys::reset();
                 if !focused && let Some(window) = _slint_window {
                     self.menu.cancel(window);
