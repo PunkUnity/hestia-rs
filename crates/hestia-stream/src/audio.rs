@@ -128,7 +128,7 @@ impl AudioReceiver {
                         while !stop.load(Ordering::Relaxed) {
                             seq += 1;
                             let _ = socket.send_to(&ping_packet(payload.as_ref(), seq), remote);
-                            std::thread::sleep(PING_INTERVAL);
+                            std::thread::park_timeout(PING_INTERVAL);
                         }
                     })?,
             );
@@ -164,9 +164,7 @@ impl AudioReceiver {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        crate::join_all(&mut self.threads);
     }
 }
 

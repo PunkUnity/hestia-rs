@@ -239,6 +239,17 @@ impl fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
+/// Waits for threads told to stop. A ping thread waits for its next ping with
+/// `park_timeout`: it is woken, so that the end of a stream doesn't wait for it.
+fn join_all(threads: &mut Vec<std::thread::JoinHandle<()>>) {
+    for thread in threads.iter() {
+        thread.thread().unpark();
+    }
+    for thread in threads.drain(..) {
+        let _ = thread.join();
+    }
+}
+
 /// True for RFC 1918 / ULA / link-local addresses (stream "locally").
 pub fn is_private_address(ip: std::net::IpAddr) -> bool {
     match ip {
