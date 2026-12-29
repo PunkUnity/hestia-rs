@@ -27,6 +27,9 @@ pub struct MockHost {
     pub microphone: UdpSocket,
     hang_up: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Kept until the end, so that no other test gets one while the client
+    /// still sends to it.
+    _ports: [UdpSocket; 3],
 }
 
 impl Drop for MockHost {
@@ -40,7 +43,8 @@ fn be16(b: &[u8], at: usize) -> u16 {
 }
 
 impl MockHost {
-    /// Closes the control connection without saying the stream is over.
+    /// Closes the control connection without saying the stream is over, and is
+    /// gone after that.
     pub fn hang_up(&self) {
         self.hang_up.store(true, Ordering::Relaxed);
     }
@@ -100,6 +104,7 @@ impl MockHost {
             ctl.local_addr().unwrap().port(),
             microphone.local_addr().unwrap().port(),
         );
+        let kept = [&video, &audio, &ctl].map(|socket| socket.try_clone().unwrap());
         let rtsp = TcpListener::bind((addr, 0)).unwrap();
         let rtsp_addr = rtsp.local_addr().unwrap();
 
@@ -226,6 +231,8 @@ impl MockHost {
                         let mut datagram = header(true);
                         datagram.extend_from_slice(&[4, 0xff, 0, 1, 0, 0, 0, 0]);
                         let _ = ctl.send_to(&datagram, c);
+                        stop.store(true, Ordering::Relaxed);
+                        break;
                     }
                     if frames_done_rx.try_recv().is_ok()
                         && let Some(c) = client
@@ -241,8 +248,12 @@ impl MockHost {
                     let Ok((len, from)) = ctl.recv_from(&mut buf) else {
                         continue;
                     };
-                    client = Some(from);
                     let d = &buf[..len];
+                    // Another test's stream may still send to a port that is ours now.
+                    let connects = d.len() == 52 && d[4] == 2 | 0x80;
+                    if client.map_or(!connects, |client| client != from) {
+                        continue;
+                    }
                     let flags = be16(d, 0);
                     let sent = if flags & 0x8000 != 0 { Some(be16(d, 2)) } else { None };
                     let mut pos = if sent.is_some() { 4 } else { 2 };
@@ -267,11 +278,16 @@ impl MockHost {
                                 }
                                 v.extend_from_slice(&c[40..44]);
                                 ctl.send_to(&v, from).unwrap();
+                                client = Some(from);
                                 pos += 48;
                             }
                             1 => pos += 8,
                             5 => pos += 4,
-                            4 => pos += 8,
+                            4 => {
+                                // The media stops too: the client's ports may be another test's next.
+                                stop.store(true, Ordering::Relaxed);
+                                pos += 8;
+                            }
                             6 => {
                                 let n = be16(d, pos + 4) as usize;
                                 let data = d[pos + 6..pos + 6 + n].to_vec();
@@ -388,6 +404,7 @@ impl MockHost {
             microphone,
             hang_up,
             stop,
+            _ports: kept,
         }
     }
 }

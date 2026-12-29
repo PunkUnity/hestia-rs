@@ -29,18 +29,27 @@ pub struct Microphone {
 }
 
 impl Microphone {
-    /// Opens the default microphone and sends it to the host. `failed` gets
-    /// the reason if it cannot be opened, or stops working later.
-    pub fn start(sender: Arc<MicrophoneSender>, failed: impl FnOnce(String) + Send + 'static) -> Result<Self, String> {
+    /// Opens the default microphone and sends it to the host. `heard` is
+    /// called with the first sound. `failed` gets the reason if it cannot be
+    /// opened, or stops working later.
+    pub fn start(
+        sender: Arc<MicrophoneSender>,
+        heard: impl FnOnce() + Send + 'static,
+        failed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = std::thread::Builder::new()
             .name("hestia-microphone".into())
             .spawn(move || {
                 let mut sent = 0_u64;
+                let mut heard = Some(heard);
                 let result = keep_open(&stopped, RETRY_WAIT, |opened| {
                     platform::run(&stopped, opened, |packet| {
                         sent += 1;
+                        if let Some(heard) = heard.take() {
+                            heard();
+                        }
                         // Like any lost packet: the host conceals it.
                         if let Err(e) = sender.send(packet)
                             && sent % 500 == 1

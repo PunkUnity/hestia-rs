@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -40,6 +40,8 @@ struct Shown {
     mouse_capture: (bool, bool),
     running_app: Option<u32>,
     microphone: Option<bool>,
+    /// It was on before the stream's menu could mute it.
+    unseen_microphone: bool,
 }
 
 struct Window(Arc<Mutex<Shown>>);
@@ -94,7 +96,9 @@ impl View for Window {
         self.shown().fullscreen
     }
     fn set_stream_microphone(&self, on: Option<bool>) {
-        self.shown().microphone = on;
+        let mut shown = self.shown();
+        shown.unseen_microphone |= on == Some(true) && shown.screen != Screen::Stream;
+        shown.microphone = on;
     }
     fn stream_show_stats(&self) -> bool {
         false
@@ -182,6 +186,9 @@ impl UiHandle for Tasks {
     }
 }
 
+/// This device has no microphone. Only for a test in a process of its own.
+static NO_MICROPHONE: AtomicBool = AtomicBool::new(false);
+
 /// Stands in for this device's microphone: sends a packet as soon as it opens.
 pub(super) struct Microphone {
     _sender: Arc<MicrophoneSender>,
@@ -190,9 +197,15 @@ pub(super) struct Microphone {
 impl Microphone {
     pub(super) fn start(
         sender: Arc<MicrophoneSender>,
-        _: impl FnOnce(String) + Send + 'static,
+        heard: impl FnOnce() + Send + 'static,
+        failed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Self, String> {
+        if NO_MICROPHONE.load(Ordering::Relaxed) {
+            std::thread::spawn(move || failed("no microphone found".into()));
+            return Ok(Self { _sender: sender });
+        }
         sender.send(b"sound").map_err(|e| e.to_string())?;
+        std::thread::spawn(heard);
         Ok(Self { _sender: sender })
     }
 }
@@ -1024,9 +1037,19 @@ fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
                 shown.screen == Screen::Stream && shown.microphone == Some(on)
             });
         };
+        let told = |times| {
+            app.wait("notice", |shown| {
+                let on = shown.toasts.iter().filter(|t| t.contains(super::microphone::IS_ON));
+                on.count() == times
+            });
+            assert!(!app.shown().unseen_microphone);
+        };
         app.controller.launch(APP);
         stream_with_microphone(true);
         assert!(app.host.heard());
+        told(1);
+        // Until it is gone, the same notice isn't shown again.
+        std::thread::sleep(Duration::from_secs(4));
         if muted {
             app.controller.toggle_microphone();
             stream_with_microphone(false);
@@ -1037,6 +1060,7 @@ fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
         stream_with_microphone(!muted);
         assert_eq!(app.host.requests(), ["launch", "resume"]);
         assert_eq!(app.host.heard(), !muted);
+        told(if muted { 1 } else { 2 });
         if !muted {
             continue;
         }
@@ -1046,6 +1070,8 @@ fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
         stream_with_microphone(true);
         assert!(app.host.heard());
 
+        told(1);
+
         // A stream the user starts has it on, whatever the last one had.
         app.controller.toggle_microphone();
         stream_with_microphone(false);
@@ -1054,5 +1080,41 @@ fn a_muted_microphone_stays_muted_when_the_stream_resumes() {
         app.controller.launch(APP);
         stream_with_microphone(true);
         assert!(app.host.heard());
+        told(2);
     }
+
+    // The app is off the screen, so the microphone is closed, when the notice
+    // had its turn: it comes once the microphone is open again.
+    let app = app_with_microphone();
+    let is_on = |t: &String| t.contains(super::microphone::IS_ON);
+    app.controller.toast_for("one", Duration::from_secs(10));
+    app.controller.launch(APP);
+    app.wait("microphone", |shown| {
+        shown.screen == Screen::Stream && shown.microphone == Some(true)
+    });
+    assert!(app.host.heard());
+    app.controller.app_visible(false);
+    app.controller.toast_for("two", Duration::from_secs(1));
+    app.wait("next message", |shown| shown.toasts.iter().any(|t| t == "two"));
+    assert!(!app.shown().toasts.iter().any(is_on));
+    app.controller.app_visible(true);
+    app.wait("notice", |shown| shown.toasts.last().is_some_and(is_on));
+    // Muted: it goes at once.
+    let muted = Instant::now();
+    app.controller.toggle_microphone();
+    app.wait("no notice", |shown| shown.toasts.last().is_some_and(String::is_empty));
+    assert!(muted.elapsed() < Duration::from_secs(2));
+
+    // Without one, nothing says that the host can hear it.
+    NO_MICROPHONE.store(true, Ordering::Relaxed);
+    let app = app_with_microphone();
+    app.controller.launch(APP);
+    app.wait("notice", |shown| {
+        shown
+            .toasts
+            .iter()
+            .any(|t| t == "The microphone is off: no microphone found")
+    });
+    app.settle();
+    assert!(!app.shown().toasts.iter().any(|t| t.contains(super::microphone::IS_ON)));
 }
