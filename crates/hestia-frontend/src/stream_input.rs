@@ -11,7 +11,7 @@ use crate::touch::{self, Trackpad};
 use crate::typing;
 use crate::virtual_pad::{PadState, VirtualPad};
 
-/// Shortest gap between two captured-pointer motion packets. Short enough that
+/// Shortest gap between two mouse motion packets. Short enough that
 /// every frame of a fast game gets motion, long enough that a 1000 Hz mouse
 /// costs half as many packets: each is acknowledged and injected on its own.
 const MOTION_INTERVAL: Duration = Duration::from_millis(2);
@@ -210,6 +210,8 @@ pub(crate) struct StreamInput {
     motion_remainder: (f64, f64),
     /// Captured-pointer deltas waiting for the next motion packet.
     pending_motion: (i32, i32),
+    /// Where the free mouse is, waiting for the next motion packet.
+    pending_position: Option<InputEvent>,
     last_motion: Option<Instant>,
     /// A [`flush_motion`](Self::flush_motion) is on its way.
     flush_scheduled: bool,
@@ -243,6 +245,7 @@ impl StreamInput {
             kept_buttons: 0,
             capture: false,
             motion_remainder: (0.0, 0.0),
+            pending_position: None,
             pending_motion: (0, 0),
             last_motion: None,
             flush_scheduled: false,
@@ -342,6 +345,19 @@ impl StreamInput {
         self.take_motion(now)
     }
 
+    /// The free mouse's position, one packet per `MOTION_INTERVAL` as well: a
+    /// newer position replaces the one that waits.
+    pub(crate) fn absolute_motion(&mut self, position: InputEvent, now: Instant) -> Option<InputEvent> {
+        self.pending_position = Some(position);
+        if self
+            .last_motion
+            .is_some_and(|sent| now.duration_since(sent) < MOTION_INTERVAL)
+        {
+            return None;
+        }
+        self.take_motion(now)
+    }
+
     /// Adds one sample to the pending motion, carrying the fraction over.
     fn collect_motion(&mut self, dx: f64, dy: f64) {
         let (fx, fy) = (dx + self.motion_remainder.0, dy + self.motion_remainder.1);
@@ -351,11 +367,12 @@ impl StreamInput {
         self.pending_motion.1 += iy as i32;
     }
 
-    /// How long until the motion [`Self::relative_motion`] kept back is due,
+    /// How long until the motion [`Self::relative_motion`] or
+    /// [`Self::absolute_motion`] kept back is due,
     /// when nothing is set to send it yet: the caller then calls
     /// [`Self::flush_motion`] after that long.
     pub(crate) fn flush_delay(&mut self, now: Instant) -> Option<Duration> {
-        if self.flush_scheduled || self.pending_motion == (0, 0) {
+        if self.flush_scheduled || (self.pending_motion == (0, 0) && self.pending_position.is_none()) {
             return None;
         }
         self.flush_scheduled = true;
@@ -379,11 +396,16 @@ impl StreamInput {
     /// What has collected since the last packet, now: before a click, or
     /// before the mouse goes elsewhere.
     pub(crate) fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
-        self.last_motion = Some(now);
-        let (dx, dy) = std::mem::take(&mut self.pending_motion);
-        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let (dx, dy) = (clamp(dx), clamp(dy));
-        (dx != 0 || dy != 0).then_some(InputEvent::MouseMove { dx, dy })
+        let motion = self.pending_position.take().or_else(|| {
+            let (dx, dy) = std::mem::take(&mut self.pending_motion);
+            let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let (dx, dy) = (clamp(dx), clamp(dy));
+            (dx != 0 || dy != 0).then_some(InputEvent::MouseMove { dx, dy })
+        });
+        if motion.is_some() {
+            self.last_motion = Some(now);
+        }
+        motion
     }
 
     pub(crate) fn toggle_pad(&mut self) -> bool {
@@ -1085,6 +1107,36 @@ mod tests {
         assert_eq!(input.flush_motion(now + step(9)), None);
         assert_eq!(input.flush_delay(now + step(9)), Some(step(7)));
         assert_eq!(input.flush_motion(now + step(16)), moved(4, 0));
+    }
+
+    #[test]
+    fn a_fast_free_mouse_sends_its_newest_position() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let now = Instant::now();
+        let step = |n: u32| MOTION_INTERVAL * n / 8;
+        let at = |x| InputEvent::MousePosition {
+            x,
+            y: 5,
+            width: 200,
+            height: 100,
+        };
+        assert_eq!(input.absolute_motion(at(1), now), Some(at(1)));
+        assert_eq!(input.flush_delay(now), None, "nothing waits");
+        assert_eq!(input.absolute_motion(at(2), now + step(2)), None);
+        assert_eq!(input.flush_delay(now + step(2)), Some(step(6)));
+        assert_eq!(input.absolute_motion(at(3), now + step(4)), None);
+        assert_eq!(input.flush_delay(now + step(4)), None, "one flush at a time");
+        assert_eq!(input.flush_motion(now + step(8)), Some(at(3)));
+        assert_eq!(input.flush_delay(now + step(8)), None);
+
+        // A click carries its own position, so the one that waits goes first.
+        assert_eq!(input.absolute_motion(at(4), now + step(9)), None);
+        assert_eq!(input.take_motion(now + step(10)), Some(at(4)));
+        assert_eq!(input.flush_motion(now + step(20)), None, "nothing old comes after it");
+
+        // Nothing waited, so the next move does not wait either.
+        assert_eq!(input.take_motion(now + step(40)), None);
+        assert_eq!(input.absolute_motion(at(5), now + step(41)), Some(at(5)));
     }
 
     #[test]

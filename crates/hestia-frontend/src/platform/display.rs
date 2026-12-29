@@ -436,9 +436,9 @@ pub(crate) fn minimal_processing_support() -> Option<String> {
 }
 
 /// Streaming on/off: on Android, the chosen orientation, system bars
-/// hidden, screen kept on, minimal picture processing, Wi-Fi out of power
-/// save, a display rate for `fps` (0 when off). Nothing on desktop (the
-/// window's full screen is its own toggle).
+/// hidden, screen kept on, minimal picture processing, input without waiting
+/// for the next refresh (Android 11 and newer), Wi-Fi out of power save, a display rate for `fps` (0
+/// when off). Nothing on desktop (the window's full screen is its own toggle).
 pub fn set_stream_mode(on: bool, orientation: hestia_core::StreamOrientation, fps: u32) {
     #[cfg(target_os = "android")]
     {

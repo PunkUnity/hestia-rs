@@ -103,6 +103,14 @@ pub(super) struct ActiveStream {
     cursor: Arc<CursorShared>,
 }
 
+impl ActiveStream {
+    /// Sends the mouse motion that waits for its packet, before something
+    /// that happens where the mouse is now, or that moves it elsewhere.
+    fn settle_mouse(&mut self) {
+        self.out.send_all(self.input.take_motion(Instant::now()));
+    }
+}
+
 #[derive(Default)]
 struct HdrStatus {
     requested: VideoRange,
@@ -2083,7 +2091,8 @@ impl Controller {
     }
 
     fn send_input(&self, event: InputEvent) {
-        if let Some(active) = self.active_stream().as_ref() {
+        if let Some(active) = self.active_stream().as_mut() {
+            active.settle_mouse();
             active.out.send(&event);
         }
     }
@@ -2130,8 +2139,8 @@ impl Controller {
             return false;
         };
         let route = {
-            let guard = self.active_stream();
-            let Some(active) = guard.as_ref().filter(|a| a.input.focused) else {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut().filter(|a| a.input.focused) else {
                 return false;
             };
             // The host repeats held keys itself.
@@ -2140,6 +2149,7 @@ impl Controller {
             }
             let route = active.out.route_key(key, printed, pressed, active.out.modifiers());
             if route == KeyRoute::Host && !active.out.stray(key, pressed) {
+                active.settle_mouse();
                 active.out.send_key(key, pressed);
             }
             route
@@ -2321,7 +2331,7 @@ impl Controller {
         }
     }
 
-    /// Sends the end of a captured glide when no further move carries it.
+    /// Sends the end of a glide when no further move carries it.
     fn schedule_motion_flush(self: &Shared, delay: Duration, generation: u64) {
         let c = self.clone();
         self.ui_after(delay, move |_| {
@@ -2389,14 +2399,22 @@ impl Controller {
             }
             if !touch {
                 let cursor = active.cursor.clone();
-                active.out.send_all(stream_input::absolute_pointer(
-                    kind,
-                    button,
-                    (x, y),
-                    (width, height),
-                    false,
-                ));
+                let now = Instant::now();
+                let mut events = stream_input::absolute_pointer(kind, button, (x, y), (width, height), false);
+                if kind == 2 {
+                    let position = events.next();
+                    let due = position.and_then(|position| active.input.absolute_motion(position, now));
+                    active.out.send_all(due);
+                } else {
+                    // Never an older position after the click's own.
+                    active.out.send_all(active.input.take_motion(now));
+                    active.out.send_all(events);
+                }
+                let flush = active.input.flush_delay(now).map(|delay| (delay, active.generation));
                 drop(guard);
+                if let Some((delay, generation)) = flush {
+                    self.schedule_motion_flush(delay, generation);
+                }
                 // Cursor mode: the overlay follows the pointer here, from the
                 // very coordinates the packet carries — no round trip.
                 cursor.local(self, (x, y), (width, height));
@@ -2431,6 +2449,7 @@ impl Controller {
                 let video = input.video();
                 let point = video.local(input.view_point(&pointer));
                 if let Some(event) = stream_input::pen(&pointer, point, video.size) {
+                    out.send_all(input.take_motion(Instant::now()));
                     out.send(&event);
                 }
                 pen_cursor = Some((point, video.size));
@@ -2491,8 +2510,11 @@ impl Controller {
         if self.pad_event(kind, finger, screen) {
             return;
         }
-        let Some(video) = self.active_stream().as_ref().map(|a| a.input.video()) else {
-            return;
+        let video = {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut() else { return };
+            active.settle_mouse();
+            active.input.video()
         };
         let local = video.local(screen);
         let mode = self.touch_mode();
@@ -2870,9 +2892,10 @@ impl Controller {
 
     pub fn stream_scroll(&self, dx: f32, dy: f32) {
         if let Some(event) = stream_input::scroll(dx, dy)
-            && let Some(active) = self.active_stream().as_ref()
+            && let Some(active) = self.active_stream().as_mut()
             && !active.input.capture_waits()
         {
+            active.settle_mouse();
             active.out.send(&event);
         }
     }

@@ -51,6 +51,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -884,6 +885,7 @@ public final class HestiaHelper {
             }
             if (Build.VERSION.SDK_INT >= 30) {
                 window.setPreferMinimalPostProcessing(on);
+                setInputUnbuffered(window.getDecorView(), on);
                 window.setDecorFitsSystemWindows(!on);
                 WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
@@ -1203,6 +1205,38 @@ public final class HestiaHelper {
                 ? Math.max(1, Math.min(255, strength))
                 : VibrationEffect.DEFAULT_AMPLITUDE;
         vibrator.vibrate(VibrationEffect.createOneShot(60_000, amplitude));
+    }
+
+    /** The window whose input skips the wait, with its focus listener. */
+    private static View sUnbufferedDecor;
+    private static ViewTreeObserver.OnGlobalFocusChangeListener sUnbufferedFocus;
+
+    /**
+     * Android otherwise keeps finger, stick and mouse movement until the next
+     * screen refresh. It forgets the request whenever a view gains or loses
+     * the focus (the keyboard opens or closes), so it is made again then:
+     * posted, because the listener runs before Android drops it.
+     */
+    private static void setInputUnbuffered(View decor, boolean on) {
+        if (sUnbufferedDecor != null) {
+            sUnbufferedDecor.getViewTreeObserver().removeOnGlobalFocusChangeListener(sUnbufferedFocus);
+            sUnbufferedDecor.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE);
+            sUnbufferedDecor = null;
+            sUnbufferedFocus = null;
+        }
+        if (!on) {
+            return;
+        }
+        final Runnable request = () -> {
+            if (sUnbufferedDecor == decor) {
+                decor.requestUnbufferedDispatch(
+                        InputDevice.SOURCE_CLASS_POINTER | InputDevice.SOURCE_CLASS_JOYSTICK);
+            }
+        };
+        sUnbufferedDecor = decor;
+        sUnbufferedFocus = (before, now) -> decor.post(request);
+        decor.getViewTreeObserver().addOnGlobalFocusChangeListener(sUnbufferedFocus);
+        request.run();
     }
 
     /** Shows or hides the soft keyboard that types into the host. */
