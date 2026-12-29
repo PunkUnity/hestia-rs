@@ -2,7 +2,7 @@
 //!
 //! The host encodes with the colorimetry the client asks for in ANNOUNCE
 //! (`x-nv-video[0].encoderCscMode = (colorspace << 1) | full_range`); the
-//! session currently asks for mode 0, BT.601 limited range.
+//! session asks for mode 0, BT.601 limited range, and for BT.709 with PyroWave.
 //!
 //! The CPU conversion is 8.8 fixed point. Rows are converted two pixels (one
 //! chroma sample) at a time; on x86-64 an SSE2 kernel (part of the baseline
@@ -36,17 +36,6 @@ impl Colorimetry {
             _ if sdr => self,
             Self::Bt601Full | Self::Bt709Full | Self::Bt2020Full => Self::Bt2020Full,
             Self::Bt601Limited | Self::Bt709Limited | Self::Bt2020Limited => Self::Bt2020Limited,
-        }
-    }
-
-    /// Decodes an `encoderCscMode` value (BT.2020 maps to BT.709 for SDR output).
-    pub fn from_csc_mode(mode: u32) -> Self {
-        let full = mode & 1 != 0;
-        match (mode >> 1, full) {
-            (0, false) => Self::Bt601Limited,
-            (0, true) => Self::Bt601Full,
-            (_, false) => Self::Bt709Limited,
-            (_, true) => Self::Bt709Full,
         }
     }
 
@@ -507,14 +496,6 @@ mod tests {
         assert!(close(convert(41, 240, 110, Colorimetry::Bt601Limited), [0, 0, 255]));
         // BT.709 limited-range red.
         assert!(close(convert(63, 102, 240, Colorimetry::Bt709Limited), [255, 0, 0]));
-    }
-
-    #[test]
-    fn csc_modes() {
-        assert_eq!(Colorimetry::from_csc_mode(0), Colorimetry::Bt601Limited);
-        assert_eq!(Colorimetry::from_csc_mode(1), Colorimetry::Bt601Full);
-        assert_eq!(Colorimetry::from_csc_mode(2), Colorimetry::Bt709Limited);
-        assert_eq!(Colorimetry::from_csc_mode(5), Colorimetry::Bt709Full);
     }
 
     #[test]

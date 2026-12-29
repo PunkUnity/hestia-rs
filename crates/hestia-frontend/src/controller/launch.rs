@@ -167,10 +167,12 @@ impl Launch {
 
     pub fn rate_notice(&self, settings: &StreamSettings) -> Option<String> {
         self.asked_fps.map(|asked| {
-            format!(
-                "This device can't decode {}×{} at {asked} fps. Streaming at {} fps.",
-                settings.width, settings.height, settings.fps
-            )
+            let (width, height, fps) = (settings.width, settings.height, settings.fps);
+            if settings.codec == CodecPreference::H264 {
+                format!("This device can't decode H.264 in {width}×{height} at {asked} fps. Streaming at {fps} fps.")
+            } else {
+                format!("This device can't decode this host's {width}×{height} at {asked} fps. Streaming at {fps} fps.")
+            }
         })
     }
 

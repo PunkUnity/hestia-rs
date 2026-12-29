@@ -165,6 +165,11 @@ pub trait FrameDecoder: Send {
         self.name().to_owned()
     }
     fn supports(&self, format: VideoFormat) -> bool;
+    /// Whether `format` is decoded by the GPU or a codec chip rather than by
+    /// the software decoder kept for when there is none.
+    fn in_hardware(&self, format: VideoFormat) -> bool {
+        self.supports(format)
+    }
     /// Called once the stream's format and size are known, before the
     /// first frame (hardware decoders are created here).
     fn configure(&mut self, _format: VideoFormat, _width: u32, _height: u32, _fps: u32) -> Result<(), String> {

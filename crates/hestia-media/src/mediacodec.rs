@@ -26,6 +26,7 @@ use crate::DirectPacing;
 use crate::color::{Colorimetry, Yuv420, yuv420_to_rgba};
 use crate::decode::{DecodeStats, DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming, LiveOutput};
 use crate::gpu_video::{GpuOutput, GpuPicture, PlaneLayout, ReaderPicture, SharedReader};
+use crate::mediacodec_setup::{Failed, Output, low_latency_keys, next_outputs, outputs_from, realtek_hdr_direct};
 use crate::native_picture::{NativePicture, PlanarPicture, PlanePool};
 use crate::pacing::{DisplaySlot, ReleaseSchedule, VsyncClock};
 use crate::{EncodedFrame, VideoFormat};
@@ -108,58 +109,10 @@ const COLOR_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
 /// Qualcomm's NV12 with 128-byte rows and 32-row planes.
 const COLOR_QCOM_YUV420_SEMI_PLANAR_32M: i32 = 0x7FA3_0C04;
 
-/// Where the codec puts its pictures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Output {
-    /// The direct video surface behind the window: the system shows the
-    /// pictures, the UI draws nothing (see `direct_video`).
-    Direct,
-    /// GPU buffers the UI draws directly (zero-copy).
-    Gpu,
-    /// An image reader's surface, read on the CPU.
-    Images,
-    /// The codec's own output buffers.
-    Buffers,
-}
-
 enum DirectSurface {
     Ready,
     Hidden,
     Replaced,
-}
-
-/// Real-time decoding, no reordering delay (Android 11+ and vendors).
-const LOW_LATENCY: &[(&str, i32)] = &[
-    ("priority", 0),
-    ("operating-rate", i16::MAX as i32),
-    ("low-latency", 1),
-    ("vendor.qti-ext-dec-low-latency.enable", 1),
-    ("vendor.qti-ext-dec-picture-order.enable", 1),
-    ("vendor.rtc-ext-dec-low-latency.enable", 1),
-    ("vendor.low-latency.enable", 1),
-    (
-        "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req",
-        1,
-    ),
-];
-
-/// Affected Realtek Codec2 decoders can stop returning surface buffers with
-/// Android's standard low-latency key. Use the vendor key for Direct video.
-const REALTEK_DIRECT_LOW_LATENCY: &[(&str, i32)] = &[("vdec-lowlatency", 1)];
-
-fn realtek_hdr_direct(format: VideoFormat, output: Output, component: Option<&str>) -> bool {
-    format.codec == VideoCodec::Hevc
-        && format.ten_bit
-        && output == Output::Direct
-        && component.is_some_and(|name| name.starts_with("c2.realtek."))
-}
-
-fn low_latency_keys(realtek_hdr: bool, plain: bool) -> &'static [(&'static str, i32)] {
-    match (realtek_hdr, plain) {
-        (true, true) => &[],
-        (true, false) => REALTEK_DIRECT_LOW_LATENCY,
-        (false, _) => LOW_LATENCY,
-    }
 }
 
 fn mime(codec: VideoCodec) -> Option<&'static str> {
@@ -178,6 +131,10 @@ struct Running {
     codec: MediaCodec,
     output: Output,
     realtek_hdr: bool,
+    /// Opened without the low-latency keys.
+    plain: bool,
+    /// A picture came out.
+    pictured: bool,
     /// The image reader and its surface (kept referenced while the codec
     /// renders to it); none with buffer output. Shared with the GPU
     /// pictures still out, which must not outlive it.
@@ -254,10 +211,11 @@ pub struct MediaCodecDecoder {
     last_output: Option<Instant>,
     last_input: Option<Instant>,
     failures: u32,
-    /// The Realtek HEVC Main 10 decoder has used its one plain-settings attempt.
-    plain_realtek_hdr: bool,
-    /// One restart on the HDR surface before treating AV1 as unusable.
+    /// The HDR surface had its restart. Only a try without the low-latency
+    /// keys may follow.
     restarted_direct_hdr: bool,
+    /// An output without the low-latency keys gave no picture either.
+    keys_cleared: bool,
     /// Recent times the codec refused input for `INPUT_WAIT`.
     input_stalls: VecDeque<Instant>,
     /// Nothing left to try: every decode reports this.
@@ -316,8 +274,8 @@ impl MediaCodecDecoder {
             last_output: None,
             last_input: None,
             failures: 0,
-            plain_realtek_hdr: false,
             restarted_direct_hdr: false,
+            keys_cleared: false,
             input_stalls: VecDeque::new(),
             fatal: None,
             stats: None,
@@ -376,15 +334,10 @@ impl MediaCodecDecoder {
         formats
     }
 
-    fn start(
-        &self,
-        format: VideoFormat,
-        width: u32,
-        height: u32,
-        fps: u32,
-        output: Output,
-        component: Option<&str>,
-    ) -> Result<Running, String> {
+    /// Opens the decoder that `config` asks for. `plain`: without the
+    /// low-latency keys.
+    fn start(&self, output: Output, component: Option<&str>, plain: bool) -> Result<Running, String> {
+        let (format, width, height, fps) = self.config.ok_or("decoder not configured")?;
         let dolby = self.dolby_parameter_sets.as_ref().zip(self.dolby_decoder.as_ref());
         let (mime, component) = if let Some((_, (decoder, _))) = dolby {
             if output != Output::Direct {
@@ -433,17 +386,11 @@ impl MediaCodecDecoder {
             None => None,
         };
         let realtek_hdr = dolby.is_none() && realtek_hdr_direct(format, output, component);
-        let latency = if dolby.is_some() {
-            &[]
-        } else {
-            low_latency_keys(realtek_hdr, self.plain_realtek_hdr)
-        };
-        if realtek_hdr {
-            if self.plain_realtek_hdr {
-                info!("MediaCodec Realtek HEVC Main 10 Direct: no low-latency keys");
-            } else {
-                info!("MediaCodec Realtek HEVC Main 10 Direct: asking for vdec-lowlatency only");
-            }
+        let latency = low_latency_keys(realtek_hdr, plain);
+        if plain {
+            info!("MediaCodec {output:?} output: no low-latency keys");
+        } else if realtek_hdr {
+            info!("MediaCodec Realtek HEVC Main 10 Direct: asking for vdec-lowlatency only");
         }
         let media = |color: Option<i32>| {
             let mut media = Self::media_format(mime, w, h, fps);
@@ -523,6 +470,8 @@ impl MediaCodecDecoder {
             codec,
             output,
             realtek_hdr,
+            plain,
+            pictured: false,
             images,
             layout: None,
             width: w,
@@ -558,8 +507,27 @@ impl MediaCodecDecoder {
         media
     }
 
-    fn start_output(&mut self, outputs: &[Output], reason: &str) -> Result<(), String> {
-        let (format, width, height, fps) = self.config.ok_or("decoder not configured")?;
+    /// [`start`](Self::start), once more without the low-latency keys when it
+    /// fails with them.
+    fn start_or_plain(&self, output: Output, component: Option<&str>, plain: bool) -> Result<Running, String> {
+        let attempt = self.start(output, component, plain);
+        let possible = match output {
+            Output::Direct => crate::direct_video::surface_generation().is_some(),
+            _ => self.config.is_some_and(|(format, ..)| !format.ten_bit),
+        };
+        match attempt {
+            Err(first) if !plain && possible => {
+                warn!("MediaCodec {output:?} setup failed: {first}; retrying without low-latency keys");
+                self.start(output, component, true)
+            }
+            attempt => attempt,
+        }
+    }
+
+    /// Opens the first of `outputs` that works. `plain`: the first one without
+    /// the low-latency keys.
+    fn start_output(&mut self, outputs: &[Output], mut plain: bool, reason: &str) -> Result<(), String> {
+        let (format, ..) = self.config.ok_or("decoder not configured")?;
         self.running = None; // Some devices allow only one decoder at a time.
         self.last_output = None;
         self.last_input = None;
@@ -584,19 +552,9 @@ impl MediaCodecDecoder {
             for &output in outputs {
                 let component = component.as_deref();
                 let realtek_hdr = realtek_hdr_direct(format, output, component);
-                let mut attempt = self.start(format, width, height, fps, output, component);
-                if let Err(first) = &attempt
-                    && realtek_hdr
-                    && !self.plain_realtek_hdr
-                    && crate::direct_video::surface_generation().is_some()
-                {
-                    warn!(
-                        "MediaCodec Realtek HEVC Main 10 Direct setup failed: {first}; retrying without latency options"
-                    );
-                    self.plain_realtek_hdr = true;
-                    attempt = self.start(format, width, height, fps, output, component);
-                }
-                match attempt {
+                let plain = std::mem::take(&mut plain);
+                let surface = crate::direct_video::surface_generation();
+                match self.start_or_plain(output, component, plain) {
                     Ok(running) => {
                         self.running = Some(running);
                         return Ok(());
@@ -604,6 +562,10 @@ impl MediaCodecDecoder {
                     Err(e) => {
                         warn!("MediaCodec {output:?} output for {:?} failed: {e}", format.codec);
                         error = e;
+                        // Without a surface it can't start, whatever the keys.
+                        self.keys_cleared |= plain
+                            && (output != Output::Direct
+                                || surface.is_some() && surface == crate::direct_video::surface_generation());
                         if realtek_hdr {
                             break;
                         }
@@ -651,53 +613,42 @@ impl MediaCodecDecoder {
         self.note_failure();
         if self.dolby_parameter_sets.take().is_some() {
             info!("Falling back from Dolby Vision to the HDR10 base layer");
-            self.start_output(&[Output::Direct], why)?;
+            self.start_output(&[Output::Direct], false, why)?;
             self.report_decoder();
             return Ok(());
         }
-        if self.running.as_ref().is_some_and(|running| running.realtek_hdr) {
-            if self.plain_realtek_hdr {
-                return self.start_output(&[], why);
-            }
-            // All the other outputs are SDR-only. Reopen the codec on the
-            // same Direct surface and let the decode queue request an IDR.
-            self.plain_realtek_hdr = true;
-            info!("Restarting MediaCodec Realtek HEVC Main 10 Direct output");
-            return self.start_output(&[Output::Direct], why);
-        }
-        if self
-            .running
+        let Some(running) = &self.running else {
+            return self.start_output(&[], false, why);
+        };
+        // A surface replaced under the decoder says nothing about the keys.
+        let surface_replaced =
+            (running.direct.as_ref()).is_some_and(|(generation, _)| !crate::direct_video::is_current(*generation));
+        self.keys_cleared |= running.plain && !running.pictured && !surface_replaced;
+        let failed = Failed {
+            output: running.output,
+            ten_bit: self.config.is_some_and(|(format, ..)| format.ten_bit),
+            realtek_hdr: running.realtek_hdr,
+            plain: running.plain,
+            pictured: running.pictured,
+            surface_replaced,
+            restarted: self.restarted_direct_hdr,
+            keys_cleared: self.keys_cleared,
+        };
+        let gpu = self
+            .gpu_output
             .as_ref()
-            .is_some_and(|running| running.output == Output::Gpu)
+            .is_some_and(|output| output.available() && output.failure().is_none());
+        let (outputs, plain) = next_outputs(failed, gpu);
+        if outputs.first() == Some(&failed.output) {
+            // Reopened on the same output: it can take the recovery keyframe.
+            info!("Restarting MediaCodec {:?} output", failed.output);
+            self.restarted_direct_hdr |= failed.output == Output::Direct && !surface_replaced;
+        } else if failed.output == Output::Gpu
             && let Some(output) = &self.gpu_output
         {
             output.retire();
         }
-        if let Some((format, _, _, _)) = self.config
-            && format.ten_bit
-            && self
-                .running
-                .as_ref()
-                .is_some_and(|running| running.output == Output::Direct)
-        {
-            if self.restarted_direct_hdr {
-                return self.start_output(&[], why);
-            }
-            // The other outputs cannot present Main 10. Reopen Direct
-            // so the decoder can accept the recovery keyframe.
-            self.restarted_direct_hdr = true;
-            info!("Restarting MediaCodec {:?} Main 10 Direct output", format.codec);
-            return self.start_output(&[Output::Direct], why);
-        }
-        let gpu = self.gpu_output.as_ref().is_some_and(|output| output.available());
-        let outputs: &[_] = match self.running.as_ref().map(|r| r.output) {
-            Some(Output::Direct) if gpu => &[Output::Gpu, Output::Images, Output::Buffers],
-            Some(Output::Direct) => &[Output::Images, Output::Buffers],
-            Some(Output::Gpu) => &[Output::Images, Output::Buffers],
-            Some(Output::Images) => &[Output::Buffers],
-            Some(Output::Buffers) | None => &[],
-        };
-        self.start_output(outputs, why)
+        self.start_output(outputs, plain, why)
     }
 }
 
@@ -1575,19 +1526,24 @@ impl FrameDecoder for MediaCodecDecoder {
                 || (cfg!(feature = "openh264") && !self.strict && format.codec == VideoCodec::H264))
     }
 
+    fn in_hardware(&self, format: VideoFormat) -> bool {
+        self.supports(format) && self.components.iter().any(|(codec, _)| *codec == format.codec)
+    }
+
     fn configure(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
         self.config = Some((format, width, height, fps));
         self.fatal = None;
-        self.plain_realtek_hdr = false;
         self.restarted_direct_hdr = false;
+        self.keys_cleared = false;
         let gpu = self.gpu_output.as_ref().is_some_and(|output| output.available());
-        let outputs: &[_] = match (crate::direct_video::wanted(), gpu) {
-            (true, true) => &[Output::Direct, Output::Gpu, Output::Images, Output::Buffers],
-            (true, false) => &[Output::Direct, Output::Images, Output::Buffers],
-            (false, true) => &[Output::Gpu, Output::Images, Output::Buffers],
-            (false, false) => &[Output::Images, Output::Buffers],
+        let first = if crate::direct_video::wanted() {
+            Output::Direct
+        } else if gpu {
+            Output::Gpu
+        } else {
+            Output::Images
         };
-        self.start_output(outputs, "could not initialize video output")
+        self.start_output(outputs_from(first, gpu), false, "could not initialize video output")
     }
 
     fn configure_offscreen(
@@ -1620,7 +1576,7 @@ impl FrameDecoder for MediaCodecDecoder {
             (LiveOutput::Surface, true) | (LiveOutput::Texture, true) => Output::Gpu,
             (LiveOutput::Texture, false) | (LiveOutput::Cpu, _) => Output::Images,
         };
-        self.running = Some(self.start(format, width, height, fps, output, component)?);
+        self.running = Some(self.start_or_plain(output, component, false)?);
         Ok(())
     }
 
@@ -1710,9 +1666,6 @@ impl FrameDecoder for MediaCodecDecoder {
         if let Some(fatal) = &self.fatal {
             return Err(fatal.clone());
         }
-        if self.dolby_pending && frame.keyframe {
-            self.configure_dolby_from_keyframe(frame)?;
-        }
         self.check_renderer()?;
         if let Some(running) = &mut self.running {
             match running.sync_direct_surface() {
@@ -1728,6 +1681,12 @@ impl FrameDecoder for MediaCodecDecoder {
                 Ok(_) => {}
                 Err(e) => return self.observe_output(Err(e), true),
             }
+        }
+        // Only with the surface there: it takes no other output.
+        if self.dolby_pending && frame.keyframe {
+            self.configure_dolby_from_keyframe(frame)?;
+        }
+        if let Some(running) = &mut self.running {
             if running.output == Output::Direct
                 && self.dolby_parameter_sets.is_none()
                 && self.config.is_some_and(|(format, _, _, _)| format.ten_bit)
@@ -1766,16 +1725,16 @@ impl MediaCodecDecoder {
 
     fn configure_dolby_from_keyframe(&mut self, frame: &EncodedFrame) -> Result<(), String> {
         self.dolby_pending = false;
-        let Some((format, width, height, fps)) = self.config else {
+        if self.config.is_none() {
             return Ok(());
-        };
+        }
         let Some(parameter_sets) = hestia_stream::dolby_vision::parameter_sets(&frame.data) else {
             info!("The first keyframe had no usable Dolby Vision startup data. Keeping the HDR10 decoder");
             return Ok(());
         };
         self.running = None;
         self.dolby_parameter_sets = Some(parameter_sets);
-        match self.start(format, width, height, fps, Output::Direct, None) {
+        match self.start(Output::Direct, None, true) {
             Ok(running) => {
                 self.running = Some(running);
                 info!("MediaCodec configured Dolby Vision Profile 8.1 on the direct surface");
@@ -1805,6 +1764,9 @@ impl MediaCodecDecoder {
             Ok(Some(_)) => {
                 self.last_output = Some(Instant::now());
                 self.failures = 0;
+                if let Some(running) = &mut self.running {
+                    running.pictured = true;
+                }
             }
             Ok(None) if feeding && self.last_output.is_some_and(|at| at.elapsed() >= OUTPUT_STALL) => {
                 self.fall_back("packets arrive but the decoder produced no pictures for one second")?;
@@ -2014,49 +1976,6 @@ mod tests {
                 &mut stalls,
                 start + Duration::from_secs(60 * minute)
             ));
-        }
-    }
-
-    #[test]
-    fn realtek_main10_direct_video_avoids_the_low_latency_tunnel() {
-        // TCL Smart TV Pro (RTD2875P, Android 14), 2026-12-04: with
-        // low-latency on Direct video, c2.realtek.video.hevc.decoder stopped
-        // taking input within a second and only produced bursts after flushes.
-        let format = VideoFormat {
-            codec: VideoCodec::Hevc,
-            ten_bit: true,
-            yuv444: false,
-        };
-        let affected = realtek_hdr_direct(format, Output::Direct, Some("c2.realtek.video.hevc.decoder"));
-        assert!(affected);
-        assert_eq!(low_latency_keys(affected, false), &[("vdec-lowlatency", 1)]);
-        assert!(low_latency_keys(affected, true).is_empty());
-    }
-
-    #[test]
-    fn other_formats_decoders_and_outputs_keep_every_low_latency_key() {
-        let hdr = VideoFormat {
-            codec: VideoCodec::Hevc,
-            ten_bit: true,
-            yuv444: false,
-        };
-        let sdr = VideoFormat { ten_bit: false, ..hdr };
-        let av1 = VideoFormat {
-            codec: VideoCodec::Av1,
-            ..hdr
-        };
-        let realtek = Some("c2.realtek.video.hevc.decoder");
-        let cases = [
-            (hdr, Output::Gpu, realtek),
-            (sdr, Output::Direct, realtek),
-            (av1, Output::Direct, Some("c2.realtek.video.av1.decoder")),
-            (hdr, Output::Direct, Some("c2.qti.hevc.decoder")),
-            (hdr, Output::Direct, None),
-        ];
-        for (format, output, component) in cases {
-            let affected = realtek_hdr_direct(format, output, component);
-            assert!(!affected);
-            assert_eq!(low_latency_keys(affected, false), LOW_LATENCY);
         }
     }
 

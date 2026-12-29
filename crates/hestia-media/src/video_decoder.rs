@@ -144,6 +144,8 @@ pub fn select_decoder_for_renderer(
             .into_iter()
             .filter(|&f| !f.ten_bit || decoder.supports(f))
             .collect();
+        #[cfg(all(target_os = "linux", feature = "openh264"))]
+        let decoder = crate::linux_decoder::without_fallback(decoder, colorimetry);
         return Ok((decoder, formats));
     }
     if hardware && let Some(decoder) = probe_hardware(colorimetry) {

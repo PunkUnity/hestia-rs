@@ -113,6 +113,9 @@ impl StreamVideo {
             .1
             .iter()
             .copied()
+            // OpenH264 comes last anyway. Too slow for the stream, it would
+            // cost the time for a benchmark at every launch.
+            .filter(|&f| self.decoder.0.in_hardware(f))
             .filter(|f| match f.codec {
                 VideoCodec::H264 => true,
                 VideoCodec::Hevc => host_modes.is_none_or(|m| m & SCM_MASK_HEVC != 0),
@@ -188,6 +191,8 @@ impl StreamVideo {
         #[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused_variables))]
         host: &hestia_core::nvhttp::ServerInfo,
     ) -> Result<Self, String> {
+        #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+        hestia_media::vulkan_video::forget_ten_bit_offer();
         #[cfg(target_os = "android")]
         if let Some(fps) = lower_rate(settings, host.codec_mode_support, |fps| {
             crate::platform::video_decoders(settings.width, settings.height, fps)
@@ -364,15 +369,15 @@ fn pyrowave_hdr_or_sdr(
     }
 }
 
-/// The highest usual frame rate a hardware decoder takes, when none takes the
-/// one asked for. `decoders`: the codecs with a hardware decoder at a rate.
+/// The highest usual frame rate a hardware decoder takes, when none that this
+/// stream can use takes the one asked for. `decoders`: the codecs with a
+/// hardware decoder at a rate.
 #[cfg(any(target_os = "android", test))]
 fn lower_rate(settings: &StreamSettings, host_modes: u32, decoders: impl Fn(u32) -> Vec<VideoCodec>) -> Option<u32> {
     use hestia_core::CodecPreference;
     use hestia_core::nvhttp::codecs::{SCM_MASK_AV1, SCM_MASK_HEVC};
 
-    if !settings.hardware_decoding || settings.codec == CodecPreference::PyroWave || !decoders(settings.fps).is_empty()
-    {
+    if !settings.hardware_decoding || settings.codec == CodecPreference::PyroWave {
         return None;
     }
     // H.264 is the one codec that would be decoded in software instead.
@@ -384,11 +389,15 @@ fn lower_rate(settings: &StreamSettings, host_modes: u32, decoders: impl Fn(u32)
         VideoCodec::Av1 => !h264_only && host_has(SCM_MASK_AV1),
         VideoCodec::PyroWave => false,
     };
+    let taken = |fps: u32| decoders(fps).iter().any(usable);
+    if taken(settings.fps) {
+        return None;
+    }
     crate::view::FRAME_RATES
         .into_iter()
         .rev()
         .filter(|&fps| fps < settings.fps)
-        .find(|&fps| decoders(fps).iter().any(usable))
+        .find(|&fps| taken(fps))
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -439,6 +448,44 @@ mod tests {
         fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
             unreachable!("the launch probe never decodes a frame")
         }
+    }
+
+    /// Has no H.264 in hardware.
+    struct HevcOnly;
+
+    impl FrameDecoder for HevcOnly {
+        fn name(&self) -> &'static str {
+            "hevc only"
+        }
+        fn supports(&self, _: VideoFormat) -> bool {
+            true
+        }
+        fn in_hardware(&self, format: VideoFormat) -> bool {
+            format.codec == VideoCodec::Hevc
+        }
+        fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
+            unreachable!("there is nothing to choose")
+        }
+    }
+
+    #[test]
+    fn one_hardware_codec_needs_no_benchmark() {
+        let formats = [VideoCodec::Hevc, VideoCodec::H264].map(|codec| VideoFormat {
+            codec,
+            ten_bit: false,
+            yuv444: false,
+        });
+        let video = StreamVideo {
+            decoder: (Box::new(HevcOnly), formats.to_vec()),
+            gpu: None,
+            hdr10plus_codecs: Vec::new(),
+            hevc_dolby_vision: false,
+        };
+        let deadline = std::time::Instant::now() + hestia_media::benchmark::BUDGET;
+        let order = video.codec_order(&StreamSettings::default(), Arc::default(), None, deadline, None, |_| {
+            None
+        });
+        assert!(order.is_none());
     }
 
     #[test]
@@ -588,7 +635,7 @@ mod tests {
 
     #[test]
     fn a_rate_no_hardware_decoder_takes_is_lowered() {
-        use hestia_core::nvhttp::codecs::{SCM_MASK_AV1, SCM_MASK_HEVC};
+        use hestia_core::nvhttp::codecs::{SCM_MASK_AV1, SCM_MASK_H264, SCM_MASK_HEVC};
         let settings = StreamSettings {
             fps: 120,
             ..Default::default()
@@ -617,6 +664,11 @@ mod tests {
             ..settings.clone()
         };
         assert_eq!(rate(&with(CodecPreference::H264), host, 0, 60, 30), Some(30));
+        // Not even where they take the rate asked for.
+        assert_eq!(rate(&with(CodecPreference::H264), host, 0, 120, 60), Some(60));
+        assert_eq!(rate(&settings, host, 120, 60, 30), Some(60));
+        assert_eq!(rate(&settings, SCM_MASK_H264, 0, 120, 60), Some(60));
+        assert_eq!(rate(&settings, 0, 120, 60, 30), None, "the host doesn't say");
         assert_eq!(rate(&with(CodecPreference::PyroWave), host, 0, 60, 60), None);
         let software = StreamSettings {
             hardware_decoding: false,

@@ -83,7 +83,7 @@ pub(super) struct ActiveStream {
     system_keys: bool,
     report: SharedReport,
     codec: VideoCodec,
-    decode: Arc<DecodeStats>,
+    pub(super) decode: Arc<DecodeStats>,
     present: Arc<Presentation>,
     /// The audio playback path's counters, for the report at the end.
     audio: Arc<hestia_media::AudioStats>,
@@ -532,6 +532,11 @@ struct Listener {
     launch_seq: u64,
     generation: u64,
     decode: Arc<DecodeStats>,
+    /// The picture is on screen.
+    revealed: Arc<AtomicBool>,
+    /// The stream started in hardware, and nothing has said since that
+    /// software took over.
+    in_hardware: AtomicBool,
     /// "1920×1080 H264" etc.
     label: String,
     stats_layout: StatsLayout,
@@ -609,6 +614,18 @@ impl Listener {
         for change in changes {
             info!("during the stream: {change}");
             r.event(change);
+        }
+    }
+
+    /// Once a second: says so when software has taken over from the hardware
+    /// decoder.
+    fn watch_decoder(&self) {
+        let decoder = *self.decode.decoder.lock().unwrap_or_else(|p| p.into_inner());
+        if software_took_over(&self.in_hardware, self.revealed.load(Ordering::Relaxed), decoder) {
+            let notice = "The hardware decoder failed. Decoding in software.";
+            warn!("{notice}");
+            report::lock(&self.report).event(notice);
+            self.controller.show_stream_banner(self.generation, notice.into());
         }
     }
 
@@ -849,6 +866,7 @@ impl SessionListener for Listener {
                     self.request_provenance(stats.rtt_ms);
                 }
                 self.watch_radio();
+                self.watch_decoder();
                 #[cfg(target_os = "android")]
                 self.watch_display();
                 self.watch_ten_bit();
@@ -1091,12 +1109,6 @@ impl Controller {
             hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut r);
             r.requested_fps(config.fps);
         }
-        let decoder_notice = vulkan_decode_notice(
-            launched.settings.tries_vulkan_decode(),
-            launched.request.hdr,
-            decoder.name(),
-        );
-        let decoder_name = decoder.name().to_owned();
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,
@@ -1140,11 +1152,14 @@ impl Controller {
         // it shows. Dropped with the stream, or here when the start fails.
         #[cfg(target_os = "android")]
         let display = platform::DisplayWatch::start(generation);
+        let revealed = Arc::new(AtomicBool::new(false));
         let listener = Arc::new(Listener {
             controller: self.clone(),
             launch_seq: launch.seq,
             generation,
             decode: decode.clone(),
+            revealed: revealed.clone(),
+            in_hardware: AtomicBool::new(false),
             label: size.clone(),
             stats_layout: launched.settings.stats_layout,
             last: Mutex::new(None),
@@ -1206,7 +1221,6 @@ impl Controller {
             ui.set_shortcut_labels(shortcut_labels(shortcuts));
         });
         // The counting playback sink, held silent until the reveal.
-        let revealed = Arc::new(AtomicBool::new(false));
         let launch_audio = LaunchAudio {
             output: audio_sink,
             revealed: revealed.clone(),
@@ -1235,14 +1249,29 @@ impl Controller {
             status.hdr10plus_negotiated = details.hdr10plus;
         });
         let codec = format!("{:?}", details.video_format.codec);
+        // Opening it may already have ended in software.
+        let decoder_name = *decode.decoder.lock().unwrap_or_else(|p| p.into_inner());
         let codec_notice = codec_notice(
             launch.codec,
             details.video_format.codec,
             &formats,
             &format!("{size} at {} fps", launched.request.fps),
-            &decoder_name,
+            decoder_name,
         );
-        if let Some(notice) = &codec_notice {
+        let hardware = launched.settings.hardware_decoding;
+        let decoder_notice = vulkan_decode_notice(
+            launched.settings.tries_vulkan_decode(),
+            launched.request.hdr,
+            decoder_name,
+        );
+        let told = [&codec_notice, &decoder_notice];
+        let software_notice = software_notice(hardware, decoder_name)
+            .filter(|_| !told.into_iter().flatten().any(|notice| notice.contains("software")))
+            .map(str::to_owned);
+        listener
+            .in_hardware
+            .store(hardware && !decoder_name.contains("software"), Ordering::Relaxed);
+        for notice in codec_notice.iter().chain(&software_notice) {
             warn!("{notice}");
         }
         info!("streaming {size} {codec} from {}", launched.host.name);
@@ -1350,6 +1379,7 @@ impl Controller {
                 .chain(launch.rate_notice(&launched.settings))
                 .chain(codec_notice)
                 .chain(decoder_notice)
+                .chain(software_notice)
                 .chain(microphone_notice.map(str::to_owned))
                 .collect(),
             cursor,
@@ -2916,8 +2946,32 @@ fn vulkan_decode_notice(requested: bool, hdr: bool, decoder: &str) -> Option<Str
     })
 }
 
+/// The notice when hardware decoding is on but the stream starts in software.
+fn software_notice(hardware: bool, decoder: &str) -> Option<&'static str> {
+    (hardware && decoder.contains("software")).then_some("Hardware decoding is unavailable here. Decoding in software.")
+}
+
+/// Whether to say now that software took over: once, with the picture on
+/// screen, where the banner is seen.
+fn software_took_over(in_hardware: &AtomicBool, revealed: bool, decoder: &str) -> bool {
+    revealed && decoder.contains("software") && in_hardware.swap(false, Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn software_taking_over_is_said_once() {
+        let took_over = super::software_took_over;
+        let in_hardware = super::AtomicBool::new(true);
+        assert!(!took_over(&in_hardware, true, "VA-API (hardware)"));
+        // Not before the picture is there to show it on.
+        assert!(!took_over(&in_hardware, false, "OpenH264 (software)"));
+        assert!(took_over(&in_hardware, true, "OpenH264 (software)"));
+        assert!(!took_over(&in_hardware, true, "OpenH264 (software)"));
+        // Hardware decoding off, or already said at the start.
+        assert!(!took_over(&super::AtomicBool::new(false), true, "OpenH264 (software)"));
+    }
 
     #[test]
     fn another_codec_than_the_chosen_one_is_explained() {

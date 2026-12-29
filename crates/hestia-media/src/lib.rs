@@ -57,6 +57,8 @@ mod gst_decoder;
 mod linux_decoder;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
+#[cfg(any(target_os = "android", test))]
+mod mediacodec_setup;
 pub mod microphone;
 pub mod native_picture;
 pub mod null;

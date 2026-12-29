@@ -171,7 +171,8 @@ pub fn check_reference(
         }
     };
     let format = if ten_bit {
-        // Not offered to hosts yet, so not among `formats`.
+        // Checked even where the window can't show it, so it may not be among
+        // `formats`.
         let format = VideoFormat {
             codec,
             ten_bit: true,
