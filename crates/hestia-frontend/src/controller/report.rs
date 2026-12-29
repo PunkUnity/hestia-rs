@@ -17,13 +17,34 @@ use crate::{platform, view};
 
 pub(super) type SharedReport = Arc<Mutex<StreamReport>>;
 
-/// What the report screen shows and exports.
+/// The stream report of this run, or the one read from disk, and any other
+/// text that covers it on the report screen: the app log, a check's result.
+#[derive(Default)]
+pub(super) struct Reports {
+    stream: Option<LastReport>,
+    other: Option<LastReport>,
+}
+
+impl Reports {
+    /// What the report screen shows and exports.
+    pub(super) fn shown(&self) -> Option<&LastReport> {
+        self.other.as_ref().or(self.stream.as_ref())
+    }
+}
+
 pub(super) struct LastReport {
     title: String,
     text: String,
     path: Option<PathBuf>,
     /// Host to send the report to (Hermes clipboard), if any.
     host_id: Option<String>,
+}
+
+#[cfg(test)]
+impl LastReport {
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
 }
 
 /// Android share sheets carry the text through Binder; stay well under its
@@ -109,8 +130,8 @@ fn summary_from_text(text: &str) -> Vec<String> {
 }
 
 impl Controller {
-    fn last_report(&self) -> MutexGuard<'_, Option<LastReport>> {
-        self.last_report.lock().unwrap_or_else(|p| p.into_inner())
+    fn reports(&self) -> MutexGuard<'_, Reports> {
+        self.reports.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Ends the report, saves it and remembers it for the report screen.
@@ -147,13 +168,16 @@ impl Controller {
             host_id: host_id.filter(|_| hermes),
         };
         self.push_report(&last, None);
-        *self.last_report() = Some(last);
+        *self.reports() = Reports {
+            stream: Some(last),
+            other: None,
+        };
         core.is_some_and(|core| core.settings().show_stream_report)
     }
 
-    /// Where the last report was saved.
+    /// Where the last stream report was saved.
     pub(super) fn last_report_path(&self) -> Option<PathBuf> {
-        self.last_report().as_ref().and_then(|last| last.path.clone())
+        self.reports().stream.as_ref().and_then(|last| last.path.clone())
     }
 
     fn push_report(self: &Shared, last: &LastReport, summary: Option<Vec<String>>) {
@@ -193,13 +217,19 @@ impl Controller {
         };
         let summary = summary.iter().map(|line| redact(line)).collect();
         self.push_report(&last, Some(summary));
-        *self.last_report() = Some(last);
+        self.reports().other = Some(last);
         self.ui(|ui| ui.set_screen(Screen::Report));
     }
 
     /// Settings → "App log": everything logged since the app started, with
     /// the hosts' last known state, on the report screen (share / save).
+    /// Both logs can be long, so it is put together on a worker thread.
     pub fn open_app_log(self: &Shared) {
+        let c = self.clone();
+        spawn("hestia-app-log", move || c.collect_app_log());
+    }
+
+    fn collect_app_log(self: &Shared) {
         let Some(core) = self.core() else { return };
         let now = std::time::SystemTime::now();
         let lines = logcapture::lines_since(0);
@@ -264,13 +294,19 @@ impl Controller {
             format!("App log, {}", report::utc(now)),
             format!("{} log lines since the app started", lines.len()),
         ];
-        self.show_text_report("App log".to_owned(), text, path, summary);
+        let c = self.clone();
+        self.ui(move |ui| {
+            if ui.screen() == Screen::Settings {
+                c.show_text_report("App log".to_owned(), text, path, summary);
+            }
+        });
     }
 
     /// Settings → "Open last stream report": the one from this run, or the
     /// newest file on disk.
     pub fn open_last_report(self: &Shared) {
-        let has_current = self.last_report().is_some();
+        self.reports().other = None;
+        let has_current = self.reports().stream.is_some();
         if !has_current {
             let Some(core) = self.core() else { return };
             let dir = platform::reports_dir(core.data_dir());
@@ -294,7 +330,7 @@ impl Controller {
                         .next()
                         .and_then(|l| l.split_once(" — "))
                         .map_or_else(|| "Last stream".to_owned(), |(_, t)| t.to_owned());
-                    *self.last_report() = Some(LastReport {
+                    self.reports().stream = Some(LastReport {
                         title,
                         text,
                         path: Some(path),
@@ -307,7 +343,7 @@ impl Controller {
                 }
             }
         }
-        if let Some(last) = self.last_report().as_ref() {
+        if let Some(last) = self.reports().shown() {
             self.push_report(last, None);
         }
         self.ui(|ui| ui.set_screen(Screen::Report));
@@ -346,10 +382,15 @@ impl Controller {
     /// Shares or saves the report shown (share sheet, file manager).
     pub fn report_export(self: &Shared) {
         let (subject, text, path) = {
-            let guard = self.last_report();
-            let Some(last) = guard.as_ref() else { return };
+            let guard = self.reports();
+            let Some(last) = guard.shown() else { return };
+            let kind = if guard.other.is_some() {
+                "Hestia"
+            } else {
+                "Hestia stream report"
+            };
             (
-                format!("Hestia stream report — {}", last.title),
+                format!("{kind} — {}", last.title),
                 report::clip_middle(&last.text, SHARE_MAX_BYTES),
                 last.path.clone(),
             )
@@ -362,8 +403,8 @@ impl Controller {
     /// Copies the report shown to its host's clipboard (Hermes).
     pub fn report_send_to_host(self: &Shared) {
         let (host_id, text) = {
-            let guard = self.last_report();
-            let Some(last) = guard.as_ref() else { return };
+            let guard = self.reports();
+            let Some(last) = guard.shown() else { return };
             let Some(host_id) = last.host_id.clone() else { return };
             (host_id, report::clip_middle(&last.text, MAX_CLIPBOARD_BYTES - 1024))
         };
