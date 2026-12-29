@@ -89,8 +89,8 @@ pub struct StreamConfig {
     pub fps: u32,
     pub bitrate_kbps: u32,
     /// The metered-network cap for an adaptive session, in kbps; zero means
-    /// no cap. The announce start and the controller's ceiling clamp to it
-    /// (the format floor always wins). Set from the runtime metered decision;
+    /// no cap. The announce start and the controller's range stay within it,
+    /// also below the format's floor. Set from the runtime metered decision;
     /// fixed mode bakes its cap into `bitrate_kbps` instead.
     pub metered_cap_kbps: u32,
     /// Max UDP payload for video packets (rounded down to a multiple of 16).

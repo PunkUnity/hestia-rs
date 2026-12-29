@@ -115,10 +115,10 @@ pub fn auto_start(format: &VideoFormat, width: u32, height: u32, fps: u32) -> u3
 }
 
 /// [`auto_start`] with the metered-network cap applied: the band's start,
-/// pulled down to the cap (zero means no cap) but never below the band's
-/// floor — a capped session still starts watchable. The controller's
-/// starting rate must come from here too, so the first recommendation
-/// continues from what the host was asked for.
+/// pulled down to the cap (zero means no cap). The cap holds below the band's
+/// floor too, as it does for a fixed rate: the data may cost money. The
+/// controller's starting rate must come from here too, so the first
+/// recommendation continues from what the host was asked for.
 pub fn auto_start_capped(format: &VideoFormat, width: u32, height: u32, fps: u32, metered_cap_kbps: u32) -> u32 {
     let band = match auto_band(format, width, height, fps) {
         Some(band) => band,
@@ -127,7 +127,7 @@ pub fn auto_start_capped(format: &VideoFormat, width: u32, height: u32, fps: u32
     if metered_cap_kbps == 0 {
         return band.start_kbps;
     }
-    metered_cap_kbps.min(band.start_kbps).max(band.floor_kbps)
+    metered_cap_kbps.min(band.start_kbps)
 }
 
 /// One per-second measurement handed to the controller.
@@ -269,16 +269,16 @@ impl BitrateController {
         let band = auto_band(format, width, height, fps)?;
         // The metered cap (zero = no cap) pulls the start and the ceiling down
         // together, so a capped session never steers above what the network
-        // policy allows. The floor always wins: an inverted range would panic
-        // the clamps in tick(), and a degraded link degrades all the way down.
+        // policy allows. The floor comes down with them when it is above the
+        // cap: an inverted range would panic the clamps in tick().
         let ceiling_kbps = if metered_cap_kbps > 0 {
-            metered_cap_kbps.min(band.ceiling_kbps).max(band.floor_kbps)
+            metered_cap_kbps.min(band.ceiling_kbps)
         } else {
             band.ceiling_kbps
         };
         Some(Self {
             current_kbps: auto_start_capped(format, width, height, fps, metered_cap_kbps),
-            floor_kbps: band.floor_kbps,
+            floor_kbps: band.floor_kbps.min(ceiling_kbps),
             ceiling_kbps,
             baseline_rtt: 0.0,
             failed_kbps: 0,
@@ -624,29 +624,25 @@ mod tests {
     }
 
     #[test]
-    fn metered_cap_below_the_floor_keeps_the_floor() {
-        // The floor wins over the cap: an inverted range would panic the
-        // clamps, and a capped session still starts watchable.
-        let mut ctl = controller_capped(VideoCodec::Hevc, 2560, 1440, 60, 3_000);
-        let band = auto_band(&format(VideoCodec::Hevc), 2560, 1440, 60).unwrap();
-        assert_eq!(ctl.current_kbps(), band.floor_kbps);
+    fn metered_cap_below_the_floor_holds() {
+        let mut ctl = controller_capped(VideoCodec::Hevc, 2560, 1440, 60, 3_050);
+        assert_eq!(ctl.current_kbps(), 3_050);
         assert_eq!(
-            auto_start_capped(&format(VideoCodec::Hevc), 2560, 1440, 60, 3_000),
-            band.floor_kbps
+            auto_start_capped(&format(VideoCodec::Hevc), 2560, 1440, 60, 3_050),
+            3_050
         );
-        // Nothing can move: up hits the (equal) ceiling, down hits the floor.
-        for _ in 0..10 {
-            assert!(ctl.tick(&clean(3)).is_none());
-            assert!(
-                ctl.tick(&BitrateSample {
-                    rtt_ms: 200,
-                    lost_frames_delta: 20,
-                    ..Default::default()
-                })
-                .is_none()
-            );
+        // Nothing can move: up hits the cap, down hits the equal floor.
+        let bad = BitrateSample {
+            rtt_ms: 200,
+            lost_frames_delta: 20,
+            ..Default::default()
+        };
+        for sample in [clean(3), bad, clean(3)] {
+            for _ in 0..20 {
+                assert!(ctl.tick(&sample).is_none());
+            }
         }
-        assert_eq!(ctl.current_kbps(), band.floor_kbps);
+        assert_eq!(ctl.current_kbps(), 3_050);
     }
 
     #[test]
