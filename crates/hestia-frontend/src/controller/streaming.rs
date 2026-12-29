@@ -2394,10 +2394,8 @@ impl Controller {
         if mode == TouchMode::Trackpad {
             return self.trackpad_event(kind, local.0, local.1, video.size.0);
         }
-        if let Some(active) = self.active_stream().as_ref() {
-            active
-                .out
-                .send_all(stream_input::absolute_pointer(kind, 0, local, video.size, true));
+        if let Some(ActiveStream { input, out, .. }) = self.active_stream().as_mut() {
+            input.direct_touch(kind, local, video.size, |event| out.send(&event));
         }
         // Cursor mode: mouse-mode touches place the host cursor absolutely,
         // so the overlay follows the finger from the same coordinates.

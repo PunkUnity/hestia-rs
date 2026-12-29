@@ -185,6 +185,8 @@ pub(crate) struct StreamInput {
     trackpad: Trackpad,
     touch_id: u64,
     fingers: touch::FingerTaps,
+    /// A finger holds the left button in [`TouchMode::Mouse`](hestia_core::TouchMode::Mouse).
+    touch_pressed: bool,
     pad: VirtualPad,
     pad_visible: bool,
     view: (f32, f32),
@@ -224,6 +226,7 @@ impl StreamInput {
             trackpad: Trackpad::new(),
             touch_id: 0,
             fingers: touch::FingerTaps::default(),
+            touch_pressed: false,
             pad,
             pad_visible,
             view,
@@ -449,6 +452,7 @@ impl StreamInput {
                 if self.fingers.multi() && !was_multi {
                     self.touch_id += 1;
                     trackpad_events(self.trackpad.cancel()).for_each(&mut emit);
+                    self.release_touch(&mut emit);
                 }
                 self.fingers.multi()
             }
@@ -567,9 +571,38 @@ impl StreamInput {
         }
     }
 
-    pub(crate) fn reset_touch(&mut self, emit: impl FnMut(InputEvent)) {
-        trackpad_events(self.trackpad.cancel()).for_each(emit);
+    pub(crate) fn reset_touch(&mut self, mut emit: impl FnMut(InputEvent)) {
+        trackpad_events(self.trackpad.cancel()).for_each(&mut emit);
+        self.release_touch(emit);
         self.fingers.reset();
+    }
+
+    /// A finger as the mouse: the pointer goes where it is, and the left
+    /// button is down while it is.
+    pub(crate) fn direct_touch(
+        &mut self,
+        kind: i32,
+        at: (f32, f32),
+        size: (f32, f32),
+        mut emit: impl FnMut(InputEvent),
+    ) {
+        for event in absolute_pointer(if kind == 0 { 0 } else { 2 }, 0, at, size, true) {
+            self.touch_pressed |= matches!(event, InputEvent::MouseButton { .. });
+            emit(event);
+        }
+        // Lifted, or taken away by the system.
+        if matches!(kind, 1 | 3) {
+            self.release_touch(emit);
+        }
+    }
+
+    fn release_touch(&mut self, mut emit: impl FnMut(InputEvent)) {
+        if std::mem::take(&mut self.touch_pressed) {
+            emit(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            });
+        }
     }
 }
 
@@ -1130,6 +1163,54 @@ mod tests {
         assert!(input.keeps_mouse(down, LEFT, now + ms(1005)));
         assert!(input.keeps_mouse(up, LEFT, now + ms(1060)));
         assert!(!input.keeps_mouse(down, LEFT, now + ms(1200)));
+    }
+
+    #[test]
+    fn a_finger_as_the_mouse_never_leaves_the_button_down() {
+        const DOWN: i32 = 0;
+        const UP: i32 = 1;
+        const MOVE: i32 = 2;
+        const CANCEL: i32 = 3;
+        let press = |button, pressed| InputEvent::MouseButton { button, pressed };
+        let click = [press(MouseButton::Left, true), press(MouseButton::Left, false)];
+        let right = [press(MouseButton::Right, true), press(MouseButton::Right, false)];
+        let picture = || Picture {
+            centre: (50.0, 50.0),
+            size: (100.0, 100.0),
+        };
+        // (what a finger does, which one); the buttons the host gets.
+        let run = |touches: &[(i32, i32)]| {
+            let mut input = StreamInput::new(1920, (100.0, 100.0), false);
+            let (mut events, now) = (Vec::new(), Instant::now());
+            for &(kind, finger) in touches {
+                let at = (10.0 * finger as f32, 20.0);
+                let action = input.multi_finger(kind, finger, at, picture(), now, |event| events.push(event));
+                if matches!(action, GestureAction::Pointer) {
+                    input.direct_touch(kind, at, (100.0, 100.0), |event| events.push(event));
+                }
+            }
+            events.retain(|event| matches!(event, InputEvent::MouseButton { .. }));
+            events
+        };
+        assert_eq!(run(&[(DOWN, 1), (MOVE, 1), (UP, 1)]), click);
+        assert_eq!(run(&[(DOWN, 1), (MOVE, 1), (CANCEL, 1)]), click);
+        let two = run(&[(DOWN, 1), (DOWN, 2), (UP, 2), (UP, 1)]);
+        assert_eq!(two, [click.clone(), right.clone()].concat());
+        let two = run(&[(DOWN, 1), (DOWN, 2), (UP, 1), (UP, 2)]);
+        assert_eq!(two, [click.clone(), right].concat());
+        let three = run(&[(DOWN, 1), (DOWN, 2), (DOWN, 3), (UP, 3), (UP, 2), (UP, 1)]);
+        assert_eq!(three, click);
+        let cancelled = run(&[(DOWN, 1), (DOWN, 2), (CANCEL, 2), (CANCEL, 1)]);
+        assert_eq!(cancelled, click);
+
+        // Another touch mode, or the stream losing the keyboard.
+        let mut input = StreamInput::new(1920, (100.0, 100.0), false);
+        input.direct_touch(DOWN, (1.0, 1.0), (100.0, 100.0), |_| {});
+        let mut events = Vec::new();
+        input.reset_touch(|event| events.push(event));
+        assert_eq!(events, click[1..]);
+        input.reset_touch(|event| events.push(event));
+        assert_eq!(events.len(), 1, "nothing twice");
     }
 
     #[test]
