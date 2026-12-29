@@ -165,8 +165,8 @@ pub struct FrameFecStatus(pub [u8; 21]);
 
 /// Shard buffers are all the same size and every packet copies into one, so
 /// they are recycled instead of allocated per packet: about 4 000 allocations
-/// a second at 4K. A frame holds up to 4 blocks of up to 255 shards, so the
-/// ring is sized for a couple of frames and nothing more.
+/// a second at 4K. The ring is sized for a couple of ordinary frames and
+/// nothing more; the largest have a few thousand shards.
 const MAX_POOLED_SHARDS: usize = 512;
 
 #[derive(Default)]
@@ -394,9 +394,12 @@ impl FrameAssembler {
 
     fn packet_info(&self, packet: &[u8]) -> Option<PacketInfo> {
         let info = parse_packet(packet)?;
-        let total_shards = usize::from(info.data_shards) + usize::from(info.parity_shards());
+        let parity_shards = usize::from(info.parity_shards());
+        let total_shards = usize::from(info.data_shards) + parity_shards;
+        // Only a block with parity is limited by the code. The host sends the
+        // blocks of a very large frame without, with up to 1023 packets each.
         (info.data_shards != 0
-            && total_shards <= fec::MAX_SHARDS
+            && (parity_shards == 0 || total_shards <= fec::MAX_SHARDS)
             && usize::from(info.fec_index) < total_shards
             && info.block <= info.last_block
             && packet.len() <= self.shard_len)
@@ -550,7 +553,15 @@ impl FrameAssembler {
                         self.stats.frames += 1;
                         out.push(AssemblerOutput::Frame(frame));
                     }
-                    Some(_) => self.stats.dropped_waiting_idr += 1,
+                    Some(_) => {
+                        // The stream begins with a keyframe. A delta frame
+                        // seen first means that it was lost before any packet
+                        // of it came, so nothing else reports it.
+                        if self.stats.frames + self.stats.lost_frames + self.stats.dropped_waiting_idr == 0 {
+                            out.push(AssemblerOutput::NeedIdr);
+                        }
+                        self.stats.dropped_waiting_idr += 1;
+                    }
                     None => self.mark_lost(1, out),
                 }
                 continue;
@@ -778,7 +789,8 @@ fn depacketize_at(
             data.pop();
         }
     }
-    let keyframe = frame_type == 2 || is_keyframe_bitstream(&data, codec);
+    // AV1 has no start codes to look for, so there the type alone decides.
+    let keyframe = frame_type == 2 || (codec != VideoCodec::Av1 && is_keyframe_bitstream(&data, codec));
     Some(AssembledFrame {
         frame,
         data,
@@ -999,7 +1011,7 @@ pub struct VideoCounters {
     pub packets: AtomicU64,
     pub fec_reports_sent: AtomicU64,
     /// [`crate::control::Control::report_loss_stats`] sends that left the socket.
-    /// The host needs them to size adaptive FEC, so a session that shows none
+    /// They only reach the host's log, so a session that shows none
     /// means the client never counted a loss, not that the link was clean.
     pub loss_stats_sent: AtomicU64,
     pub bytes: AtomicU64,
@@ -2256,6 +2268,56 @@ mod tests {
         assert_eq!(asm.stats.recovered_packets, 2);
     }
 
+    /// The packets of a frame the host found too large for parity: four
+    /// blocks, each with more data packets than the code could cover.
+    fn packetize_without_parity(frame: u32, data: &[u8], idr: bool) -> Vec<Vec<u8>> {
+        let blocksize = PACKET_SIZE + MAX_RTP_HEADER_LEN;
+        let capacity = blocksize - SHARD_HEADER_LEN;
+        let mut payload = vec![0x01, 0, 0, if idr { 2 } else { 1 }, 0, 0, 0, 0];
+        payload.extend_from_slice(data);
+        let last = (payload.len() - 1) % capacity + 1;
+        payload[4..6].copy_from_slice(&(last as u16).to_le_bytes());
+        let chunks: Vec<&[u8]> = payload.chunks(capacity).collect();
+        let per_block = chunks.len().div_ceil(4);
+        let mut packets = Vec::new();
+        for (block, chunks) in chunks.chunks(per_block).enumerate() {
+            for (index, chunk) in chunks.iter().enumerate() {
+                let mut packet = vec![0u8; blocksize];
+                let nv = MAX_RTP_HEADER_LEN;
+                packet[0] = 0x80 | FLAG_EXTENSION;
+                packet[2..4].copy_from_slice(&(packets.len() as u16).to_be_bytes());
+                packet[nv + 4..nv + 8].copy_from_slice(&frame.to_le_bytes());
+                packet[nv + 8] = FLAG_CONTAINS_PIC_DATA;
+                packet[nv + 11] = (block << 4 | 3 << 6) as u8;
+                let fec_info = (index << 12 | chunks.len() << 22) as u32;
+                packet[nv + 12..nv + 16].copy_from_slice(&fec_info.to_le_bytes());
+                packet[SHARD_HEADER_LEN..SHARD_HEADER_LEN + chunk.len()].copy_from_slice(chunk);
+                packets.push(packet);
+            }
+        }
+        packets
+    }
+
+    #[test]
+    fn a_frame_too_large_for_parity_is_assembled() {
+        let data = h264_frame(1_800_000, true);
+        for codec in [VideoCodec::H264, VideoCodec::PyroWave] {
+            let mut asm = FrameAssembler::new(PACKET_SIZE as u32, codec);
+            let packets = packetize_without_parity(1, &data, true);
+            assert!(packets.len() > 4 * fec::MAX_SHARDS, "{} packets", packets.len());
+            let out: Vec<_> = packets.iter().flat_map(|p| asm.add(p)).collect();
+            assert!(
+                matches!(&out[..], [AssemblerOutput::Frame(f)] if f.keyframe && f.data == data),
+                "{codec:?}: {} outputs",
+                out.len()
+            );
+            // One packet less and the frame is lost, as there is nothing to
+            // rebuild it from.
+            let mut asm = FrameAssembler::new(PACKET_SIZE as u32, codec);
+            assert!(packets[1..].iter().all(|p| asm.add(p).is_empty()));
+        }
+    }
+
     #[test]
     fn waits_for_idr_after_loss() {
         let mut asm = FrameAssembler::new(PACKET_SIZE as u32, VideoCodec::H264);
@@ -2520,9 +2582,11 @@ mod tests {
             }
             out
         };
-        // Before the first keyframe nothing can be decoded.
+        // Before the first keyframe nothing can be decoded. It was lost, so it
+        // is asked for, once.
+        assert_eq!(feed(&mut asm, 0, false, 0), [AssemblerOutput::NeedIdr]);
         assert!(feed(&mut asm, 1, false, 0).is_empty());
-        assert_eq!(asm.stats.dropped_waiting_idr, 1);
+        assert_eq!(asm.stats.dropped_waiting_idr, 2);
         assert!(matches!(feed(&mut asm, 2, true, 0)[..], [AssemblerOutput::Frame(_)]));
         // Frame 3 is lost: the keyframe is still asked for, but frame 4 goes on.
         assert!(feed(&mut asm, 3, false, 3).is_empty());
@@ -2541,7 +2605,7 @@ mod tests {
         asm.wait_for_keyframe();
         assert!(feed(&mut asm, 8, false, 0).is_empty());
         assert!(matches!(&feed(&mut asm, 9, true, 0)[..], [AssemblerOutput::Frame(f)] if f.keyframe));
-        assert_eq!(asm.stats.dropped_waiting_idr, 2);
+        assert_eq!(asm.stats.dropped_waiting_idr, 3);
         assert_eq!(asm.stats.lost_frames, 1);
     }
 

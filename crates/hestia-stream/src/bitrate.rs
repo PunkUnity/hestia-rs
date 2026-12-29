@@ -229,6 +229,11 @@ const MAX_HOLD_TICKS: u64 = 240;
 /// link. When frames are lost later while the round trip stays normal,
 /// something else happened, such as interference.
 const STEADY_TICKS: u64 = 10;
+/// Ticks at the lowest rate with a high round trip and no loss, after which
+/// the round trip counts as normal, up to a limit: above it, a full queue
+/// somewhere is far more likely than a longer path.
+const FLOOR_TICKS: u64 = 10;
+const LONGEST_PATH_RTT_MS: f64 = 200.0;
 
 /// Steers the adaptive bitrate from per-second link measurements.
 ///
@@ -251,6 +256,10 @@ pub struct BitrateController {
     rtt_streak: u64,
     loss_streak: u64,
     clean_streak: u64,
+    /// Ticks at the floor with a high round trip and no loss, and the lowest
+    /// round trip in them.
+    floor_streak: u64,
+    floor_rtt: f64,
     last_change_tick: u64,
     tick: u64,
 }
@@ -278,6 +287,8 @@ impl BitrateController {
             rtt_streak: 0,
             loss_streak: 0,
             clean_streak: 0,
+            floor_streak: 0,
+            floor_rtt: 0.0,
             last_change_tick: 0,
             tick: 0,
         })
@@ -352,6 +363,31 @@ impl BitrateController {
             self.baseline_rtt = rtt;
         } else if rtt < baseline * BASELINE_TRACK_FACTOR {
             self.baseline_rtt = 0.9 * baseline + 0.1 * rtt;
+        }
+
+        // At the lowest rate a queue of our own has long drained. A round trip
+        // that stays high without loss then belongs to the path: the device
+        // moved to another access point, or a VPN came up. Without this the
+        // rate would stay at the floor for the rest of the stream.
+        if rtt_elevated && self.loss_streak == 0 && self.current_kbps <= self.floor_kbps {
+            self.floor_streak += 1;
+            self.floor_rtt = if self.floor_streak == 1 {
+                rtt
+            } else {
+                self.floor_rtt.min(rtt)
+            };
+            if self.floor_streak >= FLOOR_TICKS && self.floor_rtt <= LONGEST_PATH_RTT_MS {
+                self.baseline_rtt = self.floor_rtt;
+                // The rates given up on the way down didn't fail either.
+                self.retry_tick = 0;
+                self.hold_ticks = 0;
+                self.rtt_streak = 0;
+                self.clean_streak = 0;
+                self.floor_streak = 0;
+                return None;
+            }
+        } else {
+            self.floor_streak = 0;
         }
 
         // No prior change yet: the first adaptation is never in cooldown.
@@ -654,6 +690,42 @@ mod tests {
         // ×0.7, rounded to 100 kbps, floored at the band floor.
         assert_eq!(change.to_kbps, 10_900);
         assert_eq!(ctl.current_kbps(), 10_900);
+    }
+
+    #[test]
+    fn a_longer_path_is_not_congestion_forever() {
+        let mut ctl = controller(VideoCodec::Hevc, 2560, 1440, 60);
+        ctl.tick(&clean(3));
+        // Onto another access point: 22 to 25 ms from now on, without loss.
+        // The rate goes down first, as nothing tells this from congestion.
+        let mut rates = Vec::new();
+        for second in 0..120 {
+            ctl.tick(&clean(22 + second % 4));
+            rates.push(ctl.current_kbps());
+        }
+        assert_eq!(rates.iter().min(), Some(&6_600));
+        assert!(rates[..30].contains(&6_600), "{rates:?}");
+        assert_eq!(rates.last(), Some(&17_700), "{rates:?}");
+        // The new normal is still watched.
+        assert!(ctl.tick(&clean(80)).is_none());
+        assert_eq!(
+            ctl.tick(&clean(80)).expect("congestion").trigger,
+            AdaptationTrigger::RttSustained
+        );
+    }
+
+    #[test]
+    fn a_link_that_loses_frames_at_the_floor_stays_there() {
+        let mut ctl = controller(VideoCodec::Hevc, 2560, 1440, 60);
+        ctl.tick(&clean(3));
+        for second in 0..120 {
+            ctl.tick(&BitrateSample {
+                rtt_ms: 60,
+                lost_frames_delta: u64::from(second % 5 == 0),
+                ..Default::default()
+            });
+        }
+        assert_eq!(ctl.current_kbps(), 6_600);
     }
 
     #[test]

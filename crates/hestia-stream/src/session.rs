@@ -12,7 +12,6 @@ use log::{info, warn};
 use crate::audio::{AudioConfig, AudioCounters, AudioReceiver};
 use crate::bitrate;
 use crate::control::{ControlEvent, ControlStream, TERMINATION_GRACEFUL};
-use crate::enet::Delivery;
 use crate::input::{self, InputEvent};
 use crate::microphone::MicrophoneSender;
 use crate::rtsp::{self, HandshakeConfig, Negotiated};
@@ -193,14 +192,9 @@ impl StreamSession {
 
         stage(StreamStage::Input);
         // Wiggle the mouse to wake the host display, like Moonlight does.
-        // Deliberate one-shot events: send them reliable even though the
-        // encoder classifies moves as latest-wins, so the wake can't be lost.
         for (dx, dy) in [(1, 1), (-1, -1)] {
             for p in input::encode(&InputEvent::MouseMove { dx, dy }) {
-                let _ = control.send_input(&input::EncodedInput {
-                    delivery: Delivery::Reliable,
-                    ..p
-                });
+                let _ = control.send_input(&p);
             }
         }
 
@@ -231,6 +225,11 @@ impl StreamSession {
         } else {
             None
         };
+        // The connection has just measured it, so a keyframe lost in the first
+        // second is asked for again at this link's pace too.
+        if let Some((rtt, variance)) = control.measured_round_trip() {
+            round_trip.set(rtt, variance);
+        }
         let supervisor = {
             let control = control.clone();
             let stop = stop.clone();
@@ -384,9 +383,10 @@ impl StreamSession {
                             last_stats = Instant::now();
                             // FEC status reports say nothing about frames that
                             // never reached us at all, which is what a socket
-                            // overflow looks like. The host needs this to size
-                            // its parity; report what we counted lost, scaled
-                            // to packets by what a frame costs us on average.
+                            // overflow looks like. Report what we counted lost,
+                            // scaled to packets by what a frame costs us on
+                            // average. Hermes only logs it; its parity follows
+                            // the FEC status reports.
                             let frames = counters.frames.load(Ordering::Relaxed);
                             let lost = counters.lost_frames.load(Ordering::Relaxed);
                             let lost_delta = lost.wrapping_sub(last_lost_reported);

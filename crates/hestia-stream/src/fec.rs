@@ -229,16 +229,17 @@ pub fn reconstruct(
         scratch.inverse.resize(n * n, 0);
         invert_into(&mut scratch.matrix, &mut scratch.inverse, n)?;
 
-        scratch.residuals.clear();
-        for &(j, shard) in &available {
-            scratch.residuals.push(Vec::new());
-            let idx = scratch.residuals.len() - 1;
-            parity_residual_into(data, parity_shards, j, shard, shard_len, &mut scratch.residuals[idx]);
+        if scratch.residuals.len() < n {
+            scratch.residuals.resize_with(n, Vec::new);
+        }
+        let residuals = &mut scratch.residuals[..n];
+        for (&(j, shard), residual) in available.iter().zip(residuals.iter_mut()) {
+            parity_residual_into(data, parity_shards, j, shard, shard_len, residual);
         }
 
         for (&index, coefficients) in missing.iter().zip(scratch.inverse.chunks_exact(n)) {
             let mut recovered = vec![0u8; shard_len];
-            for (residual, &coefficient) in scratch.residuals.iter().zip(coefficients) {
+            for (residual, &coefficient) in residuals.iter().zip(coefficients) {
                 mul_add(&mut recovered, residual, coefficient);
             }
             data[index] = Some(recovered);

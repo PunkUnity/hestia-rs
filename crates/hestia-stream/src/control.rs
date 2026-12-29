@@ -279,7 +279,7 @@ impl ControlStream {
     /// FEC status reports only cover blocks we saw a packet of. A frame our
     /// socket overflowed never arrives at all, so nothing is reported for it
     /// and the host reads a clean link. This is the one signal it gets for
-    /// that case, and its adaptive FEC depends on it.
+    /// that case. Hermes writes it to its log and nothing more.
     pub fn report_loss_stats(&self, count: u32, interval_ms: u32, last_good_frame: u32) -> io::Result<()> {
         let payload = Self::loss_stats_payload(count, interval_ms, last_good_frame);
         self.send(PT_LOSS_STATS, &payload, CHANNEL_GENERIC, Delivery::Unsequenced)

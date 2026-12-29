@@ -57,6 +57,12 @@ impl BufferPool {
         let mut ring = self.ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if ring.buffers.len() < MAX_POOLED {
             ring.buffers.push(buffer);
+        } else if let Some(smallest) = ring.buffers.iter_mut().min_by_key(|kept| kept.capacity())
+            && smallest.capacity() < buffer.capacity()
+        {
+            // Frames grew, as when a game starts: small buffers left from the
+            // desktop would never fit one again.
+            *smallest = buffer;
         }
     }
 }
@@ -182,6 +188,30 @@ mod tests {
         drop(small);
         let big = pool.take(1 << 20);
         assert!(big.capacity() >= 1 << 20);
+    }
+
+    #[test]
+    fn a_full_ring_follows_frames_that_grow() {
+        let pool = BufferPool::default();
+        let filled = |len: usize| {
+            let mut buffer = pool.take(len);
+            buffer.resize(len, 1);
+            buffer
+        };
+        let largest = || {
+            let ring = pool.ring.lock().unwrap();
+            assert_eq!(ring.buffers.len(), MAX_POOLED);
+            ring.buffers.iter().map(Vec::capacity).max().unwrap()
+        };
+        let desktop: Vec<_> = (0..MAX_POOLED).map(|_| filled(1000)).collect();
+        drop(desktop);
+        assert!(largest() < 500_000);
+        drop(filled(500_000));
+        assert!(largest() >= 500_000);
+        // Small frames don't push the large buffer out again.
+        let small: Vec<_> = (0..=MAX_POOLED).map(|_| filled(10)).collect();
+        drop(small);
+        assert!(largest() >= 500_000);
     }
 
     #[test]
