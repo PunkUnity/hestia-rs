@@ -684,10 +684,13 @@ impl LaunchedSession {
         }
         let remote_ip = session_ip(&session_url);
         // On a network we're attached to (an IPv6 global address of the home
-        // network included), the stream stays local. A VPN's IPv6 range is a
-        // private one too, but the large packets don't fit its tunnel.
+        // network included), the stream stays local. A VPN also leads to
+        // private addresses, but its packets are smaller and cross the internet.
+        let locals = netif::local_addresses();
         let streaming_remotely = remote_ip.is_some_and(|ip| {
-            hostaddr::in_vpn_range(ip) || (!is_private_address(ip) && !netif::on_link(ip, &netif::local_addresses()))
+            hostaddr::in_vpn_range(ip)
+                || (!is_private_address(ip) && !netif::on_link(ip, &locals))
+                || netif::through_tunnel(ip, &locals)
         });
 
         let preferred = match self.settings.codec {
@@ -2408,7 +2411,8 @@ mod tests {
 
     #[test]
     fn stream_config_from_launch() {
-        let s = session("rtspenc://192.168.1.20:48010", CodecPreference::Auto);
+        // This machine: a VPN may lead to any other private address.
+        let s = session("rtspenc://127.0.0.1:48010", CodecPreference::Auto);
         let c = s.stream_config(&[HEVC10, HEVC, H264]).unwrap();
         assert!(c.session_url.encrypted);
         assert_eq!((c.width, c.height, c.fps, c.bitrate_kbps), (1280, 720, 120, 15_000));
@@ -2419,6 +2423,19 @@ mod tests {
         assert_eq!(c.packet_size, StreamConfig::LAN_PACKET_SIZE);
         // No HDR requested: 10-bit formats are not offered.
         assert_eq!(c.video_formats, vec![HEVC, H264]);
+    }
+
+    #[test]
+    fn the_route_decides_whether_a_private_address_is_remote() {
+        // What the route is depends on the machine that runs this.
+        for (ip, host) in [("192.168.1.20", "192.168.1.20"), ("fd00::5", "[fd00::5]")] {
+            let tunnel = netif::through_tunnel(ip.parse().unwrap(), &netif::local_addresses());
+            let c = session(&format!("rtspenc://{host}:48010"), CodecPreference::Auto)
+                .stream_config(&[H264])
+                .unwrap();
+            assert_eq!(c.streaming_remotely, tunnel, "{ip}");
+            assert_eq!(c.packet_size == StreamConfig::WAN_PACKET_SIZE, tunnel, "{ip}");
+        }
     }
 
     #[test]
@@ -2538,10 +2555,6 @@ mod tests {
                 .unwrap();
             assert_eq!(c.packet_size, StreamConfig::WAN_PACKET_SIZE, "{host}");
         }
-        let c = session("rtsp://[fd00::5]:48010", CodecPreference::Auto)
-            .stream_config(&[H264])
-            .unwrap();
-        assert_eq!(c.packet_size, StreamConfig::LAN_PACKET_SIZE);
     }
 
     #[test]
