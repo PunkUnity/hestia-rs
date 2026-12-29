@@ -9,6 +9,9 @@ use hestia_core::nvhttp::{NvHttpError, ServerInfo};
 use hestia_core::presets::{Preset, preset_mode_after};
 use hestia_core::stream::video::FIRST_DATA_TIMEOUT;
 use hestia_core::{CodecPreference, CoreError, StreamSettings, VideoRange};
+use hestia_media::native_picture::GpuRendererStatus;
+#[cfg(target_os = "linux")]
+use hestia_media::wayland_colour::{ColourManagement, HdrOutput};
 use hestia_media::{AudioFormat, AudioSink, VideoCodec, VideoFormat};
 
 const MINIMUM_DISPLAY: Duration = Duration::from_secs(2);
@@ -151,16 +154,23 @@ pub(super) enum LaunchStatus {
     TimedOut,
 }
 
-/// Said when a stream comes back in SDR because of [`Resume::hdr_refused`].
-pub(super) const HDR_REFUSED: &str = "The host could not turn on HDR for the running app. Streaming in SDR.";
+/// Said when a stream runs in SDR because of [`Resume::hdr_refused`],
+/// or because the host said so itself.
+pub(super) const HDR_REFUSED: &str = "The host could not turn on HDR for this app. Streaming in SDR.";
 
 impl Launch {
-    pub fn apply_hdr_limit(&mut self, settings: &mut StreamSettings, formats: &[VideoFormat], host: &ServerInfo) {
+    pub fn apply_hdr_limit(
+        &mut self,
+        settings: &mut StreamSettings,
+        formats: &[VideoFormat],
+        host: &ServerInfo,
+        window: &GpuRendererStatus,
+    ) {
         self.hdr_fallback = None;
         if settings.video_range.is_hdr()
             && !hestia_core::stream::sdp::can_negotiate_hdr(formats, host.codec_mode_support, host.pyrowave_hdr10)
         {
-            self.hdr_fallback = Some(no_hdr_screen().unwrap_or_else(|| no_hdr_codec(settings, formats, host)));
+            self.hdr_fallback = Some(no_hdr_screen(window).unwrap_or_else(|| no_hdr_codec(settings, formats, host)));
             settings.video_range = VideoRange::Sdr;
         }
     }
@@ -206,16 +216,23 @@ impl Launch {
     }
 }
 
-/// Why no screen of this device can show HDR now, if none can.
+/// Why no screen of this device can show HDR now, or this window can't, if so.
 #[cfg(target_os = "linux")]
-fn no_hdr_screen() -> Option<&'static str> {
-    use hestia_media::wayland_colour::{ColourManagement, HdrOutput};
+fn no_hdr_screen(window: &GpuRendererStatus) -> Option<&'static str> {
+    not_shown(HdrOutput::current(), &ColourManagement::query(), window)
+}
 
-    let colour = ColourManagement::query();
-    HdrOutput::current()
-        .shows(colour.as_ref().map_err(String::as_str))
-        .err()?;
-    Some(if colour.is_ok_and(|c| c.takes_hdr_video()) {
+#[cfg(target_os = "linux")]
+fn not_shown(
+    output: HdrOutput,
+    colour: &Result<ColourManagement, String>,
+    window: &GpuRendererStatus,
+) -> Option<&'static str> {
+    if let Ok(shown) = output.shows(colour.as_ref().map_err(String::as_str)) {
+        shown.in_window(window.ten_bit_window().as_ref()).err()?;
+        return Some("This window can't show HDR. Streaming in SDR.");
+    }
+    Some(if colour.as_ref().is_ok_and(|c| c.takes_hdr_video()) {
         "No screen of this device is in HDR mode. Turn on HDR in its display settings. Streaming in SDR."
     } else {
         "This desktop can't show HDR from apps. KDE Plasma 6 and recent GNOME can, on Wayland. Streaming in SDR."
@@ -223,14 +240,14 @@ fn no_hdr_screen() -> Option<&'static str> {
 }
 
 #[cfg(target_os = "android")]
-fn no_hdr_screen() -> Option<&'static str> {
+fn no_hdr_screen(_: &GpuRendererStatus) -> Option<&'static str> {
     (!crate::platform::display_supports_hdr10()).then_some(
         "This screen doesn't show HDR10 in its current mode. On a TV, check its HDR settings. Streaming in SDR.",
     )
 }
 
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn no_hdr_screen() -> Option<&'static str> {
+fn no_hdr_screen(_: &GpuRendererStatus) -> Option<&'static str> {
     None
 }
 
@@ -243,11 +260,13 @@ fn no_hdr_codec(settings: &StreamSettings, formats: &[VideoFormat], host: &Serve
     } else if cfg!(target_os = "android") {
         "This device can't decode the host's HDR video at this resolution and frame rate. Try lower ones. \
          Streaming in SDR."
-    } else if settings.hardware_decoding
-        && settings.gpu_video
-        && !settings.vulkan_decode
-        && settings.codec != CodecPreference::PyroWave
-    {
+    } else if settings.codec == CodecPreference::PyroWave && !host.pyrowave_hdr10 {
+        "This host has no HDR for PyroWave. Streaming in SDR."
+    } else if !settings.hardware_decoding {
+        "HDR needs hardware decoding, which is turned off in Settings. Streaming in SDR."
+    } else if !settings.gpu_video {
+        "HDR needs GPU colour conversion, which is turned off in Settings. Streaming in SDR."
+    } else if !settings.vulkan_decode && settings.codec != CodecPreference::PyroWave {
         "Hestia found no HDR decoder on this device. Vulkan Video decoding in Settings may help. Streaming in SDR."
     } else {
         "Hestia found no HDR decoder on this device. Streaming in SDR."
@@ -470,15 +489,16 @@ mod tests {
             ..Default::default()
         };
 
-        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_HEVC_MAIN10));
+        let window = GpuRendererStatus::default();
+        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_HEVC_MAIN10), &window);
         assert_eq!(settings.video_range, VideoRange::Hdr);
         assert!(launch.hdr_fallback.is_none());
 
-        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_AV1_MAIN10));
+        launch.apply_hdr_limit(&mut settings, &[SDR, hdr], &host(SCM_AV1_MAIN10), &window);
         assert_eq!(settings.video_range, VideoRange::Sdr);
         assert!(launch.hdr_fallback.is_some());
 
-        launch.apply_hdr_limit(&mut settings, &[SDR], &host(SCM_HEVC_MAIN10));
+        launch.apply_hdr_limit(&mut settings, &[SDR], &host(SCM_HEVC_MAIN10), &window);
         assert_eq!(settings.video_range, VideoRange::Sdr);
         assert!(launch.hdr_fallback.is_none());
 
@@ -491,6 +511,23 @@ mod tests {
             assert!(why(&settings, &[SDR], SCM_HEVC_MAIN10).contains(hint));
             settings.vulkan_decode = true;
             assert!(!why(&settings, &[SDR], SCM_HEVC_MAIN10).contains(hint));
+            let mut off = settings.clone();
+            off.gpu_video = false;
+            assert!(why(&off, &[SDR], SCM_HEVC_MAIN10).contains("GPU colour conversion"));
+            off.hardware_decoding = false;
+            assert!(why(&off, &[SDR], SCM_HEVC_MAIN10).contains("hardware decoding"));
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let pyrowave = StreamSettings {
+                codec: CodecPreference::PyroWave,
+                ..settings.clone()
+            };
+            let mut host = host(SCM_HEVC_MAIN10);
+            assert!(no_hdr_codec(&pyrowave, &[SDR], &host).starts_with("This host has no HDR for PyroWave"));
+            host.pyrowave_hdr10 = true;
+            assert!(no_hdr_codec(&pyrowave, &[SDR], &host).starts_with("Hestia found no HDR decoder"));
         }
 
         // PyroWave in 10 bits takes the host's own word for it.
@@ -509,9 +546,33 @@ mod tests {
                 pyrowave_hdr10: capable,
                 ..host(u32::MAX)
             };
-            launch.apply_hdr_limit(&mut settings, &[pyrowave(ten_bit)], &host);
+            launch.apply_hdr_limit(&mut settings, &[pyrowave(ten_bit)], &host, &window);
             assert_eq!(settings.video_range, range);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_that_cannot_show_hdr_is_named() {
+        use wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
+            Feature, Primaries, RenderIntent, TransferFunction,
+        };
+
+        let desktop = Ok(ColourManagement {
+            version: Some(1),
+            features: vec![Feature::Parametric],
+            transfer_functions: vec![TransferFunction::St2084Pq],
+            primaries: vec![Primaries::Bt2020],
+            intents: vec![RenderIntent::Perceptual],
+            outputs: Vec::new(),
+        });
+        let window = GpuRendererStatus::default();
+        assert_eq!(not_shown(HdrOutput::Hdr, &desktop, &window), None, "not looked yet");
+        window.set_ten_bit_window(Err("no 10-bit EGL config".into()));
+        let notice = |output| not_shown(output, &desktop, &window);
+        assert!(notice(HdrOutput::Hdr).is_some_and(|n| n.starts_with("This window can't show HDR")));
+        assert!(notice(HdrOutput::Auto).is_some_and(|n| n.starts_with("No screen")));
+        assert_eq!(notice(HdrOutput::ToneMap), None);
     }
 
     #[test]

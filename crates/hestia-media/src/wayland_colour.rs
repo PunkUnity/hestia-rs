@@ -141,15 +141,15 @@ impl OutputColour {
 fn monitor_peak(name: &str) -> Option<u32> {
     let connectors = std::fs::read_dir("/sys/class/drm").ok()?.flatten();
     connectors
-        .filter(|c| {
-            let file = c.file_name();
-            // "card0-DP-1"
-            file.to_str()
-                .and_then(|f| f.split_once('-'))
-                .is_some_and(|(_, n)| n == name)
-        })
+        .filter(|c| c.file_name().to_str().is_some_and(|file| is_connector(file, name)))
         .filter_map(|c| edid_peak(&std::fs::read(c.path().join("edid")).ok()?))
         .min()
+}
+
+/// Whether `file` in /sys/class/drm ("card0-DP-1") is connector `name`.
+fn is_connector(file: &str, name: &str) -> bool {
+    file.split_once('-')
+        .is_some_and(|(_, connector)| crate::wayland_output::same_connector(connector, name))
 }
 
 /// The desired maximum luminance (cd/m²) of CTA-861's HDR static metadata
@@ -308,6 +308,17 @@ pub enum HdrShown {
     Hdr,
     /// Tone-mapped to SDR into the window.
     ToneMapped,
+}
+
+impl HdrShown {
+    /// The same in a window for which the renderer found `surface`: what it
+    /// has for an HDR surface, or why it can't have one. `None`: not known yet.
+    pub fn in_window(self, surface: Option<&Result<String, String>>) -> Result<Self, String> {
+        match (self, surface) {
+            (Self::Hdr, Some(Err(why))) => Err(format!("the window can't have an HDR surface ({why})")),
+            _ => Ok(self),
+        }
+    }
 }
 
 /// For testers: `HESTIA_HDR_OUTPUT` overrides whether HDR video is taken and
@@ -1059,6 +1070,32 @@ mod tests {
         assert_eq!(compositor.video_peak(), None);
         compositor.outputs = vec![output(1000, 203), sdr, output(600, 203), unknown];
         assert_eq!(compositor.video_peak(), Some(600), "the dimmest HDR output");
+    }
+
+    #[test]
+    fn a_monitor_is_found_by_gnomes_and_the_kernels_name() {
+        for name in ["HDMI-1", "HDMI-A-1"] {
+            assert!(is_connector("card0-HDMI-A-1", name));
+        }
+        for name in ["HDMI-2", "HDMI-B-1", "DP-1", ""] {
+            assert!(!is_connector("card0-HDMI-A-1", name));
+        }
+        assert!(is_connector("card1-eDP-1", "eDP-1"));
+        assert!(!is_connector("card1-eDP-1", "DP-1"));
+        assert!(!is_connector("card1", ""));
+    }
+
+    #[test]
+    fn hdr_needs_a_window_that_can_have_the_surface() {
+        let found = Ok("found".to_owned());
+        let failed = Err("no 10-bit EGL config".to_owned());
+        for surface in [None, Some(&found)] {
+            assert_eq!(HdrShown::Hdr.in_window(surface), Ok(HdrShown::Hdr));
+        }
+        let why = HdrShown::Hdr.in_window(Some(&failed)).unwrap_err();
+        assert!(why.contains("no 10-bit EGL config"), "{why}");
+        // A tone map needs no such surface.
+        assert_eq!(HdrShown::ToneMapped.in_window(Some(&failed)), Ok(HdrShown::ToneMapped));
     }
 
     #[test]

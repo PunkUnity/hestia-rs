@@ -252,7 +252,7 @@ impl Renderer {
                 self.setup_dmabuf(&pass);
                 #[cfg(target_os = "linux")]
                 {
-                    // Reported only: what an HDR video surface would have.
+                    // What an HDR video surface would have. Without one, no HDR is asked for.
                     let found = self
                         .weak
                         .upgrade()
@@ -574,7 +574,8 @@ impl Renderer {
         }
     }
 
-    /// Tone-maps from now on, and lets the HDR check and the report say why.
+    /// Tone-maps from now on, and later streams are SDR. The HDR check and the
+    /// report say why.
     #[cfg(target_os = "linux")]
     fn hdr_failed(&mut self, why: String) {
         warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {why}");
