@@ -756,6 +756,9 @@ fn check_prepare_limits(limits: &hestia_api::Limits, s: &StreamSettings) -> std:
             s.width, s.height, limits.max_width, limits.max_height
         ));
     }
+    if limits.max_fps > 0 && s.fps > limits.max_fps {
+        return Err(format!("{} fps is above the host's limit of {}", s.fps, limits.max_fps));
+    }
     if !limits.supported_fps.is_empty() && !limits.supported_fps.contains(&s.fps) {
         let list: Vec<String> = limits.supported_fps.iter().map(u32::to_string).collect();
         return Err(format!(
@@ -2194,6 +2197,11 @@ mod tests {
         assert_eq!(check_prepare_limits(&limits, &s), Ok(()));
         s.fps = 144;
         assert!(check_prepare_limits(&limits, &s).unwrap_err().contains("144 fps"));
+        s.fps = 360;
+        assert_eq!(
+            check_prepare_limits(&limits, &s),
+            Err("360 fps is above the host's limit of 240".into())
+        );
         s.fps = 60;
         s.width = 8000;
         assert!(check_prepare_limits(&limits, &s).is_err());

@@ -310,9 +310,11 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   refresh rate on Linux, `Display.Mode` on Android) with the bitrate table of
   [Hestia](https://github.com/MrOz59/Hestia), the Moonlight-Qt-based desktop
   client. A preset follows the screen: after plugging in another one, changing
-  its mode or moving Hestia to it, the next stream fits it. Editing resolution,
-  frame rate or bitrate by hand switches to Custom, which stays as it is;
-  **custom resolution** takes any size (e.g. 2560x1080).
+  its mode or moving Hestia to it, the next stream fits it (on X11 only after
+  plugging one in). On Wayland a running stream starts again to fit, if Hermes
+  says that the app goes on meanwhile.
+  Editing resolution, frame rate or bitrate by hand switches to Custom, which
+  stays as it is; **custom resolution** takes any size (e.g. 2560x1080).
 - Codec, bitrate, HDR, audio layout, virtual display, Gamescope session,
   audio on the host, microphone, game optimisation, clipboard sync, decoding
   options.

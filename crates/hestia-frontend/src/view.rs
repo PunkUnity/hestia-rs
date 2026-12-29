@@ -413,7 +413,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
 pub fn load_settings_into(ui: &dyn View, s: &StreamSettings, native: Option<(u32, u32, u32)>) {
     let mut s = s.clone();
     if let Some(native) = native {
-        hestia_core::presets::fit(&mut s, native);
+        hestia_core::presets::fit(&mut s, native, crate::platform::native_rate_known());
     }
     ui.show_settings(settings_form(&s, native));
     ui.set_stream_video_scale(s.video_scale.index());

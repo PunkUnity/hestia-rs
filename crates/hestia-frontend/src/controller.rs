@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use hestia_core::nvhttp::{AppInfo, PairingOutcome, PairingPin};
 use hestia_core::settings::ControllerDeadzones;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, ShortcutBinding, Shortcuts};
-use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, presets};
+use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, VideoRange, presets};
 use log::{info, warn};
 
 use crate::presentation::GpuWindow;
@@ -192,6 +192,8 @@ pub struct Controller {
     /// The app is off the screen (Android). Changes under the stream's lock.
     hidden: AtomicBool,
     stream_generation: AtomicU64,
+    /// Counts the changes of the display.
+    display_changes: AtomicU64,
     /// Each worker holds its sender until it has finished writing its report.
     #[cfg(not(target_os = "android"))]
     reports_pending: Mutex<Vec<std::sync::mpsc::Receiver<()>>>,
@@ -240,6 +242,7 @@ impl Controller {
             stream: Mutex::new(None),
             hidden: AtomicBool::new(false),
             stream_generation: AtomicU64::new(0),
+            display_changes: AtomicU64::new(0),
             #[cfg(not(target_os = "android"))]
             reports_pending: Mutex::default(),
             gpu_window,
@@ -387,18 +390,32 @@ impl Controller {
         // Apply this build's supported choices to imported profiles as well.
         settings.codec = view::client_codec(settings.codec);
         platform::refresh_native_display();
-        let fitted = platform::native_display().is_some_and(|native| presets::fit(&mut settings, native));
+        let fitted = platform::native_display()
+            .is_some_and(|native| presets::fit(&mut settings, native, platform::native_rate_known()));
         (settings, profile, fitted)
     }
 
     /// Another screen, or another mode: Settings shows what its presets mean
-    /// there. The next stream asks for itself.
+    /// there, and a running stream follows. The next one asks for itself.
     fn display_changed(self: &Shared) {
+        self.fit_stream_to_screen();
         let Some(core) = self.core() else { return };
+        let c = self.clone();
         self.ui(move |ui| {
             if ui.screen() == Screen::Settings {
                 // Keeps what was edited in the meantime.
-                let edited = view::read_settings_from(ui, &core.settings());
+                let mut edited = view::read_settings_from(ui, &core.settings());
+                // A preset fits from the mode it was saved with, as a launch
+                // does. The form may show the one for the last screen.
+                let selected = c.state().current_host.clone();
+                let saved = match selected {
+                    Some(id) => core.settings_for_host(&id).0,
+                    None => core.settings(),
+                };
+                if edited.preset == saved.preset && edited.preset != Preset::Custom {
+                    (edited.width, edited.height, edited.fps) = (saved.width, saved.height, saved.fps);
+                    edited.bitrate_kbps = saved.bitrate_kbps;
+                }
                 view::load_settings_into(ui, &edited, platform::native_display());
             }
         });
@@ -1172,7 +1189,7 @@ impl Controller {
     }
 
     /// `warned`: the user saw the shared-band warning for this launch.
-    /// `resume`: the app's stream dropped and starts again by itself.
+    /// `resume`: the app's stream ended and starts again by itself.
     fn launch_after_checks(self: &Shared, app_id: u32, warned: bool, resume: Option<launch::Resume>) {
         let id = match &resume {
             Some(resume) => resume.host_id.clone(),
@@ -1220,9 +1237,7 @@ impl Controller {
             }
             return;
         };
-        let first_line = resume
-            .as_ref()
-            .map_or("Starting on the host…", |_| launch::RESUME_STATUS);
+        let first_line = resume.as_ref().map_or("Starting on the host…", |r| r.why.status());
         let c = self.clone();
         self.ui(move |ui| {
             ui.set_session_title(title.clone());
@@ -1241,7 +1256,11 @@ impl Controller {
                 mouse_capture: resume.as_ref().is_some_and(|r| r.mouse_capture),
                 codec: Default::default(),
                 hdr_fallback: None,
-                resumed: resume.is_some(),
+                hdr: false,
+                restarted: resume.as_ref().map(|r| r.why),
+                preset: Default::default(),
+                mode: Default::default(),
+                keeps_app: false,
                 microphone_off: resume.as_ref().is_some_and(|r| r.microphone_off),
                 asked_fps: None,
             };
@@ -1272,7 +1291,7 @@ impl Controller {
                     let mut report = report::lock(&session_report);
                     report.field("Launch", "started again after", &resume.reason);
                     if let Some(path) = &resume.report {
-                        report.field("Launch", "report of the dropped stream", path.display());
+                        report.field("Launch", "report of the stream before", path.display());
                     }
                 }
                 if warned {
@@ -1286,6 +1305,8 @@ impl Controller {
                 #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
                 let (mut settings, profile, fitted) = asked;
                 launch.codec = settings.codec;
+                launch.preset = settings.preset;
+                launch.mode = (settings.width, settings.height, settings.fps);
                 if fitted {
                     info!(
                         "{} for this screen: {}x{}@{}",
@@ -1366,7 +1387,7 @@ impl Controller {
                 }
                 report::lock(&session_report).field("Launch", "requested video range", settings.video_range.label());
                 // A resume keeps its one line on the page until the picture is back.
-                if settings.video_range.is_hdr() && !launch.resumed {
+                if settings.video_range.is_hdr() && launch.restarted.is_none() {
                     let controller = c.clone();
                     c.ui(move |ui| {
                         if controller.launch_current(seq) && ui.screen() == Screen::Launching {
@@ -1375,6 +1396,7 @@ impl Controller {
                     });
                 }
                 let mut attempt = 0;
+                let mut hdr_refused = false;
                 let mut last_error = None;
                 let answer_within = match &resume {
                     Some(_) => launch::RESUME_ANSWER,
@@ -1406,6 +1428,10 @@ impl Controller {
                             }
 
                             let mut effective = settings.clone();
+                            let without_hdr = hdr_refused && effective.video_range.is_hdr();
+                            if without_hdr {
+                                effective.video_range = VideoRange::Sdr;
+                            }
                             let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info)
                                 .map_err(CoreError::Invalid)?;
                             launch.asked_fps = (effective.fps != settings.fps).then_some(settings.fps);
@@ -1413,6 +1439,10 @@ impl Controller {
                                 report::lock(&session_report).field("Launch", "frame rate", notice);
                             }
                             launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
+                            if without_hdr {
+                                launch.hdr_fallback = Some(launch::HDR_REFUSED);
+                            }
+                            launch.hdr = effective.video_range.is_hdr();
                             if let Some(why) = launch.hdr_fallback {
                                 report::lock(&session_report).field("Launch", "HDR fallback", why);
                             }
@@ -1424,6 +1454,7 @@ impl Controller {
                                 c.gpu_window.clone(),
                                 Some(info.codec_mode_support).filter(|&m| m != 0),
                                 launch.shown_at + hestia_media::benchmark::BUDGET,
+                                resume.as_ref().and_then(|r| r.codec),
                                 |key| core.codec_check(key),
                             );
                             c.launch_asks(seq);
@@ -1437,6 +1468,7 @@ impl Controller {
                         warn!("could not resume the stream yet: {e}");
                         report::lock(&session_report).event(format!("could not resume the stream yet: {e}"));
                         attempt += 1;
+                        hdr_refused |= resume.hdr_refused(e, launch.hdr);
                         if c.launch_waits(seq, delay) {
                             // The network may be another one now, or only now be back.
                             // Then the host may answer at another of its addresses.
@@ -1465,7 +1497,13 @@ impl Controller {
                 if !c.launch_current(seq) {
                     // Release the preparation before another attempt can start.
                     drop(launched);
-                    c.launch_cancelled(seq, session_report, "cancelled while starting", &id, launch.resumed);
+                    c.launch_cancelled(
+                        seq,
+                        session_report,
+                        "cancelled while starting",
+                        &id,
+                        launch.restarted.is_some(),
+                    );
                     return;
                 }
                 let text: Vec<String> = match launched {
@@ -1480,9 +1518,16 @@ impl Controller {
                         }
                         if !c.launch_works_here(seq) {
                             drop(host);
-                            c.launch_cancelled(seq, session_report, "cancelled while starting", &id, launch.resumed);
+                            c.launch_cancelled(
+                                seq,
+                                session_report,
+                                "cancelled while starting",
+                                &id,
+                                launch.restarted.is_some(),
+                            );
                             return;
                         }
+                        launch.keeps_app = session.prepared.as_ref().is_some_and(|p| p.keeps_app());
                         report::launched(&session_report, &session);
                         c.state().set_running(&id, app_id);
                         if let Some(why) = &session.prepare_error {
@@ -1490,7 +1535,7 @@ impl Controller {
                                 "Hermes declined to prepare this session ({why}); streaming in standard mode"
                             ));
                         }
-                        if !launch.resumed {
+                        if launch.restarted.is_none() {
                             c.ui(|ui| ui.set_session_lines(lines(&["Connecting to the stream…"])));
                         }
                         match c.start_stream(id.clone(), &session, host, decoder, session_report.clone(), launch) {
@@ -1504,7 +1549,7 @@ impl Controller {
                                     session_report,
                                     "cancelled while connecting",
                                     &id,
-                                    launch.resumed,
+                                    launch.restarted.is_some(),
                                 );
                                 return;
                             }
@@ -1544,11 +1589,10 @@ impl Controller {
                         // What went wrong, then what to do about it.
                         let hint = crate::hostinfo::network_hint(&e).map(|hint| format!(". {hint}"));
                         let why = format!("{e}{}", hint.unwrap_or_default());
-                        if launch.resumed {
-                            failure = format!("the connection was lost, and the stream could not start again: {why}");
-                            vec![format!(
-                                "The connection was lost, and the stream could not start again: {why}"
-                            )]
+                        if let Some(restart) = launch.restarted {
+                            let text = format!("{}, and the stream could not start again: {why}", restart.failure());
+                            failure = text.clone();
+                            vec![text]
                         } else {
                             failure = format!("could not start the app: {why}");
                             vec![format!("Could not start the app: {why}")]
@@ -1866,7 +1910,7 @@ impl Controller {
             let native = platform::native_display();
             let mut settings = view::read_settings_from(ui, &core.settings());
             settings.preset = preset;
-            presets::fit(&mut settings, native.unwrap_or((1920, 1080, 60)));
+            presets::fit(&mut settings, native.unwrap_or((1920, 1080, 60)), true);
             view::load_settings_into(ui, &settings, native);
         });
     }
