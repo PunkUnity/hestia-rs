@@ -1003,6 +1003,24 @@ public final class HestiaHelper {
     /** See {@link #displayRates}. */
     private static volatile float sAskedFrameRate;
 
+    /** Asks for a display rate that suits {@code fps} pictures a second; 0 takes it back. */
+    public static void askFrameRate(Surface surface, int fps) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        float asked = fps;
+        try {
+            surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+            // Refresh matching is a hint; the stream works without it.
+            asked = -1;
+        }
+        // The window asks for nothing while Direct video asks for 60 Hz.
+        if (fps > 0) {
+            sAskedFrameRate = asked;
+        }
+    }
+
     private static VideoView sVideoView;
 
     /**
@@ -1147,14 +1165,8 @@ public final class HestiaHelper {
         @Override
         public void surfaceCreated(SurfaceHolder holder) {
             Surface surface = holder.getSurface();
-            if (Build.VERSION.SDK_INT >= 30 && fps > 0) {
-                try {
-                    surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
-                    sAskedFrameRate = fps;
-                } catch (IllegalArgumentException | IllegalStateException ignored) {
-                    // Refresh matching is a hint; the stream works without it.
-                    sAskedFrameRate = -1;
-                }
+            if (fps > 0) {
+                askFrameRate(surface, fps);
             }
             nativeVideoSurface(surface);
         }

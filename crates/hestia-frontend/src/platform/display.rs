@@ -417,8 +417,9 @@ pub(crate) fn minimal_processing_support() -> Option<String> {
 
 /// Streaming on/off: on Android, the chosen orientation, system bars
 /// hidden, screen kept on, minimal picture processing, Wi-Fi out of power
-/// save. Nothing on desktop (the window's full screen is its own toggle).
-pub fn set_stream_mode(on: bool, orientation: hestia_core::StreamOrientation) {
+/// save, a display rate for `fps` (0 when off). Nothing on desktop (the
+/// window's full screen is its own toggle).
+pub fn set_stream_mode(on: bool, orientation: hestia_core::StreamOrientation, fps: u32) {
     #[cfg(target_os = "android")]
     {
         let result = with_helper(|env, activity, helper| {
@@ -446,9 +447,10 @@ pub fn set_stream_mode(on: bool, orientation: hestia_core::StreamOrientation) {
         if let Err(e) = result {
             log::warn!("switching stream mode failed: {e}");
         }
+        super::android::set_stream_fps(fps);
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (on, orientation);
+    let _ = (on, orientation, fps);
 }
 
 /// The stream's Wi-Fi locks, held for a media bandwidth test so the test

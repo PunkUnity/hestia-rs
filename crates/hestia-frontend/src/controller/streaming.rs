@@ -1166,13 +1166,13 @@ impl Controller {
         {
             hestia_media::direct_video::set_wanted(direct);
         }
-        let (width, height) = (config.width, config.height);
+        let (width, height, fps) = (config.width, config.height, config.fps);
         let scale = launched.settings.video_scale;
         let show_menu_button = launched.settings.show_menu_button;
         let show_stats_overlay = launched.settings.show_stats_overlay;
         let stats_position = launched.settings.stats_position;
         if direct {
-            platform::set_direct_video(true, width, height, config.fps, scale);
+            platform::set_direct_video(true, width, height, fps, scale);
         }
         self.ui(move |ui| {
             ui.clear_video();
@@ -1267,17 +1267,15 @@ impl Controller {
             .and_then(|s| s.capabilities.as_ref())
             .is_some_and(|c| c.features.clipboard_sync);
         let clipboard_host = host_id.clone();
-        platform::set_stream_mode(true, launched.settings.orientation);
+        platform::set_stream_mode(true, launched.settings.orientation, fps);
         let mut streams = self.active_stream();
         // Closing the desktop can race with the final connection setup.
         if !self.launch_current(launch.seq) {
             drop(streams);
             present.close();
             session.stop();
-            platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
-            if direct {
-                Self::stop_direct_video();
-            }
+            platform::set_stream_mode(false, hestia_core::StreamOrientation::default(), 0);
+            Self::stop_direct_video();
             return Err("cancelled".into());
         }
         // The stream supplies the cursor either way — the host's burned into
@@ -1900,7 +1898,7 @@ impl Controller {
                 resume.report = c.last_report_path();
             }
             platform::set_keyboard_visible(false);
-            platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
+            platform::set_stream_mode(false, hestia_core::StreamOrientation::default(), 0);
             Self::stop_direct_video();
             platform::set_gamepads_streaming(false);
             let controller = c.clone();

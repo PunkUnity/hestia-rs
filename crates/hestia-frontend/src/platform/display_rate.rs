@@ -55,6 +55,13 @@ impl std::fmt::Display for Rates {
     }
 }
 
+/// What the app's own window asks for during a stream of `fps`, 0 for nothing.
+/// Android 15 holds a game that asks for nothing to 60 Hz. Up to that rate a
+/// stream needs no more, and a display that runs faster by itself may.
+pub(super) fn window_rate(fps: u32) -> u32 {
+    if fps > 60 { fps } else { 0 }
+}
+
 /// One answer of HestiaHelper's `displayRates`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Reading {
@@ -92,7 +99,7 @@ impl Reading {
         } else if self.asked < 0.0 {
             "refused by Surface.setFrameRate".into()
         } else {
-            "nothing (that needs direct video and Android 11)".into()
+            "nothing (that needs Android 11, and direct video or more than 60 fps)".into()
         }
     }
 
@@ -590,6 +597,12 @@ mod tests {
             "the same, 60 Hz, also for the pacing"
         );
         assert!(verdict(&[(2, 120.0, 120.0, 120.0), (60, 120.0, 120.0, 60.0)]).starts_with("DIFFERENT"));
+    }
+
+    #[test]
+    fn the_window_asks_only_for_what_a_game_does_not_get_by_itself() {
+        assert_eq!([0, 30, 60].map(window_rate), [0; 3]);
+        assert_eq!([90, 120, 144].map(window_rate), [90, 120, 144]);
     }
 
     #[test]

@@ -649,13 +649,14 @@ The report's video sections, from the network to the screen:
     about the rates the display had longest, counted once a second, because the
     touch that ends a stream can change them. Rates within 3 % count as the
     same, so 59.94 and 60 Hz do.
-  * *At the start* is from before direct video asks for a rate, *at the end*
+  * *At the start* is from before the stream asks for a rate, *at the end*
     from just before the stream stops. Changes in between are in the report's
     events with their time, the first 100 of them.
   * *Rate asked for* is the stream's frame rate, given to
-    `Surface.setFrameRate` (direct video on Android 11+). It is a hint: Android
-    may keep another rate. *Rates the panel has* lists those at the active size,
-    and a faster one if another size has it.
+    `Surface.setFrameRate` on Android 11+, for direct video and, above 60 fps,
+    for the app's own window. It is a hint: Android may keep another rate.
+    *Rates the panel has* lists those at the active size, and a faster one if
+    another size has it.
   * It doesn't show when a picture was on screen: the *Direct video* and *Frame
     rhythm* lines do. On a panel with a variable refresh rate the mode's rate is
     the highest.

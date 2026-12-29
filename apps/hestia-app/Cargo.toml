@@ -117,7 +117,6 @@ name = "android.permission.RECORD_AUDIO"
 [package.metadata.android.application]
 label = "Hestia"
 
-# Rotation, keyboards and display changes must not recreate the activity
-# (that would restart the native app mid-stream).
+# The same list as in android/AndroidManifest.xml, for the same reason.
 [package.metadata.android.application.activity]
-config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|touchscreen|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|grammaticalGender"
