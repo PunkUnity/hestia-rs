@@ -110,6 +110,8 @@ struct HdrStatus {
     hdr10plus_negotiated: bool,
     host_hdr: Option<bool>,
     dynamic_metadata: bool,
+    dolby_vision_negotiated: bool,
+    dolby_vision_metadata: bool,
     /// How the last 10-bit picture was shown.
     shown: Option<TenBitShown>,
 }
@@ -127,6 +129,20 @@ impl HdrStatus {
             (_, Some(true)) if self.shown == Some(TenBitShown::ToneMapped) => {
                 Some("The host sends HDR, but it is shown as SDR here. Check that this screen is in HDR mode.")
             }
+            (_, Some(true)) if self.requested == VideoRange::DolbyVision => Some(match self {
+                Self {
+                    dolby_vision_metadata: true,
+                    ..
+                } => "Receiving Dolby Vision video and metadata.",
+                Self {
+                    dolby_vision_negotiated: true,
+                    ..
+                } => "Receiving HDR10. Waiting for Dolby Vision metadata.",
+                Self {
+                    dynamic_metadata: true, ..
+                } => "Dolby Vision is unavailable for this stream. Receiving HDR10+ video.",
+                _ => "Dolby Vision is unavailable for this stream. Receiving HDR10.",
+            }),
             (_, Some(true)) if self.dynamic_metadata => Some("Receiving HDR10+ video and dynamic metadata."),
             (_, Some(true)) if self.requested == VideoRange::Hdr10Plus && self.hdr10plus_negotiated => {
                 Some("Receiving HDR10. Waiting for HDR10+ metadata.")
@@ -900,12 +916,9 @@ impl SessionListener for Listener {
             StreamEvent::HdrMode(on) => {
                 info!("host HDR mode: {on}");
                 report::lock(&self.report).event(format!("host HDR mode: {on}"));
-                self.update_hdr(|status| {
-                    status.host_hdr = Some(on);
-                    if !on {
-                        status.dynamic_metadata = false;
-                    }
-                });
+                // The metadata is looked for once per stream: what was seen
+                // counts again when the host is back in HDR.
+                self.update_hdr(|status| status.host_hdr = Some(on));
             }
             StreamEvent::CursorState {
                 x,
@@ -927,6 +940,7 @@ impl SessionListener for Listener {
                 let message = "received in-band Dolby Vision Profile 8.1 metadata";
                 info!("{message}");
                 report::lock(&self.report).event(message);
+                self.update_hdr(|status| status.dolby_vision_metadata = true);
             }
             StreamEvent::Hdr10PlusMetadata => {
                 info!("received in-band HDR10+ dynamic metadata");
@@ -1039,10 +1053,14 @@ impl Controller {
         let (ask_microphone, mut microphone_notice) = microphone::wanted(launched.settings.microphone && !view_only);
         config.microphone = ask_microphone;
         let requested = launched.settings.video_range;
-        if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
-            config.hdr10plus_codecs = video.hdr10plus_codecs.clone();
+        // They need ten bits, and would come before the 8-bit formats that a
+        // stream the host has in SDR asks for first.
+        if !launched.host_streams_sdr() {
+            if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
+                config.hdr10plus_codecs = video.hdr10plus_codecs.clone();
+            }
+            config.hevc_dolby_vision = requested == VideoRange::DolbyVision && video.hevc_dolby_vision;
         }
-        config.hevc_dolby_vision = requested == VideoRange::DolbyVision && video.hevc_dolby_vision;
         if requested == VideoRange::DolbyVision {
             report::lock(&session_report).field(
                 "Launch",
@@ -1233,6 +1251,7 @@ impl Controller {
         listener.update_hdr(|status| {
             status.ten_bit = Some(details.video_format.ten_bit);
             status.hdr10plus_negotiated = details.hdr10plus;
+            status.dolby_vision_negotiated = details.hevc_dolby_vision;
         });
         let codec = format!("{:?}", details.video_format.codec);
         let codec_notice = codec_notice(
@@ -3040,6 +3059,27 @@ mod tests {
         assert_eq!(status.notice(), Some("Receiving HDR10. Waiting for HDR10+ metadata."));
         status.dynamic_metadata = true;
         assert_eq!(status.notice(), Some("Receiving HDR10+ video and dynamic metadata."));
+
+        status.requested = VideoRange::DolbyVision;
+        let notice = |status: &super::HdrStatus| status.notice().unwrap();
+        assert_eq!(
+            notice(&status),
+            "Dolby Vision is unavailable for this stream. Receiving HDR10+ video."
+        );
+        status.dynamic_metadata = false;
+        assert_eq!(
+            notice(&status),
+            "Dolby Vision is unavailable for this stream. Receiving HDR10."
+        );
+        status.dolby_vision_negotiated = true;
+        assert_eq!(notice(&status), "Receiving HDR10. Waiting for Dolby Vision metadata.");
+        status.dolby_vision_metadata = true;
+        assert_eq!(notice(&status), "Receiving Dolby Vision video and metadata.");
+        // The host's display goes to SDR and back.
+        status.host_hdr = Some(false);
+        assert!(notice(&status).starts_with("The host's display is in SDR"));
+        status.host_hdr = Some(true);
+        assert_eq!(notice(&status), "Receiving Dolby Vision video and metadata.");
     }
 
     use super::*;

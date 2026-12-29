@@ -1404,19 +1404,17 @@ impl VaapiDecoder {
     }
 
     /// Whether 10-bit pictures would be shown as HDR: the device decodes
-    /// 10 bits, the window's renderer draws them, and the compositor has a
-    /// screen in HDR mode. (A screen that isn't stays on SDR video, which the
-    /// host renders better than a tone map here.) Logs what is missing.
+    /// 10 bits, the window's renderer draws them, the compositor has a screen
+    /// in HDR mode, and the window can have a surface for it. (A screen that
+    /// isn't in HDR mode stays on SDR video, which the host renders better than
+    /// a tone map here.) Logs what is missing.
     fn can_show_ten_bit(&self) -> bool {
         let missing = if self.ten_bit.is_empty() {
             format!("the {} VA-API driver decodes no codec in 10 bits", self.vendor)
-        } else if !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit()) {
-            "the window's GPU renderer doesn't draw 10-bit pictures".into()
-        } else {
-            match crate::wayland_colour::hdr_shown() {
+        } else if let Some(gpu) = self.output.as_ref().filter(|gpu| gpu.ten_bit()) {
+            match gpu.hdr_shown() {
                 Ok(_) => {
-                    let copies =
-                        !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit_dmabuf()) || self.copy_only.is_some();
+                    let copies = !gpu.ten_bit_dmabuf() || self.copy_only.is_some();
                     let offer = format!(
                         "offered in {:?} ({})",
                         self.ten_bit,
@@ -1428,6 +1426,8 @@ impl VaapiDecoder {
                 }
                 Err(e) => e,
             }
+        } else {
+            "the window's GPU renderer doesn't draw 10-bit pictures".into()
         };
         info!("HDR video: not offered: {missing}");
         *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("not offered: {missing}"));

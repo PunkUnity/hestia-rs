@@ -204,10 +204,7 @@ impl StreamVideo {
             return select_android_hdr_video(settings, host_modes, |settings| Self::select(settings, window));
         }
         #[cfg(target_os = "linux")]
-        if settings.codec == hestia_core::CodecPreference::PyroWave
-            && settings.video_range.is_hdr()
-            && host.pyrowave_hdr10
-        {
+        if settings.codec == hestia_core::CodecPreference::PyroWave && settings.video_range.is_hdr() {
             let gpu = settings
                 .gpu_video
                 .then(|| Arc::new(GpuOutput::new(window.status.clone())));
@@ -216,6 +213,7 @@ impl StreamVideo {
                 settings.height,
                 settings.hardware_decoding,
                 gpu.clone(),
+                host.pyrowave_hdr10,
                 settings.strict_gpu_only,
             );
             return pyrowave_hdr_or_sdr(settings, ten_bit, gpu, |settings| Self::select(settings, window));
@@ -338,8 +336,8 @@ impl StreamVideo {
     }
 }
 
-/// PyroWave for an HDR launch on a host that has it in 10 bits. When this
-/// client can't show that, a new decoder for SDR: with no 10-bit format to
+/// PyroWave for an HDR launch. When the host doesn't have it in 10 bits, or
+/// this client can't show that, a new decoder for SDR: with no 10-bit format to
 /// offer, the launch then turns HDR off before the host hears of it.
 #[cfg(any(target_os = "linux", test))]
 fn pyrowave_hdr_or_sdr(
@@ -584,6 +582,22 @@ mod tests {
             })
         });
         assert!(video.unwrap().decoder.1.iter().all(|format| !format.ten_bit));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_without_ten_bit_pyrowave_gets_an_sdr_launch() {
+        let mut settings = StreamSettings {
+            video_range: hestia_core::VideoRange::Hdr,
+            codec: CodecPreference::PyroWave,
+            ..Default::default()
+        };
+        let launch = StreamVideo::for_launch(&mut settings, &GpuWindow::default(), &Default::default());
+        match launch {
+            Ok(video) => assert!(video.decoder.1.iter().all(|format| !format.ten_bit)),
+            // Without PyroWave's runtime it can't start in SDR either.
+            Err(why) => assert!(!why.contains("Turn off HDR"), "{why}"),
+        }
     }
 
     #[test]

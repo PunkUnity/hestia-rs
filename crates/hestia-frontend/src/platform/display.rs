@@ -182,12 +182,10 @@ fn choose_display(
     outputs: &[hestia_media::wayland_output::OutputMode],
     window: Option<&str>,
 ) -> Option<DisplayHint> {
-    use hestia_media::wayland_output::OutputMode;
+    use hestia_media::wayland_output::{OutputMode, same_connector};
 
     let pixels = |w: u32, h: u32| u64::from(w) * u64::from(h);
-    // GNOME calls the kernel's "HDMI-A-1" "HDMI-1".
-    let plain = |name: &str| name.replacen("HDMI-A-", "HDMI-", 1);
-    let shown = |connector: &str| outputs.iter().find(|o| plain(&o.name) == plain(connector));
+    let shown = |connector: &str| outputs.iter().find(|o| same_connector(&o.name, connector));
     let current = |o: &OutputMode| {
         (o.refresh > 0).then(|| DisplayHint {
             mode: (o.width, o.height, o.refresh),
@@ -202,7 +200,7 @@ fn choose_display(
     }
     // X11 numbers its connectors differently: only a name the compositor has.
     if let Some(output) = window.filter(|w| !w.is_empty()).and_then(shown) {
-        let connector = || connected.iter().find(|c| plain(&c.connector) == plain(&output.name));
+        let connector = || connected.iter().find(|c| same_connector(&c.connector, &output.name));
         if let Some(hint) = current(output).or_else(|| connector().cloned()) {
             return Some(hint);
         }

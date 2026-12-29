@@ -178,7 +178,9 @@ HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia offers
 * the window's GPU renderer draws 10-bit pictures (16-bit textures);
 * the compositor has colour management (`wp_color_manager_v1`) that takes PQ
   BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
-  Display → Enable HDR; GNOME: Settings → Displays → HDR).
+  Display → Enable HDR; GNOME: Settings → Displays → HDR);
+* the window can have a 10-bit surface for it, and that surface has not failed
+  since Hestia started.
 
 Otherwise the stream is SDR and a short notice says why;
 the log and the stream report's "HDR on this client" section
@@ -235,8 +237,8 @@ primaries and luminance, primaries must lie within BT.2020 (or within 0.002 of
 it, as DCI-P3's red does), and MaxFALL must not exceed MaxCLL. The surface is
 described again when the host's metadata changes.
 
-If the HDR surface can't be made, or the screen leaves HDR mode before the
-stream starts, 10-bit video is tone-mapped into the window (BT.2390, from the
+If the HDR surface fails during a stream, or the screen leaves HDR mode before
+the stream starts, 10-bit video is tone-mapped into the window (BT.2390, from the
 host's MaxCLL or mastering peak, or 1000 cd/m² when it sends neither, to SDR
 white at 203 cd/m²).
 
@@ -751,7 +753,7 @@ waiting to decode can be replaced by the newest one.
 
 With **HDR (beta)** on, PyroWave carries HDR10 from a host that says it can.
 No Hermes release does yet, and this has not run against a host or on a GPU.
-Without it, the app refuses PyroWave with HDR on.
+From other hosts PyroWave streams in 8-bit SDR, with a notice.
 
 * Before launch, the host's `/serverinfo` must have `HermesPyroWaveHdr10` set
   to 1. `ServerCodecModeSupport` has no part in it: other hosts give its

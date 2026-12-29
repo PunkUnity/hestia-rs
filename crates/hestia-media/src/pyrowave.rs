@@ -266,16 +266,21 @@ fn open_device(
 }
 
 /// Like [`open`], for an HDR launch: only 10 bits. The error is what is
-/// missing for that. `strict`: a copy through CPU memory counts as missing.
+/// missing for that. `host`: it sends 10 bits. `strict`: a copy through CPU
+/// memory counts as missing.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_ten_bit(
     width: u32,
     height: u32,
     gpu: Option<Arc<GpuOutput>>,
+    host: bool,
     strict: bool,
 ) -> Result<DecoderChoice, String> {
-    let opened = can_show_ten_bit(gpu.as_deref())
-        .and_then(|()| crate::wayland_colour::hdr_shown())
+    let opened = host
+        .then_some(())
+        .ok_or_else(|| "this host has no 10-bit PyroWave".to_owned())
+        .and_then(|()| can_draw_ten_bit(gpu.as_deref()))
+        .and_then(GpuOutput::hdr_shown)
         .and_then(|_| new_ten_bit(width, height, gpu, strict));
     let answer = match &opened {
         Ok(decoder) => format!("offered ({})", decoder.name()),
@@ -302,12 +307,9 @@ pub(crate) fn check_ten_bit(width: u32, height: u32, gpu: Option<Arc<GpuOutput>>
 }
 
 #[cfg(target_os = "linux")]
-fn can_show_ten_bit(gpu: Option<&GpuOutput>) -> Result<(), String> {
-    if gpu.is_some_and(GpuOutput::ten_bit) {
-        Ok(())
-    } else {
-        Err("the window's GPU renderer doesn't draw 10-bit pictures".into())
-    }
+fn can_draw_ten_bit(gpu: Option<&GpuOutput>) -> Result<&GpuOutput, String> {
+    gpu.filter(|gpu| gpu.ten_bit())
+        .ok_or_else(|| "the window's GPU renderer doesn't draw 10-bit pictures".into())
 }
 
 /// Whether Strict GPU-only can be kept: nothing makes the decoder copy, and
@@ -894,13 +896,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ten_bit_needs_a_renderer_that_draws_it() {
-        assert!(can_show_ten_bit(None).is_err());
+        assert!(can_draw_ten_bit(None).is_err());
         let status = Arc::new(GpuRendererStatus::default());
         let output = GpuOutput::new(status.clone());
         status.ready();
-        assert!(can_show_ten_bit(Some(&output)).is_err());
+        assert!(can_draw_ten_bit(Some(&output)).is_err());
         status.set_ten_bit(true);
-        assert!(can_show_ten_bit(Some(&output)).is_ok());
+        assert!(can_draw_ten_bit(Some(&output)).is_ok());
     }
 
     // Packet produced by the pinned Hermes encoder API, neutral chroma and

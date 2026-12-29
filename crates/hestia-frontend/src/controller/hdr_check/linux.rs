@@ -97,7 +97,9 @@ impl Client {
     }
 
     fn shown(&self) -> Result<HdrShown, String> {
-        self.output.shows(self.compositor.as_ref().map_err(String::as_str))
+        self.output
+            .shows(self.compositor.as_ref().map_err(String::as_str))?
+            .in_window(self.window.as_ref())
     }
 
     pub(super) fn lines(&self, settings: &StreamSettings) -> Vec<String> {
@@ -164,16 +166,15 @@ impl Client {
         let hdr = settings.video_range.is_hdr();
         // The video goes on an HDR surface, as far as can be told here.
         let mut surface = false;
-        let no_surface;
         let stream = if pyrowave && host.codec_mode_support & codecs::SCM_PYROWAVE == 0 {
             "does not start, because PyroWave is chosen and the host doesn't offer it"
-        } else if hdr && pyrowave && !host.pyrowave_hdr10 {
-            "does not start, because this host has no HDR for PyroWave. Turn off HDR or choose another codec"
         } else if self.decoder.is_err() {
             // Not in SDR either.
             "does not start, for the reason above"
         } else if !hdr {
             "SDR, because HDR is off in this host's settings"
+        } else if pyrowave && !host.pyrowave_hdr10 {
+            "SDR, because this host has no HDR for PyroWave"
         } else if self.formats.is_empty() {
             "SDR, because this device has no HDR10 now, for the reasons above"
         } else if !hestia_core::stream::sdp::can_negotiate_hdr(
@@ -184,17 +185,10 @@ impl Client {
             "SDR, because the host offers no 10-bit codec that works on this device"
         } else {
             match self.shown() {
-                Ok(HdrShown::Hdr) => match &self.window {
-                    Some(Err(why)) => {
-                        no_surface =
-                            format!("HDR10, tone-mapped to SDR, because the window can't have an HDR surface ({why})");
-                        &no_surface
-                    }
-                    _ => {
-                        surface = true;
-                        "HDR10, shown as HDR"
-                    }
-                },
+                Ok(HdrShown::Hdr) => {
+                    surface = true;
+                    "HDR10, shown as HDR"
+                }
                 Ok(HdrShown::ToneMapped) => "HDR10, tone-mapped to SDR in the window",
                 // The screens changed while this ran.
                 Err(_) => "SDR, because the screens changed during this check",
@@ -652,6 +646,7 @@ mod tests {
     fn without_an_hdr_surface() {
         let client = Client {
             window: Some(Err("the window is not a Wayland window".into())),
+            formats: Vec::new(),
             ..client(hdr_desktop(), HdrOutput::Auto)
         };
         let text = text(HdrCheck::Auto, client, VideoRange::Hdr);
@@ -659,8 +654,9 @@ mod tests {
             &text,
             &[
                 "10-bit surface for the window: not possible (the window is not a Wayland window).",
-                "A stream now: HDR10, tone-mapped to SDR, because the window can't have an HDR surface (the window is \
-                 not a Wayland window).",
+                "This device: no HDR10 now. Missing: the window can't have an HDR surface (the window is not a \
+                 Wayland window).",
+                "A stream now: SDR, because this device has no HDR10 now",
             ],
         );
         assert!(!text.contains("shown as HDR"), "{text}");
@@ -749,6 +745,9 @@ mod tests {
             ..hdr
         };
         has(&first(&pyrowave, &host(SCM_HEVC_MAIN10)), &["doesn't offer it"]);
-        has(&first(&pyrowave, &host(SCM_PYROWAVE)), &["no HDR for PyroWave"]);
+        has(
+            &first(&pyrowave, &host(SCM_PYROWAVE)),
+            &["SDR, because this host has no HDR for PyroWave"],
+        );
     }
 }

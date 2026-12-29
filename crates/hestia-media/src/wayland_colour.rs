@@ -146,7 +146,7 @@ fn monitor_peak(name: &str) -> Option<u32> {
             // "card0-DP-1"
             file.to_str()
                 .and_then(|f| f.split_once('-'))
-                .is_some_and(|(_, n)| n == name)
+                .is_some_and(|(_, n)| crate::wayland_output::same_connector(n, name))
         })
         .filter_map(|c| edid_peak(&std::fs::read(c.path().join("edid")).ok()?))
         .min()
@@ -308,6 +308,17 @@ pub enum HdrShown {
     Hdr,
     /// Tone-mapped to SDR into the window.
     ToneMapped,
+}
+
+impl HdrShown {
+    /// The same in a window for which the renderer found `surface`: what it
+    /// has for an HDR surface, or why it can't have one. `None`: not known yet.
+    pub fn in_window(self, surface: Option<&Result<String, String>>) -> Result<Self, String> {
+        match (self, surface) {
+            (Self::Hdr, Some(Err(why))) => Err(format!("the window can't have an HDR surface ({why})")),
+            _ => Ok(self),
+        }
+    }
 }
 
 /// For testers: `HESTIA_HDR_OUTPUT` overrides whether HDR video is taken and
@@ -1103,5 +1114,18 @@ mod tests {
         assert!(s.contains("DP-1: HDR"), "{s}");
         assert!(s.contains("peak 1000 cd/m²"), "{s}");
         assert!(s.contains("HDMI-A-1: no description (no output)"), "{s}");
+    }
+
+    #[test]
+    fn hdr_needs_a_window_that_can_have_the_surface() {
+        let found = Ok("found".to_owned());
+        let failed = Err("no 10-bit EGL config".to_owned());
+        for surface in [None, Some(&found)] {
+            assert_eq!(HdrShown::Hdr.in_window(surface), Ok(HdrShown::Hdr));
+        }
+        let why = HdrShown::Hdr.in_window(Some(&failed)).unwrap_err();
+        assert!(why.contains("no 10-bit EGL config"), "{why}");
+        // A tone map needs no such surface.
+        assert_eq!(HdrShown::ToneMapped.in_window(Some(&failed)), Ok(HdrShown::ToneMapped));
     }
 }

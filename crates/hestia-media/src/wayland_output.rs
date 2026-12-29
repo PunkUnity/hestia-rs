@@ -28,6 +28,13 @@ pub struct OutputMode {
     pub refresh: u32,
 }
 
+/// Whether two names mean the same connector: GNOME calls the kernel's
+/// "HDMI-A-1" "HDMI-1".
+pub fn same_connector(a: &str, b: &str) -> bool {
+    let plain = |name: &str| name.replacen("HDMI-A-", "HDMI-", 1);
+    plain(a) == plain(b)
+}
+
 /// Every screen's current mode, kept up to date by the compositor.
 pub struct Screens(Arc<Known>);
 
@@ -436,5 +443,17 @@ mod tests {
     fn no_compositor_is_an_error() {
         let screens = Screens::watch_on(|| Err("no Wayland session".into()), || {});
         assert_eq!(screens.modes_within(LONG), Err("no Wayland session".into()));
+    }
+
+    #[test]
+    fn gnome_and_the_kernel_name_the_same_connector() {
+        for name in ["HDMI-1", "HDMI-A-1"] {
+            assert!(same_connector("HDMI-A-1", name));
+        }
+        for name in ["HDMI-2", "HDMI-B-1", "DP-1", ""] {
+            assert!(!same_connector("HDMI-A-1", name));
+        }
+        assert!(same_connector("eDP-1", "eDP-1"));
+        assert!(!same_connector("eDP-1", "DP-1"));
     }
 }

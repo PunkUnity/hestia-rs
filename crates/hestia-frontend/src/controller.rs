@@ -17,7 +17,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use hestia_core::nvhttp::{AppInfo, PairingOutcome, PairingPin};
+use hestia_core::nvhttp::{AppInfo, NvHttpError, PairingOutcome, PairingPin};
 use hestia_core::settings::ControllerDeadzones;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, ShortcutBinding, Shortcuts};
 use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, VideoRange, presets};
@@ -1479,7 +1479,7 @@ impl Controller {
                             if let Some(notice) = launch.rate_notice(&effective) {
                                 report::lock(&session_report).field("Launch", "frame rate", notice);
                             }
-                            launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
+                            launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info, &c.gpu_window.status);
                             if without_hdr {
                                 launch.hdr_fallback = Some(launch::HDR_REFUSED);
                             }
@@ -1502,6 +1502,15 @@ impl Controller {
                             Ok((effective, (decoder, codec_order)))
                         },
                     );
+                    if let Err(CoreError::Host(NvHttpError::HdrRefused(why))) = &launched
+                        && launch.hdr
+                        && c.launch_current(seq)
+                    {
+                        warn!("asking again in SDR: {why}");
+                        report::lock(&session_report).event(format!("the host refused HDR: {why}"));
+                        hdr_refused = true;
+                        continue;
+                    }
                     if let (Err(e), Some(resume)) = (&launched, &resume)
                         && let Some(delay) = resume.retry_after(e, attempt, std::time::Instant::now())
                         && c.launch_current(seq)
@@ -1513,7 +1522,7 @@ impl Controller {
                         if c.launch_waits(seq, delay) {
                             // The network may be another one now, or only now be back.
                             // Then the host may answer at another of its addresses.
-                            if matches!(e, CoreError::Host(hestia_core::nvhttp::NvHttpError::Io(_))) {
+                            if matches!(e, CoreError::Host(NvHttpError::Io(_))) {
                                 if let Err(e) = core.find_address(&id) {
                                     warn!("could not look for the host's address: {e}");
                                 }

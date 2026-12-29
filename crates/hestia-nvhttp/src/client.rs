@@ -531,10 +531,12 @@ pub fn verify_status(root: &Element) -> Result<()> {
     if code == 200 {
         Ok(())
     } else {
-        Err(NvHttpError::Host {
-            code,
-            message: root.attribute("status_message").unwrap_or_default().to_owned(),
-        })
+        let message = root.attribute("status_message").unwrap_or_default().to_owned();
+        // Hermes: ask again in SDR.
+        if code == 503 && root.attribute("hdr_fallback") == Some("sdr") {
+            return Err(NvHttpError::HdrRefused(message));
+        }
+        Err(NvHttpError::Host { code, message })
     }
 }
 
@@ -975,6 +977,20 @@ mod tests {
         assert_eq!(ordinary.session_url, "rtsp://localhost:48010");
         assert!(client.launch(&request).unwrap().browser_media.is_none());
         host.join().unwrap();
+    }
+
+    #[test]
+    fn a_host_that_refuses_hdr_says_so_itself() {
+        let status = |response| verify_status(&xml::parse(response).unwrap()).unwrap_err();
+        let refused = status(r#"<root status_code="503" hdr_fallback="sdr" status_message="8-bit screen"/>"#);
+        assert!(matches!(&refused, NvHttpError::HdrRefused(why) if why == "8-bit screen"));
+        for other in [
+            r#"<root status_code="503" status_message="8-bit screen"/>"#,
+            r#"<root status_code="503" hdr_fallback="" status_message="8-bit screen"/>"#,
+            r#"<root status_code="403" hdr_fallback="sdr"/>"#,
+        ] {
+            assert!(matches!(status(other), NvHttpError::Host { .. }), "{other}");
+        }
     }
 
     #[test]

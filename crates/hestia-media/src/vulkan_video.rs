@@ -141,7 +141,7 @@ fn open(
 
 /// Whether 10-bit pictures from Vulkan Video can be shown as HDR here: a
 /// 10-bit decode, the window importing 10-bit DMA-BUFs (Vulkan Video never
-/// copies through CPU memory), and an HDR screen.
+/// copies through CPU memory), an HDR screen, and a surface for it.
 fn can_show_ten_bit(ten_bit: &[VideoCodec], output: &GpuOutput) -> Result<(), String> {
     if ten_bit.is_empty() {
         Err("the Vulkan driver decodes no codec in 10 bits".into())
@@ -150,7 +150,7 @@ fn can_show_ten_bit(ten_bit: &[VideoCodec], output: &GpuOutput) -> Result<(), St
     } else if !output.ten_bit_dmabuf() {
         Err("the window's GPU renderer doesn't import 10-bit DMA-BUFs".into())
     } else {
-        crate::wayland_colour::hdr_shown().map(|_| ())
+        output.hdr_shown().map(|_| ())
     }
 }
 
