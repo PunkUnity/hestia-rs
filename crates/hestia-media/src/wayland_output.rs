@@ -28,6 +28,13 @@ pub struct OutputMode {
     pub refresh: u32,
 }
 
+/// Whether two names mean the same connector: GNOME calls the kernel's
+/// "HDMI-A-1" "HDMI-1".
+pub fn same_connector(a: &str, b: &str) -> bool {
+    let plain = |name: &str| name.replacen("HDMI-A-", "HDMI-", 1);
+    plain(a) == plain(b)
+}
+
 /// Every screen's current mode, kept up to date by the compositor.
 pub struct Screens(Arc<Known>);
 

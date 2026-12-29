@@ -480,7 +480,7 @@ pub struct GpuRendererStatus {
     #[cfg(target_os = "linux")]
     render_node: Mutex<Option<PathBuf>>,
     /// What the window has for a 10-bit (HDR) surface below it, or why it
-    /// can't have one, as the renderer found it (Linux; reported only).
+    /// can't have one, as the renderer found it (Linux).
     #[cfg(target_os = "linux")]
     ten_bit_window: Mutex<Option<Result<String, String>>>,
     /// The renderer draws [`P010Picture`]s (Linux).
@@ -793,6 +793,13 @@ impl GpuOutput {
     #[cfg(target_os = "linux")]
     pub fn ten_bit_dmabuf(&self) -> bool {
         self.dmabuf() && self.ten_bit() && self.renderer.ten_bit_dmabuf.load(Ordering::Acquire)
+    }
+
+    /// How HDR video would be shown in this window now. `Err` says what is
+    /// missing.
+    #[cfg(target_os = "linux")]
+    pub fn hdr_shown(&self) -> Result<crate::wayland_colour::HdrShown, String> {
+        crate::wayland_colour::hdr_shown()?.in_window(self.renderer.ten_bit_window().as_ref())
     }
 
     /// The renderer draws 10-bit [`DmabufPicture`]s with separate chroma
