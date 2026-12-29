@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use hestia_discovery::netif;
 use serde::{Deserialize, Serialize};
 
-/// How many addresses a host record keeps; the least recently used go first.
+/// How many addresses a host record keeps (see [`trim`] for which).
 pub const MAX_ADDRESSES: usize = 8;
 
 /// One way to reach a host's GameStream HTTP port.
@@ -109,6 +109,12 @@ impl fmt::Display for HostAddress {
     }
 }
 
+/// Whether `ip` is in a VPN's own range. Its packets go through a tunnel, so
+/// they have to be smaller than the ones on a local network.
+pub fn in_vpn_range(ip: IpAddr) -> bool {
+    ip_kind(ip) == AddressKind::Vpn
+}
+
 fn ip_kind(ip: IpAddr) -> AddressKind {
     match ip {
         IpAddr::V4(v4) => {
@@ -147,6 +153,28 @@ pub fn worth_keeping(ip: IpAddr) -> bool {
     }
 }
 
+/// Keeps `list` within [`MAX_ADDRESSES`]. The addresses a network hands out
+/// go first, the least recently used before the others: they come and go (a
+/// home with IPv6 has new ones all the time) and discovery finds them again.
+/// Nothing brings back a name, a VPN address, a public IPv4 or one with a
+/// label, and those are missed only once away from home.
+fn trim(list: &mut Vec<HostAddress>) {
+    let comes_back = |a: &HostAddress| {
+        a.label.is_none()
+            && a.ip().is_some_and(|ip| match a.kind() {
+                AddressKind::Lan => true,
+                AddressKind::Vpn => false,
+                AddressKind::Other => ip.is_ipv6(),
+            })
+    };
+    while list.len() > MAX_ADDRESSES {
+        // Never the first one: it is in use.
+        let last = list.len() - 1;
+        let index = (1..=last).rev().find(|&i| comes_back(&list[i])).unwrap_or(last);
+        list.remove(index);
+    }
+}
+
 /// Puts `address` first in `list` (the address in use), adding it or
 /// updating its port.
 pub fn promote(list: &mut Vec<HostAddress>, mut address: HostAddress) {
@@ -154,7 +182,7 @@ pub fn promote(list: &mut Vec<HostAddress>, mut address: HostAddress) {
         address.label = address.label.or(list.remove(index).label);
     }
     list.insert(0, address);
-    list.truncate(MAX_ADDRESSES);
+    trim(list);
 }
 
 /// Adds `address` right after the address in use, or updates the port of the
@@ -169,9 +197,10 @@ pub fn remember(list: &mut Vec<HostAddress>, address: HostAddress) -> bool {
         known.http_port = address.http_port;
         return label_changed || port_changed;
     }
+    let name = address.address.clone();
     list.insert(list.len().min(1), address);
-    list.truncate(MAX_ADDRESSES);
-    true
+    trim(list);
+    list.iter().any(|a| a.is(&name))
 }
 
 /// Drops `address` (whatever its port).
@@ -190,7 +219,7 @@ pub fn union(list: &mut Vec<HostAddress>, other: &[HostAddress]) {
             list.push(a.clone());
         }
     }
-    list.truncate(MAX_ADDRESSES);
+    trim(list);
 }
 
 /// One address's answer to a check.
@@ -224,8 +253,8 @@ impl Answer {
 /// verified first, then by [`AddressKind`], then by address family, then in
 /// the record's order. An
 /// answer with another unique id is only taken from the address in use, when
-/// no other address answered as this host: the host was reinstalled and got a
-/// new id, and the user is asked to pair again, as before.
+/// no other address answered as this host: it was reinstalled and got a new id,
+/// or another system or PC is there now.
 pub fn pick(answers: &[Answer]) -> Option<usize> {
     answers
         .iter()
@@ -360,6 +389,44 @@ mod tests {
         assert_eq!(list[1].address, "10.0.0.19");
         union(&mut list, &[a("10.0.1.1")]);
         assert_eq!(list.len(), MAX_ADDRESSES);
+    }
+
+    #[test]
+    fn what_a_network_hands_out_makes_room_first() {
+        let named = HostAddress {
+            label: Some("Office".into()),
+            ..a("192.168.7.5")
+        };
+        let mut list = vec![a("192.168.0.10"), a("pc.example.com"), named];
+        union(&mut list, &[a("100.101.102.103"), a("203.0.113.9")]);
+        // A home whose IPv6 addresses change every day.
+        for i in 0..20 {
+            assert!(remember(&mut list, a(&format!("2001:db8::{i:x}"))));
+        }
+        assert_eq!(
+            names(&list),
+            [
+                "192.168.0.10",
+                "2001:db8::13",
+                "2001:db8::12",
+                "2001:db8::11",
+                "pc.example.com",
+                "192.168.7.5",
+                "100.101.102.103",
+                "203.0.113.9"
+            ]
+        );
+        // The one in use stays, whatever it is.
+        promote(&mut list, a("2001:db8::ff"));
+        assert_eq!(names(&list)[..2], ["2001:db8::ff", "192.168.0.10"]);
+        assert!(list.iter().any(|a| a.is("203.0.113.9")));
+
+        // Nothing but names: a new address finds no room, and says so.
+        let mut full: Vec<_> = (0..8).map(|i| a(&format!("pc{i}.example.com"))).collect();
+        assert!(!remember(&mut full, a("192.168.0.10")));
+        assert_eq!(full.len(), MAX_ADDRESSES);
+        assert!(remember(&mut full, a("pc8.example.com")));
+        assert_eq!(names(&full)[..2], ["pc0.example.com", "pc8.example.com"]);
     }
 
     fn answer(index: usize, kind: AddressKind, verified: bool, same_host: bool) -> Answer {
