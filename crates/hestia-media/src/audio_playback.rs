@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+#[cfg(any(target_os = "android", test))]
+use std::time::{Duration, Instant};
 
 use hestia_stream::{AudioFormat, AudioSink};
 use log::{info, warn};
@@ -32,6 +34,95 @@ pub trait AudioDecoder: Send {
     fn cleanup(&mut self);
     /// Where to count decoder-specific trouble (a busy hardware decoder).
     fn attach_stats(&mut self, _stats: Arc<AudioStats>) {}
+}
+
+/// When to open a lost output again: at once, and while that fails less and
+/// less often.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+pub(crate) struct Reopen {
+    next: Option<Instant>,
+    /// What to wait after the next failure.
+    wait: Duration,
+    opened: Option<Instant>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Reopen {
+    const FIRST_WAIT: Duration = Duration::from_millis(100);
+    const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+    pub(crate) fn opened(&mut self, now: Instant) {
+        self.next = None;
+        self.opened = Some(now);
+    }
+
+    pub(crate) fn lost(&mut self, now: Instant) {
+        // One that is lost right after it opened counts as another failure.
+        let steady = self
+            .opened
+            .is_none_or(|at| now.duration_since(at) >= Self::LONGEST_WAIT);
+        if steady {
+            self.wait = Duration::ZERO;
+        }
+        self.failed(now);
+    }
+
+    /// Returns how long the next try is away.
+    pub(crate) fn failed(&mut self, now: Instant) -> Duration {
+        let wait = self.wait;
+        self.next = Some(now + wait);
+        self.wait = (wait * 2).clamp(Self::FIRST_WAIT, Self::LONGEST_WAIT);
+        wait
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.next.is_some_and(|at| now >= at)
+    }
+}
+
+/// How much sound the device keeps waiting behind the callback, in frames.
+/// Two bursts are enough on most devices. One that runs dry gets a burst more
+/// each time, up to its capacity.
+#[cfg(any(target_os = "android", test))]
+pub(crate) struct DeviceBuffer {
+    burst: i32,
+    capacity: i32,
+    frames: i32,
+    underruns: i32,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl DeviceBuffer {
+    pub(crate) fn new(burst: i32, capacity: i32) -> Self {
+        Self {
+            burst,
+            capacity,
+            frames: (2 * burst).min(capacity),
+            underruns: 0,
+        }
+    }
+
+    pub(crate) fn frames(&self) -> i32 {
+        self.frames
+    }
+
+    /// The device may choose another size than the one it was asked for.
+    pub(crate) fn granted(&mut self, frames: i32) {
+        self.frames = frames;
+    }
+
+    /// The size to ask for when the device has counted `underruns` in all.
+    pub(crate) fn grow(&mut self, underruns: i32) -> Option<i32> {
+        let ran_dry = underruns > self.underruns;
+        self.underruns = underruns;
+        let frames = (self.frames + self.burst).min(self.capacity);
+        (ran_dry && frames > self.frames).then_some(frames)
+    }
 }
 
 /// The audio callback's side of the PCM buffer.
@@ -264,6 +355,50 @@ impl<D: AudioDecoder, O: PcmOutput> Drop for PlaybackSink<D, O> {
 mod tests {
     use super::*;
     use crate::audio_fifo::TARGET_LATENCY_MS;
+
+    #[test]
+    fn a_lost_output_is_opened_again_until_that_works() {
+        let start = Instant::now();
+        let ms = |ms| start + Duration::from_millis(ms);
+        let mut reopen = Reopen::default();
+        reopen.opened(ms(0));
+        assert!(!reopen.pending());
+        // It played for a minute: at once.
+        reopen.lost(ms(60_000));
+        assert!(reopen.due(ms(60_000)));
+        let waits: Vec<_> = (0..8).map(|_| reopen.failed(ms(60_000)).as_millis()).collect();
+        assert_eq!(waits, [100, 200, 400, 800, 1600, 3200, 5000, 5000]);
+        assert!(!reopen.due(ms(64_999)));
+        assert!(reopen.due(ms(65_000)));
+        reopen.opened(ms(65_000));
+        assert!(!reopen.pending());
+        // Lost right away: that is no reason to hurry.
+        reopen.lost(ms(65_010));
+        assert!(!reopen.due(ms(65_020)));
+        assert!(reopen.due(ms(70_010)));
+        reopen.opened(ms(70_010));
+        reopen.lost(ms(80_000));
+        assert!(reopen.due(ms(80_000)));
+    }
+
+    #[test]
+    fn the_device_buffer_starts_small_and_grows_only_when_it_runs_dry() {
+        let mut buffer = DeviceBuffer::new(96, 400);
+        assert_eq!(buffer.frames(), 192);
+        assert_eq!(buffer.grow(0), None);
+        // Several at once are one reason to grow, and an old one is none.
+        assert_eq!(buffer.grow(3), Some(288));
+        buffer.granted(288);
+        assert_eq!(buffer.grow(3), None);
+        // The device rounded up: the next step starts from there.
+        assert_eq!(buffer.grow(4), Some(384));
+        buffer.granted(390);
+        assert_eq!(buffer.grow(5), Some(400));
+        buffer.granted(400);
+        assert_eq!(buffer.grow(6), None);
+
+        assert_eq!(DeviceBuffer::new(240, 240).frames(), 240);
+    }
 
     #[test]
     fn local_sounds_start_immediately_and_overlap_without_queuing_silence() {
