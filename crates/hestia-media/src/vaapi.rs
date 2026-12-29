@@ -3,8 +3,8 @@
 //! Bitstream parsing and reference handling come from cros-codecs (ChromeOS'
 //! stateless decoders, vendored in `third_party/cros-codecs` with a
 //! low-delay mode); the GPU decodes through libva. H.264, HEVC and AV1,
-//! 8-bit 4:2:0; HEVC Main10 and AV1 10-bit 4:2:0 when asked for (not offered
-//! to hosts yet: see [`VaapiDecoder::formats`]).
+//! 8-bit 4:2:0; HEVC Main10 and AV1 10-bit 4:2:0 when the window can show it
+//! (see [`VaapiDecoder::formats`]).
 //!
 //! **Memory.** The driver allocates NV12 surfaces (P010 for 10-bit streams)
 //! for the stream's coded size, and each one is exported once as a DMA-BUF. cros-codecs decodes
@@ -1434,6 +1434,15 @@ impl VaapiDecoder {
         false
     }
 
+    fn close_session(&mut self) {
+        if let Some(session) = self.session.take()
+            && session.thread != std::thread::current().id()
+        {
+            // Its `Rc`s must not be touched here; leaking it is the safe choice.
+            std::mem::forget(session);
+        }
+    }
+
     fn fail(&mut self, why: String) {
         warn!("VA-API decoder stopped: {why}");
         self.failed = Some(why);
@@ -1485,8 +1494,8 @@ impl VaapiDecoder {
         self.session.as_mut()
     }
 
-    /// Whether pictures leave by a copy rather than as DMA-BUFs. 10-bit
-    /// pictures always do: the renderer imports NV12 only.
+    /// Whether pictures leave by a copy rather than as DMA-BUFs: where the
+    /// renderer doesn't import NV12, or P010 for 10-bit pictures.
     fn copies(&self) -> bool {
         let ten_bit = self.format.is_some_and(|f| f.ten_bit);
         self.copy_only.is_some()
@@ -1632,12 +1641,7 @@ impl VaapiDecoder {
 
 impl Drop for VaapiDecoder {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take()
-            && session.thread != std::thread::current().id()
-        {
-            // Its `Rc`s must not be touched here; leaking it is the safe choice.
-            std::mem::forget(session);
-        }
+        self.close_session();
     }
 }
 
@@ -1687,6 +1691,8 @@ impl FrameDecoder for VaapiDecoder {
         }))
         .map_err(|p| format!("VA-API setup: {}", panic_message(p.as_ref())))??;
         info!("VA-API: {format:?} {width}x{height}@{fps} on {}", self.node.display());
+        self.close_session();
+        self.failed = None;
         self.format = Some(format);
         self.transfer = TRANSFER_UNSPECIFIED;
         Ok(())

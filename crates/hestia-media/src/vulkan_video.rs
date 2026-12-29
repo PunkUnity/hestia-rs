@@ -64,6 +64,11 @@ pub fn ten_bit_offer() -> Option<String> {
     TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Before a launch, which may not probe Vulkan Video at all.
+pub fn forget_ten_bit_offer() {
+    *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 /// Opens FFmpeg's Vulkan device on the renderer's GPU and offers the codecs
 /// it decodes. `None` (with the reason logged) when there is no renderer to
 /// take DMA-BUFs, no Vulkan driver, or no Vulkan Video decode.

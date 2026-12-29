@@ -612,6 +612,25 @@ impl App {
 // ----------------------------------------------------------------------
 
 #[test]
+fn a_stream_that_starts_in_software_says_so() {
+    for hardware in [true, false] {
+        let app = App::open();
+        let core = app.controller.core().unwrap();
+        let mut settings = core.settings();
+        settings.hardware_decoding = hardware;
+        core.set_settings(settings).unwrap();
+        app.controller.launch(APP);
+        app.wait("the stream", |shown| shown.screen == Screen::Stream);
+        app.settle();
+        // A machine with a hardware decoder has nothing to say.
+        let decode = app.controller.active_stream().as_ref().unwrap().decode.clone();
+        let software = decode.decoder.lock().unwrap().contains("software");
+        let said = (app.shown().toasts.iter()).any(|t| t.contains("Decoding in software."));
+        assert_eq!(said, hardware && software);
+    }
+}
+
+#[test]
 fn a_dropped_stream_resumes_once() {
     let app = App::streaming();
     app.shown().fullscreen = true;
