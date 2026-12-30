@@ -25,6 +25,11 @@ const EXPIRY_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 /// Extra time to hand off each byte of a picture, so a large keyframe can
 /// finish on any link that carries about 3 Mbps of video.
 const VIDEO_TIME_PER_BYTE: Duration = Duration::from_nanos(2_600);
+/// 800 Mbps, the pace of GameStream video. On a fast link Quinn's window allows
+/// bursts that overflow the queue in front of a gigabit port.
+const VIDEO_PACE_PER_BYTE: Duration = Duration::from_nanos(10);
+/// The resolution of Tokio's timers.
+const TIMER_STEP: Duration = Duration::from_millis(1);
 /// Holds the pictures encoded while a large keyframe is sent. They depend on
 /// it, so losing one would cost another keyframe.
 const VIDEO_QUEUE_CAPACITY: usize = 128;
@@ -369,6 +374,7 @@ impl EncodedSender {
             let mut next_sequence = None;
             let mut lost = false;
             let mut catch_up = Duration::ZERO;
+            let mut pace = VideoPace(Instant::now());
             while let Some(packet) = self.video.recv().await {
                 let start = Instant::now();
                 let queued_at = packet.queued_at;
@@ -391,6 +397,7 @@ impl EncodedSender {
                 let deadline = video_max_age.map(|age| from + age + allowance);
                 let allowed = &allowed;
                 let counters = &self.counters.video;
+                let pace = &mut pace;
                 let submit = async move {
                     let fragments = frame_packets(
                         packet.sequence,
@@ -405,6 +412,10 @@ impl EncodedSender {
                             }
                             return crate::Result::Ok(false);
                         }
+                        if let Some(at) = pace.wait_until(Instant::now()) {
+                            tokio::time::sleep_until(at.into()).await;
+                        }
+                        pace.sent(fragment.len(), Instant::now());
                         send_checked_datagram(session, fragment, allowed, counters).await?;
                     }
                     Ok(true)
@@ -469,6 +480,20 @@ impl EncodedSender {
             result = async { tokio::try_join!(biased; opus, video).map(|_| ()) } => result,
             error = session.closed() => Err(web_transport::Error::from(error).into()),
         }
+    }
+}
+
+/// When the fragments sent so far have left at the video pace.
+struct VideoPace(Instant);
+
+impl VideoPace {
+    /// Let one timer step leave at once. More can overflow a small switch queue.
+    fn wait_until(&self, now: Instant) -> Option<Instant> {
+        (self.0 > now + TIMER_STEP).then(|| self.0 - TIMER_STEP)
+    }
+
+    fn sent(&mut self, bytes: usize, now: Instant) {
+        self.0 = self.0.max(now) + VIDEO_PACE_PER_BYTE * bytes as u32;
     }
 }
 
@@ -784,6 +809,28 @@ mod tests {
         for number in 0..20 {
             assert_eq!(source.try_opus(number, 5_000 * u64::from(number), [1]), Ok(()));
         }
+    }
+
+    #[test]
+    fn a_large_picture_leaves_at_the_video_pace() {
+        let start = Instant::now();
+        let mut pace = VideoPace(start);
+        let mut now = start;
+        for _ in 0..1_000 {
+            if let Some(at) = pace.wait_until(now) {
+                // Timers can be late by one step.
+                now = at + TIMER_STEP;
+            }
+            pace.sent(1_000, now);
+            // 100 KB take a millisecond.
+            assert!(pace.0 <= now + TIMER_STEP + Duration::from_micros(10));
+        }
+        assert_eq!(pace.0, start + Duration::from_millis(10));
+
+        // An idle sender does not save up a larger burst.
+        now += Duration::from_secs(1);
+        pace.sent(1_000, now);
+        assert_eq!(pace.0, now + Duration::from_micros(10));
     }
 
     #[test]
