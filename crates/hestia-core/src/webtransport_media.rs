@@ -8,7 +8,7 @@ use hestia_webtransport::media::{
     AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VIDEO_REPAIR_DATAGRAM, VideoFrameAssembler,
     parse_opus_datagram,
 };
-use hestia_webtransport::native::{KeyframeRequests, connect_paired};
+use hestia_webtransport::native::{KeyframeRequests, NetworkPath, connect_paired_with_path};
 use hestia_webtransport::{MediaTicket, attach_media_with_video_repair};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -65,6 +65,7 @@ pub struct WebTransportCounters {
     pub lost: u64,
     /// Lost video fragments that were rebuilt.
     pub repaired: u64,
+    pub keyframe_requests: u64,
     /// When the first picture went to the decoder.
     pub first_picture: Option<Instant>,
 }
@@ -113,6 +114,7 @@ struct RoutedVideo {
     mirror_lost: u64,
     first_mirror: Option<Instant>,
     repaired_fragments: u64,
+    keyframe_requests: u64,
     game_frames: u32,
     /// GameStream pictures played before the first WebTransport one.
     start_frames: u32,
@@ -137,6 +139,7 @@ impl RoutedVideo {
                 bytes: self.mirror_bytes,
                 lost: self.mirror_lost,
                 repaired: self.repaired_fragments,
+                keyframe_requests: self.keyframe_requests,
                 first_picture: self.first_mirror,
             },
         }
@@ -382,6 +385,7 @@ impl MirrorPlayback {
             mirror_lost: 0,
             first_mirror: None,
             repaired_fragments: 0,
+            keyframe_requests: 0,
             game_frames: 0,
             start_frames: 0,
             first_submit: None,
@@ -577,6 +581,40 @@ impl Drop for MirrorPlayback {
     }
 }
 
+/// Logs the connection's path when the stream leaves it, however that happens.
+struct PathLog(NetworkPath);
+
+impl Drop for PathLog {
+    fn drop(&mut self) {
+        log::info!("WebTransport path at the end: {}", self.0);
+    }
+}
+
+/// The pictures taken from the assembler, to tell how many are missing.
+#[derive(Default)]
+struct Taken {
+    first: Option<u64>,
+    count: u64,
+}
+
+impl Taken {
+    fn add(&mut self, picture: u32) {
+        self.first.get_or_insert(picture.into());
+        self.count += 1;
+    }
+
+    /// Also counts while nothing plays because a keyframe is missing.
+    fn lost(&self, assembler: &VideoFrameAssembler) -> u64 {
+        self.first
+            .map_or(0, |first| assembler.next_picture() - first - self.count)
+    }
+}
+
+/// The transport's timestamp on the 90 kHz clock of [`EncodedFrame::host_time`].
+fn host_time(timestamp_us: u64) -> u32 {
+    (timestamp_us * 9 / 100) as u32
+}
+
 async fn receive(
     client: NvHttpClient,
     offer: WebTransportMediaOffer,
@@ -585,12 +623,13 @@ async fn receive(
     audio: Option<&SharedAudio>,
 ) -> WorkerResult<()> {
     // Connect alongside RTSP. Claim the encoder only when the negotiated sink is ready.
-    let connected = timeout(ATTACH_TIMEOUT, connect_paired(&client, offer.endpoint)).await;
+    let connected = timeout(ATTACH_TIMEOUT, connect_paired_with_path(&client, offer.endpoint)).await;
     if connected.is_err() {
         let port = offer.endpoint.port();
         lock(video).reason.get_or_insert(GameStreamReason::NoAnswer { port });
     }
-    let session = connected??;
+    let (session, path) = connected??;
+    let _path_log = PathLog(path);
     let format = sink_ready.await?;
     if !can_mirror(format) {
         session.close(0, "unsupported video format");
@@ -614,13 +653,14 @@ async fn receive(
     let mut keyframes = KeyframeRequests::after_attach();
     let mut decoder_needs_keyframe = false;
     let mut reported_repairs = 0;
-    let (mut bytes, mut lost, mut last_picture) = (0, 0, None::<u32>);
+    let (mut bytes, mut requests, mut taken) = (0, 0, Taken::default());
     let attached = Instant::now();
     loop {
         let (closed, game_video, started) = {
             let mut video = lock(video);
             video.mirror_bytes = bytes;
-            video.mirror_lost = lost;
+            video.mirror_lost = taken.lost(&assembler);
+            video.keyframe_requests = requests;
             (
                 video.closed,
                 video.route == VideoRoute::GameStream,
@@ -647,6 +687,7 @@ async fn receive(
             _ = tokio::time::sleep(ROUTE_CHECK_INTERVAL) => {}
             sent = keyframes.advance(&session) => {
                 if sent {
+                    requests += 1;
                     decoder_needs_keyframe = false;
                 }
             }
@@ -682,9 +723,7 @@ async fn receive(
                 }
                 let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, format.codec);
                 while let Some(picture) = assembler.take_next_recovering(keyframe) {
-                    if let Some(last) = last_picture.replace(picture.number) {
-                        lost += u64::from(picture.number.wrapping_sub(last).wrapping_sub(1));
-                    }
+                    taken.add(picture.number);
                     let is_keyframe = keyframe(&picture.bytes);
                     if is_keyframe {
                         decoder_needs_keyframe = false;
@@ -697,7 +736,7 @@ async fn receive(
                         idr_requested_at: None,
                         loss_detected_at: None,
                         host_latency: None,
-                        host_time: None,
+                        host_time: Some(host_time(picture.timestamp_us)),
                     };
                     // This path spaces its requests evenly, whatever the cause.
                     if let SubmitResult::NeedKeyframe(_) = lock(video).submit(Route::WebTransport, frame) {
@@ -803,6 +842,7 @@ mod tests {
                 mirror_lost: 0,
                 first_mirror: None,
                 repaired_fragments: 0,
+                keyframe_requests: 0,
                 game_frames: 0,
                 start_frames: 0,
                 first_submit: None,
@@ -898,6 +938,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pictures_count_as_lost_while_a_keyframe_is_awaited() {
+        let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
+        let mut taken = Taken::default();
+        let mut arrive = |number: u32, picture: &[u8]| {
+            for packet in hestia_webtransport::media::frame_datagrams(number, 0, picture).unwrap() {
+                assembler.insert_recovering(&packet).unwrap();
+            }
+            while let Some(picture) = assembler.take_next_recovering(|bytes| bytes[0] == 5) {
+                taken.add(picture.number);
+            }
+            taken.lost(&assembler)
+        };
+        // What was sent before the first keyframe isn't lost.
+        assert_eq!(arrive(7, &[1]), 0);
+        assert_eq!(arrive(9, &[5]), 0);
+        assert_eq!(arrive(10, &[1]), 0);
+        // Picture 11 never comes. The next ones can't be shown without it, and
+        // the window still holds the last four.
+        assert_eq!(arrive(12, &[1]), 0);
+        assert_eq!(arrive(20, &[1]), 6);
+        assert_eq!(arrive(30, &[1]), 16);
+        assert_eq!(arrive(31, &[5]), 20);
+        assert_eq!(arrive(32, &[1]), 20);
+    }
+
+    #[test]
+    fn the_host_time_wraps_with_the_90_khz_clock() {
+        assert_eq!(host_time(1_000_000), 90_000);
+        let wrap = (1_u64 << 32) * 100 / 9 + 1;
+        assert_eq!(host_time(wrap), 0);
+    }
+
     #[tokio::test]
     async fn a_picture_missing_one_packet_is_repaired() {
         let host = ClientIdentity::generate().unwrap();
@@ -956,6 +1029,7 @@ mod tests {
     #[derive(Default)]
     struct Played {
         pictures: Vec<(u32, Instant)>,
+        host_times: Vec<Option<u32>>,
         opus: Vec<(u32, Instant)>,
         decoder_resets: u32,
     }
@@ -972,7 +1046,9 @@ mod tests {
             Ok(())
         }
         fn submit(&mut self, frame: EncodedFrame) -> SubmitResult {
-            lock(&self.0).pictures.push((number(&frame.data), Instant::now()));
+            let mut played = lock(&self.0);
+            played.pictures.push((number(&frame.data), Instant::now()));
+            played.host_times.push(frame.host_time);
             SubmitResult::Ok
         }
     }
@@ -1231,6 +1307,13 @@ mod tests {
     async fn hevc_moves_to_webtransport() {
         let start = start_stream(eight_bit(VideoCodec::Hevc), OPEN, 0, Duration::ZERO).await;
         assert_prompt_and_continuous(&start, 0);
+        // The host's clock reaches the decoder: pictures every 15 or 20 ms.
+        let times: Vec<u32> = start.played.host_times.iter().copied().flatten().collect();
+        assert_eq!(times.len() as u32, start.mirrored.0);
+        assert!(
+            times.windows(2).all(|t| [1350, 1800].contains(&(t[1] - t[0]))),
+            "{times:?}"
+        );
         assert!(start.mirrored.0 > 30 && start.mirrored.1 > 100, "{:?}", start.mirrored);
     }
 

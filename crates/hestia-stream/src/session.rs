@@ -18,7 +18,7 @@ use crate::rtsp::{self, HandshakeConfig, Negotiated};
 use crate::sdp;
 use crate::sink::{AudioSink, HdrMetadataSource, VideoSink};
 use crate::video::{RoundTrip, VideoConfig, VideoCounters, VideoFeedback, VideoReceiver};
-use crate::{SessionListener, StreamConfig, StreamError, StreamEvent, StreamStage, StreamStats};
+use crate::{APP_CLOSED, SessionListener, StreamConfig, StreamError, StreamEvent, StreamStage, StreamStats};
 
 enum SessionFeedback {
     Control(ControlEvent),
@@ -313,7 +313,7 @@ impl StreamSession {
                                 let graceful = code == TERMINATION_GRACEFUL || code == 0;
                                 info!("host ended the stream (code {code:#x})");
                                 let reason = if graceful {
-                                    "the app was closed on the host".into()
+                                    APP_CLOSED.into()
                                 } else {
                                     format!("the host ended the stream (error {code:#010x})")
                                 };

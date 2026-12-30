@@ -122,7 +122,8 @@ pub struct EncodedFrame {
     /// Host-side capture→send latency, when the host reports it.
     pub host_latency: Option<Duration>,
     /// The host's time for this picture: the RTP timestamp, on a 90 kHz clock
-    /// that wraps. `None` when the host repeated the picture before it.
+    /// that wraps. `None` when the host repeated the picture before it, which
+    /// only GameStream tells.
     pub host_time: Option<u32>,
 }
 

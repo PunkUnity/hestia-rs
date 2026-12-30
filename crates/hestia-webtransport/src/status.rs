@@ -47,7 +47,7 @@ pub fn check_paired_status(client: NvHttpClient, endpoint: Option<SocketAddr>) -
             async {
                 tokio::time::timeout(WEBTRANSPORT_BUDGET, async {
                     let (transport, url) = connection?;
-                    let session = transport.connect(url).await?;
+                    let session = web_transport::Session::from(transport.connect(url).await?);
                     let result = crate::probe(&session).await;
                     session.close(0, "status probe complete");
                     if !result? {

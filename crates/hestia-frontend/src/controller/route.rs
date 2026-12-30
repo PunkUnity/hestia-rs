@@ -9,7 +9,9 @@ use hestia_core::report::StreamReport;
 use hestia_core::settings::AudioLayout;
 use hestia_core::stream::media_route::Route;
 use hestia_core::stream::{AudioSink, StreamStats, VideoCodec, VideoFormat, VideoSink};
-use hestia_core::webtransport_media::{GameStreamReason, MirrorPlayback, RouteMonitor, RouteStatus};
+use hestia_core::webtransport_media::{
+    GameStreamReason, MirrorPlayback, RouteMonitor, RouteStatus, WebTransportCounters,
+};
 use hestia_core::{HestiaClient, LaunchedSession, StreamSettings, StreamingProtocol};
 use log::info;
 
@@ -83,13 +85,15 @@ struct Counted {
 
 impl StreamRoute {
     /// The sinks for the stream, with WebTransport in front of them when the
-    /// host offered it. `kept` is [`request`]'s reason not to ask.
+    /// host offered it. `kept` is [`request`]'s reason not to ask, and
+    /// `first_picture` runs at the first one from either route.
     pub fn start(
         core: &HestiaClient,
         launched: &LaunchedSession,
         kept: Option<&'static str>,
         video: Box<dyn VideoSink>,
         audio: Box<dyn AudioSink>,
+        first_picture: impl FnOnce() + Send + 'static,
     ) -> Routed {
         let game_stream = |video, audio, route| Routed {
             video,
@@ -116,7 +120,7 @@ impl StreamRoute {
             }
         };
         let client = core.nvhttp(&launched.host);
-        let (video, audio, playback) = MirrorPlayback::start(client, offer, video, audio, true, || {});
+        let (video, audio, playback) = MirrorPlayback::start(client, offer, video, audio, true, first_picture);
         let route = route(None, Some(playback.monitor()));
         Routed {
             video,
@@ -169,7 +173,13 @@ impl StreamRoute {
             info!("{line}");
         }
         let counters = status.webtransport;
+        report.field(
+            SECTION,
+            "WebTransport video received",
+            format!("{:.1} MB", counters.bytes as f64 / 1e6),
+        );
         report.field(SECTION, "WebTransport pictures lost", counters.lost);
+        report.field(SECTION, "WebTransport keyframe requests", counters.keyframe_requests);
         if let Some(first) = counters.first_picture {
             report.field(
                 SECTION,
@@ -180,7 +190,8 @@ impl StreamRoute {
                 ),
             );
             report.field(SECTION, "transport totals in this report", "the GameStream copy only");
-            report.leave_out_frame_totals();
+            let shown = self.last.lock().unwrap_or_else(|p| p.into_inner()).at_the_end(status);
+            report.frame_totals(shown.frames, shown.dropped_waiting_idr, shown.lost_frames);
         }
     }
 }
@@ -189,10 +200,14 @@ impl Counted {
     /// Adds what the playing route did since the last time. Both send the same
     /// stream, so what the other one received or lost was not on screen.
     fn count(&mut self, game: StreamStats, now: RouteStatus) -> StreamStats {
-        let Some((game_before, before)) = self.before.replace((game, now)) else {
-            self.shown = game;
-            return game;
-        };
+        let (game_before, before) = self.before.replace((game, now)).unwrap_or((
+            StreamStats::default(),
+            RouteStatus {
+                gamestream_pictures: 0,
+                webtransport: WebTransportCounters::default(),
+                ..now
+            },
+        ));
         let since = |field: fn(&StreamStats) -> u64| field(&game).saturating_sub(field(&game_before));
         let (web, web_before) = (now.webtransport, before.webtransport);
         let web_pictures = web.pictures.wrapping_sub(web_before.pictures);
@@ -204,6 +219,7 @@ impl Counted {
                 shown.lost_frames += since(|s| s.lost_frames);
                 shown.recovered_packets += since(|s| s.recovered_packets);
                 shown.dropped_waiting_idr += since(|s| s.dropped_waiting_idr);
+                shown.idr_requests += since(|s| s.idr_requests);
             }
             // A second with pictures from both counts each once.
             playing => {
@@ -213,10 +229,12 @@ impl Counted {
                     shown.bytes += web.bytes.saturating_sub(web_before.bytes);
                     shown.lost_frames += web.lost.saturating_sub(web_before.lost);
                     shown.recovered_packets += web.repaired.saturating_sub(web_before.repaired);
+                    shown.idr_requests += web.keyframe_requests.saturating_sub(web_before.keyframe_requests);
                 } else {
                     shown.bytes += since(|s| s.bytes);
                     shown.lost_frames += since(|s| s.lost_frames);
                     shown.recovered_packets += since(|s| s.recovered_packets);
+                    shown.idr_requests += since(|s| s.idr_requests);
                 }
             }
         }
@@ -227,14 +245,28 @@ impl Counted {
             lost_frames: shown.lost_frames,
             recovered_packets: shown.recovered_packets,
             dropped_waiting_idr: shown.dropped_waiting_idr,
+            idr_requests: shown.idr_requests,
             ..game
         }
+    }
+
+    /// Adds the pictures since the last second. GameStream's transport totals
+    /// aren't at hand any more, only what it gave the decoder.
+    fn at_the_end(&mut self, now: RouteStatus) -> StreamStats {
+        let (game, before) = self.before.map_or((StreamStats::default(), 0), |(game, before)| {
+            (game, before.gamestream_pictures)
+        });
+        let web_before = self.before.map_or(0, |(_, before)| before.webtransport.pictures);
+        let mut shown = self.count(game, now);
+        if now.playing == Route::GameStream && now.webtransport.pictures == web_before {
+            shown.frames += u64::from(now.gamestream_pictures.wrapping_sub(before));
+        }
+        shown
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use hestia_core::webtransport_media::WebTransportCounters;
     use hestia_core::{CodecPreference, VideoRange};
 
     use super::*;
@@ -336,5 +368,37 @@ mod tests {
         // Back on GameStream.
         assert_eq!(tick(GameStream, [240, 2400, 51], 180, [160, 2600, 7]), [340, 3500, 3]);
         assert_eq!(tick(GameStream, [300, 3000, 53], 240, [160, 2600, 9]), [400, 4100, 5]);
+    }
+
+    #[test]
+    fn webtransport_counts_from_the_first_second_to_the_last_picture() {
+        let status = |playing, gamestream_pictures, pictures, lost, keyframe_requests| RouteStatus {
+            playing,
+            reason: None,
+            gamestream_pictures,
+            webtransport: WebTransportCounters {
+                pictures,
+                lost,
+                keyframe_requests,
+                ..Default::default()
+            },
+        };
+        // GameStream's copy stops at the takeover, but had losses of its own.
+        let game = StreamStats {
+            frames: 1,
+            lost_frames: 30,
+            idr_requests: 9,
+            ..Default::default()
+        };
+        let mut counted = Counted::default();
+        let shown = counted.count(game, status(Route::WebTransport, 1, 50, 2, 1));
+        assert_eq!((shown.frames, shown.lost_frames, shown.idr_requests), (51, 2, 1));
+        let shown = counted.at_the_end(status(Route::WebTransport, 1, 80, 3, 1));
+        assert_eq!((shown.frames, shown.lost_frames), (81, 3));
+
+        let mut counted = Counted::default();
+        counted.count(game, status(Route::GameStream, 1, 0, 0, 0));
+        let shown = counted.at_the_end(status(Route::GameStream, 25, 0, 0, 0));
+        assert_eq!((shown.frames, shown.lost_frames), (25, 30));
     }
 }

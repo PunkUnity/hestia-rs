@@ -232,6 +232,8 @@ struct HostState {
     modes: Vec<String>,
     /// The next HTTPS connections closed without an answer.
     https_down: u32,
+    /// The device was removed: HTTPS refuses its certificate.
+    unpaired: bool,
     /// HTTPS connections are taken and never answered.
     silent: bool,
     /// Codes for the next `/resume` requests, before one succeeds.
@@ -275,6 +277,8 @@ struct Mirror {
     port: UdpSocket,
     ticket: String,
     blocked: Arc<AtomicBool>,
+    /// Every how many packets from the host one is lost. 0 is never.
+    loses_every: Arc<AtomicU32>,
     /// Ends its threads.
     stop: Arc<AtomicBool>,
 }
@@ -292,6 +296,7 @@ impl Mirror {
             port,
             ticket: "00".repeat(16),
             blocked: Arc::default(),
+            loses_every: Arc::default(),
             stop: Arc::default(),
         };
         if works {
@@ -353,6 +358,7 @@ impl Mirror {
         for to_host in [true, false] {
             let (outer, inner) = (self.port.try_clone().unwrap(), inner.try_clone().unwrap());
             let (client, blocked, stop) = (client.clone(), self.blocked.clone(), self.stop.clone());
+            let (loses_every, mut packets) = (self.loses_every.clone(), 0_u32);
             let from = if to_host { &outer } else { &inner };
             from.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
             std::thread::spawn(move || {
@@ -367,7 +373,10 @@ impl Mirror {
                         inner.recv(&mut packet)
                     };
                     let Ok(n) = received else { continue };
-                    if blocked.load(Ordering::Relaxed) {
+                    packets += 1;
+                    let every = loses_every.load(Ordering::Relaxed);
+                    let lost = !to_host && every != 0 && packets % every == 0;
+                    if lost || blocked.load(Ordering::Relaxed) {
                         continue;
                     }
                     let _ = match *client.lock().unwrap() {
@@ -603,6 +612,9 @@ fn tools_answer(target: &str) -> &'static str {
 
 fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: &str) -> String {
     let verb = target.trim_start_matches('/').split('?').next().unwrap();
+    if state.unpaired {
+        return "<root status_code=\"401\" status_message=\"The client is not authorized.\"/>".into();
+    }
     if verb == "serverinfo" {
         return server_info(state, https, true);
     }
@@ -959,20 +971,45 @@ fn a_stream_on_webtransport_goes_on_when_that_is_blocked() {
 
     app.controller.stream_disconnect();
     app.wait("report", |shown| shown.screen == Screen::Report);
-    assert!(player.status().is_none(), "the player is gone with the stream");
+    app.until("the player's end", || player.status().is_none());
     let report = &app.reports()[0];
     for text in [
         "media route: WebTransport",
         "media route: GameStream (WebTransport stopped)",
         "WebTransport pictures submitted",
         "at the end",
+        "WebTransport video received",
+        "Frames: host sent",
     ] {
         assert!(report.contains(text), "no {text:?} in {report}");
     }
-    assert!(
-        !report.contains("Frames: host sent"),
-        "those are the GameStream copy's totals"
-    );
+}
+
+#[test]
+fn the_statistics_are_right_without_the_gamestream_copy() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Works);
+    app.host.state().stalls = true;
+    app.controller.launch(APP);
+    app.wait_stats("  ·  WebTransport  ·  ");
+    std::thread::sleep(Duration::from_secs(4));
+    let stats = app.shown().stats.clone();
+    let (rate, lost) = app.rate_and_losses();
+    assert!(rate > 20 && lost == 0, "{stats}");
+    assert!(!stats.contains(" 0.0 Mbps") && !stats.contains('⚠'), "{stats}");
+
+    // Losses on the route that plays are the network's.
+    let loses_every = app.host.state().mirror.as_ref().unwrap().loses_every.clone();
+    loses_every.store(20, Ordering::Relaxed);
+    app.wait_stats("⚠ The network is dropping frames");
+    assert!(app.shown().stats.contains("  ·  WebTransport  ·  "));
+
+    app.controller.stream_disconnect();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    let report = &app.reports()[0];
+    let frames = report.lines().find_map(|l| l.trim().strip_prefix("Frames: host sent "));
+    let sent = frames.and_then(|l| l.split(' ').next()?.parse::<u32>().ok());
+    // GameStream brought six.
+    assert!(sent.is_some_and(|sent| sent > 100), "{report}");
 }
 
 #[test]
@@ -1360,6 +1397,16 @@ fn an_ended_stream_is_not_resumed() {
     app.settle();
     assert_eq!(app.host.requests(), ["launch"]);
     assert!(app.reports()[0].contains("ended: the app was closed on the host"));
+    drop(app);
+
+    // The host says the same when it removed this device.
+    let app = App::open();
+    app.host.state().ends = true;
+    app.controller.launch(APP);
+    app.wait("the stream", |shown| shown.screen == Screen::Stream);
+    app.host.state().unpaired = true;
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    assert!(app.reports()[0].contains("ended: the host no longer accepts this device's pairing"));
 }
 
 #[test]

@@ -1655,6 +1655,18 @@ impl HestiaClient {
         Ok(())
     }
 
+    /// Whether the host refuses our certificate now. A host that doesn't
+    /// answer within a second or two says nothing about it.
+    pub fn pairing_refused(&self, id: &str) -> bool {
+        let Ok(record) = self.host(id) else { return false };
+        let mut client = self.nvhttp(&record);
+        client.set_timeout(Duration::from_secs(1));
+        record.is_paired()
+            && client
+                .server_info()
+                .is_ok_and(|info| !info.paired && info.secure_error.is_none())
+    }
+
     // ------------------------------------------------------------------
     // Pairing
     // ------------------------------------------------------------------

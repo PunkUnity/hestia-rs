@@ -158,6 +158,9 @@ pub struct StreamStats {
     pub target_kbps: Option<u32>,
 }
 
+/// The reason in [`StreamEvent::Terminated`] when the host ends a stream normally.
+pub const APP_CLOSED: &str = "the app was closed on the host";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     StageStarting(StreamStage),

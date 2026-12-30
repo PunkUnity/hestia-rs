@@ -179,6 +179,7 @@ pub struct StreamReport {
     first_frame: Option<Duration>,
     video: Option<VideoTransportStats>,
     requested_fps: Option<u32>,
+    frame_totals: Option<(u64, u64, u64)>,
     outcome: Option<(Duration, String)>,
     decoder_totals: Option<(u64, u64, u64)>,
 }
@@ -296,6 +297,7 @@ impl StreamReport {
             first_frame: None,
             video: None,
             requested_fps: None,
+            frame_totals: None,
             outcome: None,
             decoder_totals: None,
         }
@@ -310,10 +312,10 @@ impl StreamReport {
         self.requested_fps = Some(fps);
     }
 
-    /// The transport totals aren't those of the pictures shown: another route
-    /// brought some of them.
-    pub fn leave_out_frame_totals(&mut self) {
-        self.requested_fps = None;
+    /// The totals of the pictures shown, for the summary. The transport totals
+    /// aren't those when another route brought some of them.
+    pub fn frame_totals(&mut self, frames: u64, dropped_waiting_idr: u64, lost_frames: u64) {
+        self.frame_totals = Some((frames, dropped_waiting_idr, lost_frames));
     }
 
     pub fn decoder_totals(&mut self, decoded: u64, time_us: u64, dropped: u64) {
@@ -515,17 +517,18 @@ impl StreamReport {
 
     /// Where frames went missing: at the host, on the network or in the client.
     fn frames_line(&self) -> Option<String> {
-        let (video, fps, first) = (self.video?, self.requested_fps?, self.first_frame?);
+        let (fps, first) = (self.requested_fps?, self.first_frame?);
+        let transport = || self.video.map(|v| (v.frames, v.dropped_waiting_idr, v.lost_frames));
+        let (frames, skipped, lost) = self.frame_totals.or_else(transport)?;
         let asked = self.duration().saturating_sub(first).as_secs_f64() * f64::from(fps);
-        let sent = video.frames + video.dropped_waiting_idr + video.lost_frames;
+        let sent = frames + skipped + lost;
         let still = if (sent as f64) < asked * 0.95 {
             " (a still picture needs fewer)"
         } else {
             ""
         };
         let mut line = format!(
-            "Frames: host sent {sent} of about {asked:.0} asked for at {fps} fps{still}, network lost {}, client skipped {} waiting for a keyframe",
-            video.lost_frames, video.dropped_waiting_idr
+            "Frames: host sent {sent} of about {asked:.0} asked for at {fps} fps{still}, network lost {lost}, client skipped {skipped} waiting for a keyframe"
         );
         let sampled = self.samples.last().and_then(|(_, s)| s.dropped);
         if let Some(discarded) = sampled.max(self.decoder_totals.map(|(_, _, dropped)| dropped)) {
@@ -949,6 +952,13 @@ mod tests {
         r.video_transport(&VideoTransportStats::from(&video));
         assert!(r.summary_lines().iter().any(|l| {
             l.starts_with("Frames: host sent 17703 of about 17760 asked for at 60 fps, network lost 700, client")
+        }));
+        // Another route brought the pictures.
+        r.frame_totals(17_500, 1, 20);
+        assert!(r.summary_lines().iter().any(|l| {
+            l.starts_with(
+                "Frames: host sent 17521 of about 17760 asked for at 60 fps, network lost 20, client skipped 1 ",
+            )
         }));
     }
 

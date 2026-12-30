@@ -49,6 +49,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type PairingCheck = dyn Fn(&[u8], Option<SocketAddr>) -> bool + Send + Sync;
 
 pub fn paired_client(local: SocketAddr, identity: &ClientIdentity, host_pin: &[u8]) -> Result<Client> {
+    Ok(quinn_client(local, identity, host_pin)?.into())
+}
+
+fn quinn_client(local: SocketAddr, identity: &ClientIdentity, host_pin: &[u8]) -> Result<transport::Client> {
     let mut tls = (*hestia_nvhttp::tls::client_config(identity, host_pin)?).clone();
     tls.alpn_protocols = vec![transport::ALPN.as_bytes().to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -61,7 +65,7 @@ pub fn paired_client(local: SocketAddr, identity: &ClientIdentity, host_pin: &[u
         client_socket(local)?,
         quinn::default_runtime().ok_or("no async runtime found")?,
     )?;
-    Ok(transport::Client::new(endpoint, config).into())
+    Ok(transport::Client::new(endpoint, config))
 }
 
 fn client_socket(local: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
@@ -88,14 +92,56 @@ fn client_socket(local: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
 
 /// Connect to the UDP endpoint authorized by the host's paired HTTPS response.
 pub async fn connect_paired(client: &hestia_nvhttp::NvHttpClient, endpoint: SocketAddr) -> Result<Session> {
+    Ok(connect_paired_with_path(client, endpoint).await?.0)
+}
+
+/// [`connect_paired`], with what QUIC measures on the way to the host.
+pub async fn connect_paired_with_path(
+    client: &hestia_nvhttp::NvHttpClient,
+    endpoint: SocketAddr,
+) -> Result<(Session, NetworkPath)> {
     let (transport, url) = paired_connection(client, endpoint)?;
-    Ok(transport.connect(url).await?)
+    let session = transport.connect(url).await?;
+    let path = NetworkPath((*session).clone());
+    Ok((session.into(), path))
+}
+
+/// The network path of a connection, as text for the log. A receiver sends
+/// little but acknowledgements, so what it lost and its congestion window say
+/// nothing about the media.
+pub struct NetworkPath(quinn::Connection);
+
+impl fmt::Display for NetworkPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stats = self.0.stats();
+        let (path, ms) = (stats.path, |time: Duration| time.as_secs_f64() * 1000.0);
+        write!(
+            f,
+            "RTT {:.1} ms (lowest {:.1}), {} UDP packets received; sending side: {} packets, {} lost, \
+             congestion window {} bytes, MTU {}; ",
+            ms(path.rtt),
+            ms(path.min_rtt),
+            stats.udp_rx.datagrams,
+            path.sent_packets,
+            path.lost_packets,
+            path.cwnd,
+            path.current_mtu
+        )?;
+        match self.0.close_reason() {
+            None | Some(quinn::ConnectionError::LocallyClosed) => f.write_str("closed by this side"),
+            // The peer repeats a reason that this side gave.
+            Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+                write!(f, "closed: {}", String::from_utf8_lossy(&close.reason).escape_debug())
+            }
+            Some(reason) => write!(f, "{reason}"),
+        }
+    }
 }
 
 pub(crate) fn paired_connection(
     client: &hestia_nvhttp::NvHttpClient,
     endpoint: SocketAddr,
-) -> Result<(Client, url::Url)> {
+) -> Result<(transport::Client, url::Url)> {
     let pin = client.server_cert().ok_or("host has no paired certificate")?;
     if let SocketAddr::V6(address) = endpoint
         && address.scope_id() != 0
@@ -106,7 +152,7 @@ pub(crate) fn paired_connection(
         SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
     };
-    let transport = paired_client(local, client.identity(), pin)?;
+    let transport = quinn_client(local, client.identity(), pin)?;
     let url = format!("https://{endpoint}{CONTROL_PATH}").parse()?;
     Ok((transport, url))
 }
@@ -446,5 +492,40 @@ mod tests {
         let receive_buffer = |socket: &std::net::UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
         let default = std::net::UdpSocket::bind(local).unwrap();
         assert!(receive_buffer(&client_socket(local).unwrap()) > receive_buffer(&default));
+    }
+
+    #[tokio::test]
+    async fn the_path_says_how_the_connection_ended() {
+        let host = ClientIdentity::generate().unwrap();
+        let client = Arc::new(ClientIdentity::generate().unwrap());
+        let listener = Listener::bind(
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            vec![CertificateDer::from(host.cert_der().to_vec())],
+            PrivateKeyDer::try_from(host.key_der().to_vec()).unwrap(),
+            |_, _| true,
+        )
+        .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+        let running = tokio::spawn(listener.run(async {
+            let _ = stopping.await;
+        }));
+        let client =
+            hestia_nvhttp::NvHttpClient::new("127.0.0.1", 0, client).with_server_cert(Some(host.cert_der().to_vec()));
+
+        let (session, path) = connect_paired_with_path(&client, endpoint).await.unwrap();
+        drop(session);
+        let text = path.to_string();
+        assert!(
+            text.starts_with("RTT ") && text.ends_with("closed by this side"),
+            "{text}"
+        );
+
+        let (session, path) = connect_paired_with_path(&client, endpoint).await.unwrap();
+        stop.send(()).unwrap();
+        session.closed().await;
+        let text = path.to_string();
+        assert!(text.ends_with("closed: listener stopped"), "{text}");
+        running.await.unwrap();
     }
 }

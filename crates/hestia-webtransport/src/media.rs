@@ -233,6 +233,11 @@ impl VideoFrameAssembler {
         (later && !complete && !self.awaiting_keyframe).then_some(next)
     }
 
+    /// Every picture before this one was taken or won't play any more.
+    pub fn next_picture(&self) -> u64 {
+        self.next
+    }
+
     /// The last late picture that was complete after all.
     pub fn last_reordered(&self) -> Option<u32> {
         self.last_reordered

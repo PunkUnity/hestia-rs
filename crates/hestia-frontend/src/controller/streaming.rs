@@ -10,7 +10,7 @@ use hestia_core::diagnosis::{self, Bottleneck, SpikeHistory};
 use hestia_core::report::StatsSample;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, Shortcuts};
 use hestia_core::stream::input::{GamepadInfo, GamepadState, Modifiers, MotionSensor};
-use hestia_core::stream::{InputEvent, SessionListener, StreamEvent, StreamStats};
+use hestia_core::stream::{APP_CLOSED, InputEvent, SessionListener, StreamEvent, StreamStats};
 use hestia_core::webtransport_media::MirrorPlayback;
 use hestia_core::{CodecPreference, HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
 use hestia_core::{StatsLayout, TouchMode, VideoRange};
@@ -768,75 +768,11 @@ impl Listener {
         let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
         let prev = last.replace(now.clone())?;
         let secs = prev.at.elapsed().as_secs_f64().max(0.001);
-        let delta = |a: u64, b: u64| a.saturating_sub(b);
-        let received = delta(now.stats.frames, prev.stats.frames);
-        let skipped = delta(now.stats.dropped_waiting_idr, prev.stats.dropped_waiting_idr);
-        let lost = delta(now.stats.lost_frames, prev.stats.lost_frames);
-        let handoffs = delta(now.decoded, prev.decoded);
-        let direct_decoded = now
-            .direct_outputs
-            .zip(prev.direct_outputs)
-            .map(|(now, prev)| delta(now, prev));
-        let decoder_paused = (now.direct_outputs.is_some() || prev.direct_outputs.is_some())
-            && (now.direct_surface_generation.is_none()
-                || now.direct_surface_generation != prev.direct_surface_generation);
-        let direct_superseded = delta(now.direct_superseded, prev.direct_superseded);
-        let superseded = delta(now.superseded, prev.superseded) + direct_superseded;
-        let host_frames = delta(now.stats.host_latency_frames, prev.stats.host_latency_frames);
-        let host_ms = (host_frames > 0)
-            .then(|| delta(now.stats.host_latency_us, prev.stats.host_latency_us) as f64 / host_frames as f64 / 1000.0);
-        let percent = |part: u64, whole: u64| {
-            if whole == 0 {
-                0.0
-            } else {
-                part as f64 * 100.0 / whole as f64
-            }
-        };
-        let mbps = delta(now.stats.bytes, prev.stats.bytes) as f64 * 8.0 / secs / 1e6;
-        let window = diagnosis::Window {
-            target_fps: self.target_fps,
-            received_fps: received as f64 / secs,
-            decoded_fps: direct_decoded.unwrap_or(handoffs) as f64 / secs,
-            decoder_paused,
-            decode_ms: if handoffs == 0 {
-                0.0
-            } else {
-                delta(now.decode_us, prev.decode_us) as f64 / handoffs as f64 / 1000.0
-            },
-            skipped_waiting_idr_fps: skipped as f64 / secs,
-            network_drop_pct: percent(lost, received + skipped + lost),
-            rtt_ms: now.stats.rtt_ms,
-            // Direct output includes frames that were never handed off.
-            display_drop_pct: percent(superseded, direct_decoded.unwrap_or(handoffs + direct_superseded)),
-            host_ms,
-            mbps: (!self.intra_only).then_some(mbps),
-            target_kbps: now.stats.target_kbps,
-        };
+        let (window, mut sample) = measure(&prev, &now, secs, self.target_fps, self.intra_only);
         let verdict = self.diagnosis.lock().unwrap_or_else(|p| p.into_inner()).sample(&window);
-        let sample = StatsSample {
-            fps: window.received_fps,
-            assembled_fps: (received + skipped) as f64 / secs,
-            mbps,
-            rtt_ms: now.stats.rtt_ms,
-            rtt_variance_ms: now.stats.rtt_variance_ms,
-            fec_recovered: now.stats.recovered_packets,
-            lost_frames: now.stats.lost_frames,
-            dropped_waiting_idr: now.stats.dropped_waiting_idr,
-            idr_requests: now.stats.idr_requests,
-            decoded_fps: (!decoder_paused).then_some(window.decoded_fps),
-            direct_release_fps: now
-                .direct_releases
-                .zip(prev.direct_releases)
-                .map(|(now, prev)| delta(now, prev) as f64 / secs),
-            decode_ms: (!decoder_paused).then_some(window.decode_ms),
-            dropped: Some(now.decoder_dropped + now.superseded + now.direct_superseded),
-            host_ms,
-            input_rtt_ms: (now.stats.input_rtt_us > 0).then(|| now.stats.input_rtt_us as f64 / 1000.0),
-            verdict: match verdict.bottleneck {
-                Bottleneck::None => None,
-                other => Some(other.label()),
-            },
-            target_kbps: now.stats.target_kbps,
+        sample.verdict = match verdict.bottleneck {
+            Bottleneck::None => None,
+            other => Some(other.label()),
         };
         Some((sample, verdict))
     }
@@ -896,6 +832,82 @@ impl Listener {
     }
 }
 
+/// The rates between two running totals, `secs` apart, without a verdict.
+fn measure(
+    prev: &Totals,
+    now: &Totals,
+    secs: f64,
+    target_fps: u32,
+    intra_only: bool,
+) -> (diagnosis::Window, StatsSample) {
+    let delta = |a: u64, b: u64| a.saturating_sub(b);
+    let received = delta(now.stats.frames, prev.stats.frames);
+    let skipped = delta(now.stats.dropped_waiting_idr, prev.stats.dropped_waiting_idr);
+    let lost = delta(now.stats.lost_frames, prev.stats.lost_frames);
+    let handoffs = delta(now.decoded, prev.decoded);
+    let direct_decoded = now
+        .direct_outputs
+        .zip(prev.direct_outputs)
+        .map(|(now, prev)| delta(now, prev));
+    let decoder_paused = (now.direct_outputs.is_some() || prev.direct_outputs.is_some())
+        && (now.direct_surface_generation.is_none() || now.direct_surface_generation != prev.direct_surface_generation);
+    let direct_superseded = delta(now.direct_superseded, prev.direct_superseded);
+    let superseded = delta(now.superseded, prev.superseded) + direct_superseded;
+    let host_frames = delta(now.stats.host_latency_frames, prev.stats.host_latency_frames);
+    let host_ms = (host_frames > 0)
+        .then(|| delta(now.stats.host_latency_us, prev.stats.host_latency_us) as f64 / host_frames as f64 / 1000.0);
+    let percent = |part: u64, whole: u64| {
+        if whole == 0 {
+            0.0
+        } else {
+            part as f64 * 100.0 / whole as f64
+        }
+    };
+    let mbps = delta(now.stats.bytes, prev.stats.bytes) as f64 * 8.0 / secs / 1e6;
+    let window = diagnosis::Window {
+        target_fps,
+        received_fps: received as f64 / secs,
+        decoded_fps: direct_decoded.unwrap_or(handoffs) as f64 / secs,
+        decoder_paused,
+        decode_ms: if handoffs == 0 {
+            0.0
+        } else {
+            delta(now.decode_us, prev.decode_us) as f64 / handoffs as f64 / 1000.0
+        },
+        skipped_waiting_idr_fps: skipped as f64 / secs,
+        network_drop_pct: percent(lost, received + skipped + lost),
+        rtt_ms: now.stats.rtt_ms,
+        // Direct output includes frames that were never handed off.
+        display_drop_pct: percent(superseded, direct_decoded.unwrap_or(handoffs + direct_superseded)),
+        host_ms,
+        mbps: (!intra_only).then_some(mbps),
+        target_kbps: now.stats.target_kbps,
+    };
+    let sample = StatsSample {
+        fps: window.received_fps,
+        assembled_fps: (received + skipped) as f64 / secs,
+        mbps,
+        rtt_ms: now.stats.rtt_ms,
+        rtt_variance_ms: now.stats.rtt_variance_ms,
+        fec_recovered: now.stats.recovered_packets,
+        lost_frames: now.stats.lost_frames,
+        dropped_waiting_idr: now.stats.dropped_waiting_idr,
+        idr_requests: now.stats.idr_requests,
+        decoded_fps: (!decoder_paused).then_some(window.decoded_fps),
+        direct_release_fps: now
+            .direct_releases
+            .zip(prev.direct_releases)
+            .map(|(now, prev)| delta(now, prev) as f64 / secs),
+        decode_ms: (!decoder_paused).then_some(window.decode_ms),
+        dropped: Some(now.decoder_dropped + now.superseded + now.direct_superseded),
+        host_ms,
+        input_rtt_ms: (now.stats.input_rtt_us > 0).then(|| now.stats.input_rtt_us as f64 / 1000.0),
+        verdict: None,
+        target_kbps: now.stats.target_kbps,
+    };
+    (window, sample)
+}
+
 fn format_stats(
     label: &str,
     host_screen: Option<&str>,
@@ -945,15 +957,16 @@ impl SessionListener for Listener {
     fn on_event(&self, event: StreamEvent) {
         match event {
             StreamEvent::Stats(stats) => {
-                if self.first_frame.load(Ordering::Relaxed) {
-                    self.request_provenance(stats.rtt_ms);
-                }
                 self.watch_radio();
                 self.watch_decoder();
                 #[cfg(target_os = "android")]
                 self.watch_display();
                 self.watch_ten_bit();
                 let (stats, route) = self.watch_route(stats);
+                // GameStream's first frame may never come when another route plays.
+                if self.first_frame.load(Ordering::Relaxed) || (route.is_some() && stats.frames > 0) {
+                    self.request_provenance(stats.rtt_ms);
+                }
                 if let Some((sample, verdict)) = self.sample(stats) {
                     // Frames arrive, none decode: say so on the picture even
                     // with statistics hidden (it says "Waiting for video").
@@ -1071,6 +1084,9 @@ impl SessionListener for Listener {
         }
     }
 }
+
+/// Why a stream ended, when its device was removed on the host.
+const UNPAIRED: &str = "the host no longer accepts this device's pairing";
 
 /// How long another screen has to stay before the stream follows it.
 const SCREEN_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
@@ -1241,6 +1257,7 @@ impl Controller {
             output: audio_sink,
             revealed: revealed.clone(),
         };
+        let routed_report = session_report.clone();
         let Routed {
             video: video_sink,
             audio: audio_sink,
@@ -1252,6 +1269,7 @@ impl Controller {
             launch.no_webtransport,
             Box::new(sink),
             Box::new(launch_audio),
+            move || report::lock(&routed_report).first_frame(),
         );
         let route = Arc::new(route);
         // Before direct video asks for the stream's rate, so that a switch to
@@ -2102,6 +2120,11 @@ impl Controller {
                     format!("{:.2} ms", decode.mean_decode_ms()),
                 );
             }
+            // The host ends a removed pairing's stream like that of a closed app.
+            let reason = reason.map(|reason| {
+                let unpaired = reason == APP_CLOSED && c.core().is_some_and(|core| core.pairing_refused(&host_id));
+                if unpaired { UNPAIRED.to_owned() } else { reason }
+            });
             let outcome = match (&reason, quit) {
                 (Some(reason), _) => reason.clone(),
                 (None, true) => "quit by the user".to_owned(),
@@ -3201,6 +3224,71 @@ mod tests {
         ] {
             let line = line(Some(shown));
             assert_eq!(line.lines().take(2).collect::<Vec<_>>(), ["1920×1080 Hevc", text]);
+        }
+    }
+
+    /// A second in which WebTransport played: `received` pictures from it,
+    /// `lost` ones, and nothing new from GameStream.
+    fn second_without_gamestream(received: u64, lost: u64, direct: bool) -> (super::Totals, super::Totals) {
+        let before = super::Totals {
+            at: Instant::now(),
+            stats: StreamStats {
+                frames: 600,
+                bytes: 30_000_000,
+                lost_frames: 5,
+                host_latency_us: 90_000,
+                host_latency_frames: 10,
+                target_kbps: Some(20_000),
+                ..Default::default()
+            },
+            decoded: 600,
+            decode_us: 0,
+            decoder_dropped: 0,
+            superseded: 0,
+            direct_superseded: 0,
+            direct_outputs: direct.then_some(600),
+            direct_releases: direct.then_some(600),
+            direct_surface_generation: direct.then_some(1),
+        };
+        let mut after = before.clone();
+        after.stats.frames += received;
+        after.stats.bytes += 2_500_000 * received / 60;
+        after.stats.lost_frames += lost;
+        after.decoded += received;
+        after.decode_us += 3_000 * received;
+        after.direct_outputs = after.direct_outputs.map(|n| n + received);
+        after.direct_releases = after.direct_releases.map(|n| n + received);
+        (before, after)
+    }
+
+    #[test]
+    fn statistics_are_true_without_the_gamestream_copy() {
+        for direct in [false, true] {
+            let mut tracker = super::diagnosis::DiagnosisTracker::default();
+            let (before, after) = second_without_gamestream(60, 0, direct);
+            for _ in 0..10 {
+                let (window, sample) = super::measure(&before, &after, 1.0, 60, false);
+                assert_eq!(tracker.sample(&window).bottleneck, Bottleneck::None);
+                let route = Some("WebTransport".into());
+                let line = super::format_stats("1080p", None, route, None, &sample, StatsLayout::Horizontal);
+                let rate = if direct { "60 in / 60 released fps" } else { "60 fps" };
+                let start = format!("1080p  ·  WebTransport  ·  {rate}  ·  20.0 Mbps (target 20.0)");
+                assert!(line.starts_with(&start), "{line}");
+                // Only GameStream carries the host's own time: none is better than an old one.
+                assert!(!line.contains("host "), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn webtransport_loss_is_a_network_problem() {
+        for (received, lost) in [(57, 3), (20, 40), (0, 60)] {
+            for direct in [false, true] {
+                let (before, after) = second_without_gamestream(received, lost, direct);
+                let (window, _) = super::measure(&before, &after, 1.0, 60, false);
+                let verdict = super::diagnosis::diagnose(&window);
+                assert_eq!(verdict.bottleneck, Bottleneck::Network, "{received} and {lost} lost");
+            }
         }
     }
 
