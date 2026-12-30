@@ -330,7 +330,8 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   Hermes with WebTransport turned on. GameStream stays ready and takes over when
   WebTransport fails or loses too many pictures. A Hermes that can pause its
   GameStream copy does so after two seconds. Others send both, about twice the
-  data.
+  data. After a failure, Hestia tries WebTransport again after 5, 15 and 60
+  seconds if Hermes gives it a new ticket.
   HDR, AV1, PyroWave, surround sound and, on Android, metered networks stay on
   GameStream. The statistics overlay and the session report say which one plays
   and why.

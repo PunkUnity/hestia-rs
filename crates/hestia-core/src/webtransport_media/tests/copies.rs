@@ -1,7 +1,9 @@
 //! A host that pauses its GameStream copy when the player asks for it.
 
+use std::collections::VecDeque;
+
 use super::*;
-use crate::stream::sink::PausedTracks;
+use crate::stream::sink::{MediaOfferAnswer, PausedTracks};
 
 /// How long a control message takes.
 const CONTROL_DELAY: Duration = Duration::from_millis(10);
@@ -33,6 +35,11 @@ struct Host {
     mirror: Mirror,
     recorder: Recorder,
     asked: Arc<Mutex<Vec<(Instant, PausedTracks)>>>,
+    /// When the player asked for new tickets, how many of these requests came
+    /// here, and what the host answered.
+    tickets_asked: Arc<Mutex<Vec<Instant>>>,
+    tickets_seen: usize,
+    ticket: MediaOfferAnswer,
     started: Instant,
     /// Pause messages applied so far.
     applied: usize,
@@ -45,6 +52,12 @@ struct Host {
     sound: bool,
     packet: u32,
     picture: u32,
+    /// WebTransport's number for the next picture. Hermes counts only while it
+    /// has an offer.
+    web_picture: u32,
+    /// How many pictures GameStream is later than WebTransport.
+    game_behind: usize,
+    game_queue: VecDeque<EncodedFrame>,
     keyframes: Vec<u32>,
     game_pictures: Vec<u32>,
     game_opus: u32,
@@ -52,22 +65,40 @@ struct Host {
 
 impl Host {
     async fn start(longest_gap: Option<Duration>, fps: u32, sound: bool) -> Self {
+        Self::start_over(OPEN, Duration::ZERO, longest_gap, fps, sound).await
+    }
+
+    async fn start_over(
+        link: Link,
+        negotiated_after: Duration,
+        longest_gap: Option<Duration>,
+        fps: u32,
+        sound: bool,
+    ) -> Self {
         let recorder = Recorder::default();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let messages = asked.clone();
         let pause = MediaPause::new(move |tracks| lock(&messages).push((Instant::now(), tracks)));
+        let tickets_asked = Arc::new(Mutex::new(Vec::new()));
+        let requests = tickets_asked.clone();
+        let ticket = MediaOfferAnswer::default();
+        let offers = MediaOfferRequester::new(ticket.clone(), move || lock(&requests).push(Instant::now()));
         let mirror = start_mirror_of(
             H264,
-            OPEN,
+            link,
             Box::new(recorder.clone()),
             Box::new(recorder.clone()),
-            Some((longest_gap, pause)),
+            Some((longest_gap, pause, offers)),
+            negotiated_after,
         )
         .await;
         Self {
             mirror,
             recorder,
             asked,
+            tickets_asked,
+            tickets_seen: 0,
+            ticket,
             started: Instant::now(),
             applied: 0,
             paused: PausedTracks::default(),
@@ -77,6 +108,9 @@ impl Host {
             sound,
             packet: 0,
             picture: 0,
+            web_picture: 0,
+            game_behind: 0,
+            game_queue: VecDeque::new(),
             keyframes: Vec::new(),
             game_pictures: Vec::new(),
             game_opus: 0,
@@ -116,6 +150,16 @@ impl Host {
                 self.paused = tracks;
             }
         }
+        if links.game && lock(&self.tickets_asked).len() > self.tickets_seen {
+            self.tickets_seen += 1;
+            let (ticket, source) = (self.mirror.offer_again)();
+            self.mirror.source = source;
+            *lock(&self.ticket) = Some(MediaOffer {
+                port: self.mirror.port,
+                longest_gap: GAP,
+                ticket: ticket.to_bytes(),
+            });
+        }
         if closed && self.paused != PausedTracks::default() {
             self.mirror.keyframe |= self.paused.video;
             self.paused = PausedTracks::default();
@@ -137,7 +181,9 @@ impl Host {
         let mut data = nal_header(VideoCodec::H264, keyframe);
         data.resize(if keyframe { 60_000 } else { 20_000 }, 1);
         data.extend(number.to_be_bytes());
-        let _ = self.mirror.source.try_video(number, timestamp, data.clone());
+        if self.mirror.source.try_video(self.web_picture, timestamp, data.clone()) != Err(EnqueueError::Closed) {
+            self.web_picture += 1;
+        }
 
         self.held = (self.held || self.paused.video) && (self.paused.video || !keyframe);
         if self.held {
@@ -155,7 +201,7 @@ impl Host {
             return;
         }
         self.broken = false;
-        let answer = self.mirror.video.submit(EncodedFrame {
+        self.game_queue.push_back(EncodedFrame {
             // GameStream numbers the same pictures from 1.
             frame_number: number + 1,
             keyframe,
@@ -166,7 +212,10 @@ impl Host {
             host_latency: None,
             host_time: None,
         });
-        self.mirror.keyframe |= matches!(answer, SubmitResult::NeedKeyframe(_));
+        while self.game_queue.len() > self.game_behind {
+            let answer = self.mirror.video.submit(self.game_queue.pop_front().unwrap());
+            self.mirror.keyframe |= matches!(answer, SubmitResult::NeedKeyframe(_));
+        }
     }
 
     async fn until_paused(&mut self) {
@@ -177,6 +226,15 @@ impl Host {
             }
         }
         panic!("never paused: {:?}", self.asked());
+    }
+
+    /// Runs over working links until both tracks play from WebTransport again.
+    async fn until_back(&mut self) {
+        let from = Instant::now();
+        while self.playing() != ON_WEBTRANSPORT {
+            assert!(from.elapsed() < 10 * S, "{:?}", self.mirror.playback.status());
+            self.run(S / 10, UP).await;
+        }
     }
 
     fn asked(&self) -> Vec<(Duration, PausedTracks)> {
@@ -354,4 +412,143 @@ async fn a_link_that_keeps_losing_pictures_is_left() {
     );
     assert_eq!(host.keyframes.len(), keyframes);
     host.assert_in_order();
+}
+
+#[tokio::test]
+async fn webtransport_comes_back_with_a_new_ticket() {
+    come_back_with_a_new_ticket(0).await;
+}
+
+#[tokio::test]
+async fn webtransport_comes_back_before_gamestream_has_the_keyframe() {
+    come_back_with_a_new_ticket(2).await;
+}
+
+async fn come_back_with_a_new_ticket(game_behind: usize) {
+    let mut host = Host::start(Some(GAP), 60, true).await;
+    host.game_behind = game_behind;
+    host.until_paused().await;
+    let outage = Instant::now();
+    // The host ends a silent connection after two seconds.
+    host.run(4 * S, WEB_DOWN).await;
+    assert_eq!(host.playing(), ON_GAMESTREAM);
+    let (from, before) = (Instant::now(), host.mirror.playback.status().webtransport);
+    while host.playing().0 == Route::GameStream {
+        assert!(outage.elapsed() < 10 * S, "{:?}", host.mirror.playback.status());
+        host.run(S / 10, UP).await;
+    }
+    println!("back after {:?}, asked {:?}", outage.elapsed(), host.tickets_seen);
+    assert!(outage.elapsed() > 5 * S);
+    // The totals go on, and no picture comes twice.
+    let after = host.mirror.playback.status().webtransport;
+    assert!(
+        after.bytes >= before.bytes && after.lost >= before.lost,
+        "{before:?} {after:?}"
+    );
+    host.until_paused().await;
+    assert_eq!(host.playing(), ON_WEBTRANSPORT);
+    // Nobody notices the return.
+    let (video, sound) = host.gaps(from);
+    assert!(
+        video < Duration::from_millis(80) && sound < Duration::from_millis(80),
+        "{video:?} {sound:?}"
+    );
+    host.assert_in_order();
+    assert_eq!(host.tickets_seen, 1);
+    let played = lock(&host.recorder.0);
+    let played: Vec<_> = played
+        .pictures
+        .iter()
+        .filter(|picture| picture.1 >= from)
+        .map(|p| p.0)
+        .collect();
+    // Only what GameStream still had to deliver is skipped.
+    let missing: u32 = played.windows(2).map(|pair| pair[1] - pair[0] - 1).sum();
+    assert!(missing <= game_behind as u32, "{played:?}");
+}
+
+#[tokio::test]
+async fn gamestream_takes_over_when_nothing_can_be_sent_over_webtransport() {
+    let mut host = Host::start(Some(GAP), 60, true).await;
+    host.until_paused().await;
+    let from = Instant::now();
+    let mute = Links { web: Link::Mute, ..UP };
+    host.run(4 * S, mute).await;
+    assert_eq!(host.playing(), ON_GAMESTREAM);
+    host.until_back().await;
+    assert_eq!(host.tickets_seen, 1);
+    let (video, sound) = host.gaps(from);
+    println!("picture gap {video:?}, sound gap {sound:?}");
+    assert!(video < Duration::from_millis(800), "{video:?}");
+    assert!(sound < Duration::from_millis(300), "{sound:?}");
+    host.assert_in_order();
+}
+
+#[tokio::test]
+async fn webtransport_plays_on_after_a_change_of_address() {
+    let mut host = Host::start(Some(GAP), 60, true).await;
+    host.until_paused().await;
+    let from = Instant::now();
+    let moved = Links { web: Link::Moved, ..UP };
+    host.run(2 * S, moved).await;
+    // The same connection may go on, or a new ticket is needed.
+    host.until_back().await;
+    let (video, sound) = host.gaps(from);
+    println!(
+        "picture gap {video:?}, sound gap {sound:?}, {} tickets",
+        host.tickets_seen
+    );
+    assert!(video < Duration::from_millis(600), "{video:?}");
+    assert!(sound < Duration::from_millis(300), "{sound:?}");
+    host.assert_in_order();
+}
+
+#[tokio::test]
+async fn webtransport_is_tried_again_when_it_failed_before_the_stream_was_negotiated() {
+    let mut host = Host::start_over(Link::Blocked, ATTACH_TIMEOUT + S / 2, Some(GAP), 60, true).await;
+    host.run(4 * S, UP).await;
+    assert_eq!(host.playing(), ON_GAMESTREAM);
+    host.until_back().await;
+    assert_eq!(host.tickets_seen, 1);
+    host.assert_in_order();
+}
+
+#[tokio::test]
+async fn a_host_that_gives_no_new_ticket_is_asked_only_now_and_then() {
+    let mut host = Host::start(Some(GAP), 60, true).await;
+    host.until_paused().await;
+    let outage = Instant::now();
+    host.tickets_seen = usize::MAX;
+    host.run(24 * S, WEB_DOWN).await;
+    let asked: Vec<_> = lock(&host.tickets_asked)
+        .iter()
+        .map(|&at| (at - outage).as_secs())
+        .collect();
+    // The second wait begins when the first answer is overdue.
+    assert_eq!(asked, [5, 23]);
+    assert_eq!(host.playing(), ON_GAMESTREAM);
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_pause_is_not_asked_for_a_ticket() {
+    let mut host = Host::start(None, 60, true).await;
+    host.run(S, UP).await;
+    host.run(8 * S, WEB_DOWN).await;
+    assert_eq!(host.playing(), ON_GAMESTREAM);
+    assert_eq!(*lock(&host.tickets_asked), []);
+}
+
+#[tokio::test]
+async fn a_short_outage_before_the_first_pause_needs_no_new_ticket() {
+    for outage in [300, 600, 900] {
+        let mut host = Host::start(Some(GAP), 60, true).await;
+        host.run(S, UP).await;
+        assert_eq!(host.playing().0, Route::WebTransport);
+        assert_eq!(host.asked(), []);
+        host.run(Duration::from_millis(outage), WEB_DOWN).await;
+        assert_eq!(host.playing().0, Route::GameStream);
+        host.until_back().await;
+        assert_eq!(host.tickets_seen, 0, "{outage} ms");
+        host.assert_in_order();
+    }
 }

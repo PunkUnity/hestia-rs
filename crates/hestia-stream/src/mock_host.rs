@@ -15,6 +15,9 @@ use crate::rtsp::Message;
 pub const PING_PAYLOAD: &[u8; 16] = b"0123456789abcdef";
 pub const CONNECT_DATA: u32 = 0x1234_5678;
 
+/// Its answer when it is asked for a new offer of the other media route.
+pub const MEDIA_OFFER: [u8; 22] = [7; 22];
+
 pub type ControlLog = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
 
 pub struct MockHost {
@@ -301,6 +304,9 @@ impl MockHost {
                                             send(&mut out_seq, control::PT_HDR_MODE, &payload, from);
                                         }
                                         let _ = start_tx.send(());
+                                    }
+                                    if ptype == control::PT_MEDIA_OFFER_REQUEST {
+                                        send(&mut out_seq, control::PT_MEDIA_OFFER, &MEDIA_OFFER, from);
                                     }
                                     msgs.lock().unwrap().push((ptype, payload));
                                 }

@@ -2601,7 +2601,7 @@ export component SettingsPage inherits Page {
                         ChoiceRow {
                             label: "Streaming protocol (all hosts)";
                             hint: root.streaming-protocol == 0 ? "Works with every host"
-                                : "Experimental. Needs Hermes with WebTransport turned on. Falls back to GameStream by itself. Uses about twice the data for now";
+                                : "Experimental. Needs Hermes with WebTransport turned on. Falls back to GameStream by itself. An older Hermes uses about twice the data";
                             // Short enough for a phone. The list says the rest.
                             options: ["GameStream", "WebTransport"];
                             index <=> root.streaming-protocol;
@@ -3028,7 +3028,7 @@ export component SettingsPage inherits Page {
         height: 100%;
         title: "Streaming protocol (all hosts)";
         description: "WebTransport needs a Hermes host that has it turned on. HDR, AV1, PyroWave"
-            + (root.android ? ", surround sound and metered networks" : " and surround sound") + " always use GameStream. Uses about twice the data for now.";
+            + (root.android ? ", surround sound and metered networks" : " and surround sound") + " always use GameStream. An older Hermes uses about twice the data.";
         options: root.protocol-names;
         current: root.streaming-protocol;
         picked(i) => {

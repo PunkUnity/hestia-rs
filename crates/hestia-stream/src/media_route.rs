@@ -83,6 +83,17 @@ impl GameStart {
         }
     }
 
+    /// The mirror starts again with a new ticket. Its numbers go on, but the host
+    /// did not count the pictures in between.
+    pub fn expect_new_mirror(&mut self) {
+        self.offset = None;
+    }
+
+    /// Whether the mirror can only join at a keyframe.
+    pub fn needs_keyframe(&self) -> bool {
+        self.offset.is_none()
+    }
+
     pub fn play(&mut self, frame: &EncodedFrame, now: Instant) {
         // GameStream numbers its pictures from 1.
         if frame.frame_number != self.last.map_or(1, |last| last.wrapping_add(1)) {

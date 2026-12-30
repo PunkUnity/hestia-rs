@@ -1193,3 +1193,39 @@ fn a_tap_chooses_the_streaming_protocol() {
         assert_eq!(ui.get_cfg_streaming_protocol(), expected);
     }
 }
+
+#[test]
+fn only_an_older_hermes_is_said_to_need_twice_the_data() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    ui.set_starting(false);
+    ui.set_is_android(true);
+    ui.set_cfg_streaming_protocol(1);
+    ui.set_screen(3);
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(412.0, 6000.0));
+    let texts = || -> Vec<String> {
+        i_slint_backend_testing::ElementQuery::from_root(&ui)
+            .match_predicate(|element| {
+                element
+                    .accessible_label()
+                    .is_some_and(|text| text.contains("twice the data"))
+            })
+            .find_all()
+            .iter()
+            .map(|element| element.accessible_label().unwrap().to_string())
+            .collect()
+    };
+    let hint = texts();
+    assert_eq!(hint.len(), 1, "{hint:?}");
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+    slint::platform::update_timers_and_animations();
+    ElementHandle::find_by_accessible_label(&ui, "Streaming protocol (all hosts)")
+        .last()
+        .unwrap()
+        .mock_single_click(slint::platform::PointerEventButton::Left);
+    slint::platform::update_timers_and_animations();
+    let both = texts();
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.iter().all(|text| text.contains("older Hermes")), "{both:?}");
+}

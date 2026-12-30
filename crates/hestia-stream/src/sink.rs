@@ -193,6 +193,53 @@ impl MediaPause {
     }
 }
 
+/// A new offer of the other route: its UDP port, the longest time between two
+/// pictures of a still screen, and a ticket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MediaOffer {
+    pub port: u16,
+    pub longest_gap: Duration,
+    pub ticket: [u8; 16],
+}
+
+impl fmt::Debug for MediaOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaOffer")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The host's latest answer, until the sink takes it.
+pub type MediaOfferAnswer = Arc<Mutex<Option<MediaOffer>>>;
+
+/// Lets the other route of a sink ask the host for a new offer.
+#[derive(Clone)]
+pub struct MediaOfferRequester {
+    ask: Arc<dyn Fn() + Send + Sync>,
+    answer: MediaOfferAnswer,
+}
+
+impl MediaOfferRequester {
+    /// The host's answers go to `answer`.
+    pub fn new(answer: MediaOfferAnswer, ask: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            ask: Arc::new(ask),
+            answer,
+        }
+    }
+
+    pub fn request(&self) {
+        self.answer();
+        (self.ask)()
+    }
+
+    /// The answer to the last request, once. The host may never give one.
+    pub fn answer(&self) -> Option<MediaOffer> {
+        self.answer.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
 /// `submit` runs on the network receive thread: implementations must not
 /// block on decoding there (queue the frame and decode elsewhere).
 pub trait VideoSink: Send {
@@ -219,6 +266,8 @@ pub trait VideoSink: Send {
     fn attach_failure_handler(&mut self, _handler: Box<dyn Fn(String) + Send>) {}
     /// Called before setup, unless the control stream is not encrypted.
     fn attach_media_pause(&mut self, _pause: MediaPause) {}
+    /// Called along with [`attach_media_pause`](Self::attach_media_pause).
+    fn attach_media_offers(&mut self, _requester: MediaOfferRequester) {}
     /// A second route that feeds the same decoder. While it plays, the session
     /// goes on without video of its own.
     fn other_route(&self) -> Option<Arc<OtherRoute>> {

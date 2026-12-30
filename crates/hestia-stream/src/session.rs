@@ -16,7 +16,7 @@ use crate::input::{self, InputEvent};
 use crate::microphone::MicrophoneSender;
 use crate::rtsp::{self, HandshakeConfig, Negotiated};
 use crate::sdp;
-use crate::sink::{AudioSink, HdrMetadataSource, MediaPause, VideoSink};
+use crate::sink::{AudioSink, HdrMetadataSource, MediaOfferAnswer, MediaOfferRequester, MediaPause, VideoSink};
 use crate::video::{RoundTrip, VideoConfig, VideoCounters, VideoFeedback, VideoReceiver};
 use crate::{APP_CLOSED, SessionListener, StreamConfig, StreamError, StreamEvent, StreamStage, StreamStats};
 
@@ -97,8 +97,13 @@ impl StreamSession {
         if let Some(source) = &hdr_metadata {
             video_sink.attach_hdr_metadata(source.clone());
         }
+        let media_offer = MediaOfferAnswer::default();
+        let answer = Arc::clone(&media_offer);
         control
             .run_with_events(move |event| {
+                if let ControlEvent::MediaOffer(offer) = &event {
+                    *answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(*offer);
+                }
                 if let (Some(source), ControlEvent::HdrMode { enabled, metadata }) = (&hdr_metadata, &event) {
                     *source.lock().unwrap_or_else(|p| p.into_inner()) = crate::sink::HostHdr {
                         enabled: Some(*enabled),
@@ -117,6 +122,14 @@ impl StreamSession {
         if encrypted_control {
             // Not kept alive by the sink: the connection ends with its last handle.
             let control = Arc::downgrade(&control);
+            let asking = control.clone();
+            video_sink.attach_media_offers(MediaOfferRequester::new(media_offer, move || {
+                if let Some(control) = asking.upgrade()
+                    && let Err(e) = control.request_media_offer()
+                {
+                    warn!("could not ask for a new media offer: {e}");
+                }
+            }));
             let audio_paused = audio_paused.clone();
             video_sink.attach_media_pause(MediaPause::new(move |tracks| {
                 audio_paused.store(tracks.audio, Ordering::Relaxed);
@@ -383,7 +396,9 @@ impl StreamSession {
                                 });
                                 (None, false)
                             }
-                            Ok(SessionFeedback::Control(ControlEvent::TriggerRumble { .. }))
+                            Ok(SessionFeedback::Control(
+                                ControlEvent::TriggerRumble { .. } | ControlEvent::MediaOffer(_),
+                            ))
                             | Err(RecvTimeoutError::Timeout) => (None, false),
                             Ok(SessionFeedback::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                         };
@@ -1115,14 +1130,18 @@ mod tests {
     }
 
     #[test]
-    fn a_sink_with_another_route_can_pause_the_hosts_copy() {
-        struct Pausing(Arc<Mutex<Option<MediaPause>>>);
+    fn a_sink_with_another_route_can_pause_the_hosts_copy_and_get_a_new_ticket() {
+        type Handles = (Option<MediaPause>, Option<MediaOfferRequester>);
+        struct Pausing(Arc<Mutex<Handles>>);
         impl VideoSink for Pausing {
             fn attach_media_pause(&mut self, pause: MediaPause) {
-                *self.0.lock().unwrap() = Some(pause);
+                self.0.lock().unwrap().0 = Some(pause);
+            }
+            fn attach_media_offers(&mut self, requester: MediaOfferRequester) {
+                self.0.lock().unwrap().1 = Some(requester);
             }
             fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
-                assert!(self.0.lock().unwrap().is_some());
+                assert!(self.0.lock().unwrap().0.is_some());
                 Ok(())
             }
             fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
@@ -1132,15 +1151,16 @@ mod tests {
 
         let key = [0x17; 16];
         let host = MockHost::start_on(std::net::Ipv4Addr::LOCALHOST.into(), key, vec![frame(0, 300)], 1392);
-        let pause = Arc::new(Mutex::new(None));
+        let handles: Arc<Mutex<Handles>> = Arc::default();
         let session = StreamSession::start(
             test_config(&host, key),
-            Box::new(Pausing(pause.clone())),
+            Box::new(Pausing(handles.clone())),
             Box::new(NoAudio),
             Arc::new(Events(Mutex::default())),
         )
         .expect("session starts");
-        let pause = pause.lock().unwrap().take().unwrap();
+        let (pause, offers) = std::mem::take(&mut *handles.lock().unwrap());
+        let (pause, offers) = (pause.unwrap(), offers.unwrap());
         let tracks = |video, audio| crate::sink::PausedTracks { video, audio };
         pause.set(tracks(true, false));
         pause.set(tracks(true, true));
@@ -1150,11 +1170,26 @@ mod tests {
             let messages = messages.iter().filter(|(kind, _)| *kind == 0x5508);
             messages.map(|(_, payload)| payload.clone()).collect()
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while sent().len() < 3 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(sent(), [[1], [3], [0]]);
+
+        // Each request gets its own answer.
+        for _ in 0..2 {
+            assert_eq!(offers.answer(), None);
+            offers.request();
+            let answer = loop {
+                assert!(Instant::now() < deadline, "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+                if let Some(answer) = offers.answer() {
+                    break answer;
+                }
+            };
+            assert_eq!((answer.port, answer.ticket), (0x0707, [7; 16]));
+        }
+
         // The session ends although the sink still holds this.
         let control = Arc::downgrade(&session.control);
         session.stop();

@@ -16,7 +16,7 @@ use log::{debug, info, warn};
 
 use crate::enet::{self, Delivery, EnetClient, Event};
 use crate::input::{EncodedInput, MotionSensor};
-use crate::sink::{HdrStaticMetadata, PausedTracks};
+use crate::sink::{HdrStaticMetadata, MediaOffer, PausedTracks};
 
 /// Channels (one per input class keeps them from blocking each other).
 pub const CHANNEL_GENERIC: u8 = 0x00;
@@ -53,6 +53,10 @@ pub const PT_BITRATE: u16 = 0x5507;
 /// Which GameStream tracks the host pauses while another route plays them, in
 /// one byte. Only for a host that said it can.
 const PT_MEDIA_PAUSE: u16 = 0x5508;
+/// Asks for a new offer of the other route, whose ticket works only once. A
+/// host that can't make one doesn't answer.
+pub(crate) const PT_MEDIA_OFFER_REQUEST: u16 = 0x5509;
+pub(crate) const PT_MEDIA_OFFER: u16 = 0x550a;
 const PT_FRAME_FEC_STATUS: u16 = 0x5502;
 const PT_ENCRYPTED: u16 = 0x0001;
 /// Input-latency measurement (chain-audit P8): the client timestamps this
@@ -113,6 +117,8 @@ pub enum ControlEvent {
         visible: bool,
         position_valid: bool,
     },
+    /// The answer to a request for a new offer of the other media route.
+    MediaOffer(MediaOffer),
     /// The ENet connection dropped without a termination message.
     ConnectionLost,
     /// The socket failed on this device, for example because Android blocks
@@ -306,6 +312,11 @@ impl ControlStream {
     pub fn pause_media(&self, tracks: PausedTracks) -> io::Result<()> {
         debug!("GameStream copy paused: {tracks:?}");
         self.send(PT_MEDIA_PAUSE, &[tracks.byte()], CHANNEL_URGENT, Delivery::Reliable)
+    }
+
+    pub fn request_media_offer(&self) -> io::Result<()> {
+        debug!("asking for a WebTransport ticket");
+        self.send(PT_MEDIA_OFFER_REQUEST, &[], CHANNEL_URGENT, Delivery::Reliable)
     }
 
     pub fn round_trip(&self) -> (u32, u32) {
@@ -513,6 +524,16 @@ pub fn parse_host_message(ptype: u16, payload: &[u8]) -> Option<ControlEvent> {
             };
             Some(ControlEvent::HdrMode { enabled, metadata })
         }
+        PT_MEDIA_OFFER => {
+            let (port, rest) = payload.split_first_chunk()?;
+            let (longest_gap_ms, rest) = rest.split_first_chunk()?;
+            let port = u16::from_le_bytes(*port);
+            (port != 0).then_some(ControlEvent::MediaOffer(MediaOffer {
+                port,
+                longest_gap: Duration::from_millis(u32::from_le_bytes(*longest_gap_ms).into()),
+                ticket: *rest.first_chunk()?,
+            }))
+        }
         PT_INPUT_ECHO_REPLY => {
             // The host echoed our own send-time bytes verbatim. The round trip is
             // computed here against the same monotonic reference the sender uses,
@@ -669,5 +690,24 @@ mod tests {
             })
         );
         assert_eq!(parse_host_message(PT_HDR_MODE, &[]), None);
+    }
+
+    #[test]
+    fn a_media_offer_is_a_port_a_gap_and_a_ticket() {
+        let mut payload = vec![0x83, 0xbb, 0xe8, 0x03, 0, 0];
+        payload.extend([0xab; 16]);
+        let offer = MediaOffer {
+            port: 48003,
+            longest_gap: Duration::from_secs(1),
+            ticket: [0xab; 16],
+        };
+        assert_eq!(
+            parse_host_message(PT_MEDIA_OFFER, &payload),
+            Some(ControlEvent::MediaOffer(offer))
+        );
+        assert!(!format!("{offer:?}").contains("171"), "{offer:?}");
+        assert_eq!(parse_host_message(PT_MEDIA_OFFER, &payload[..21]), None);
+        payload[..2].fill(0);
+        assert_eq!(parse_host_message(PT_MEDIA_OFFER, &payload), None);
     }
 }

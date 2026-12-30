@@ -17,7 +17,7 @@ use crate::nvhttp::NvHttpClient;
 use crate::nvhttp::launch::WebTransportMediaOffer;
 use crate::report::StreamReport;
 use crate::stream::media_route::{AudioHandoff, GameStart, OtherRoute, Route, VideoAction, VideoRoute};
-use crate::stream::sink::{HdrMetadataSource, MediaPause};
+use crate::stream::sink::{HdrMetadataSource, MediaOffer, MediaOfferRequester, MediaPause};
 use crate::stream::thread_priority;
 use crate::stream::video::is_keyframe_bitstream;
 use crate::stream::{
@@ -42,6 +42,10 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
 const REJOIN_AFTER: Duration = Duration::from_secs(1);
 /// The host ends a connection that was silent for two seconds.
 const REJOIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long after GameStream took over the host is asked for a new ticket. An
+/// attempt that fails, or doesn't last as long as the last wait, moves on to the
+/// next one, and after all of them GameStream plays for good.
+const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60)];
 
 /// Whether the mirror supports `format`. The transport has no keyframe flag,
 /// so AV1 and PyroWave can't start.
@@ -124,6 +128,10 @@ struct RoutedVideo {
     mirror: Arc<OtherRoute>,
     /// Has the host pause its GameStream copy.
     pause: Option<MediaPause>,
+    /// Asks the host for a new ticket.
+    offers: Option<MediaOfferRequester>,
+    /// Once the stream is negotiated.
+    format: Option<VideoFormat>,
     /// WebTransport loses too much, so GameStream shall take over.
     leaving: bool,
     playing: Route,
@@ -140,8 +148,9 @@ struct RoutedVideo {
     start_frames: u32,
     first_submit: Option<Instant>,
     game_handoff: Option<Instant>,
-    /// How often GameStream took over.
+    /// How often GameStream took over, and when it last did.
     fallbacks: u32,
+    fell_back: Option<Instant>,
     on_first_submit: Option<Box<dyn FnOnce() + Send>>,
     closed: bool,
 }
@@ -170,6 +179,7 @@ impl RoutedVideo {
 
     fn mirror_ended(&mut self) {
         self.route.mirror_ended();
+        self.mirror.ended();
         if !self.closed {
             self.reason.get_or_insert(GameStreamReason::NotReady);
         }
@@ -198,6 +208,7 @@ impl RoutedVideo {
             Route::GameStream if self.playing == Route::WebTransport => {
                 self.game_handoff.get_or_insert(now);
                 self.fallbacks += 1;
+                self.fell_back = Some(now);
                 self.game = GameStart::after(before);
             }
             _ => {}
@@ -245,6 +256,7 @@ impl VideoSink for GameVideo {
     fn setup(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
         let mut video = lock(&self.video);
         video.sink.setup(format, width, height, fps)?;
+        video.format = Some(format);
         if !can_mirror(format) {
             video.reason = Some(GameStreamReason::UnsupportedFormat);
         }
@@ -265,6 +277,10 @@ impl VideoSink for GameVideo {
 
     fn attach_media_pause(&mut self, pause: MediaPause) {
         lock(&self.video).pause = Some(pause);
+    }
+
+    fn attach_media_offers(&mut self, requester: MediaOfferRequester) {
+        lock(&self.video).offers = Some(requester);
     }
 
     fn attach_failure_handler(&mut self, handler: Box<dyn Fn(String) + Send>) {
@@ -416,6 +432,8 @@ impl MirrorPlayback {
             game: GameStart::default(),
             mirror: Arc::default(),
             pause: None,
+            offers: None,
+            format: None,
             leaving: false,
             playing: Route::GameStream,
             reason: None,
@@ -430,6 +448,7 @@ impl MirrorPlayback {
             first_submit: None,
             game_handoff: None,
             fallbacks: 0,
+            fell_back: None,
             on_first_submit: Some(Box::new(on_first_submit)),
             closed: false,
         }));
@@ -462,24 +481,17 @@ impl MirrorPlayback {
             .spawn(move || {
                 // It carries both tracks, so it runs like the audio receiver.
                 thread_priority::raise_current("hestia-webtransport-media", thread_priority::Role::Audio);
-                let result = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
-                    .and_then(|runtime| {
-                        runtime.block_on(async {
-                            tokio::select! {
-                                _ = stopping => Ok(()),
-                                result = receive(client, offer, sink_ready, &worker_video, worker_audio.as_ref()) => result,
-                            }
-                        })
-                    });
-                if let Err(error) = result {
-                    log::warn!("WebTransport media switched to GameStream: {error}");
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                match runtime {
+                    Ok(runtime) => runtime.block_on(async {
+                        tokio::select! {
+                            _ = stopping => {}
+                            () = play(client, offer, sink_ready, &worker_video, worker_audio.as_ref()) => {}
+                        }
+                    }),
+                    Err(error) => log::warn!("WebTransport media could not start: {error}"),
                 }
-                let mut video = lock(&worker_video);
-                video.mirror_ended();
-                video.mirror.ended();
+                lock(&worker_video).mirror_ended();
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
@@ -708,15 +720,119 @@ fn check_routes(
     Some(alarm)
 }
 
-async fn receive(
+/// When to try WebTransport again.
+#[derive(Default)]
+struct Retries {
+    tried: usize,
+}
+
+impl Retries {
+    /// WebTransport ended after it `played` that long.
+    fn next(&mut self, played: Duration, too_lossy: bool) -> Option<Duration> {
+        let last = RETRY_AFTER.len() - 1;
+        if played >= RETRY_AFTER[last] {
+            self.tried = 0;
+        }
+        if too_lossy {
+            // The link won't be better in a few seconds.
+            self.tried = self.tried.max(last);
+        }
+        let wait = RETRY_AFTER.get(self.tried).copied();
+        self.tried += 1;
+        wait
+    }
+}
+
+/// Plays from WebTransport, again with a new ticket when it failed. That needs
+/// a host that can pause its GameStream copy: others give no second ticket.
+async fn play(
     client: NvHttpClient,
-    offer: WebTransportMediaOffer,
-    sink_ready: oneshot::Receiver<VideoFormat>,
+    mut offer: WebTransportMediaOffer,
+    mut sink_ready: oneshot::Receiver<VideoFormat>,
+    video: &SharedVideo,
+    audio: Option<&SharedAudio>,
+) {
+    let mut started = Instant::now();
+    let mut result = receive(&client, &offer, &mut sink_ready, video, audio).await;
+    if result.is_err() && !sink_ready.is_terminated() {
+        // It failed before the stream was negotiated, which the next attempt needs.
+        lock(video).mirror_ended();
+        let _ = sink_ready.await;
+    }
+    let mut pictures = 0;
+    let mut retries = Retries::default();
+    loop {
+        if let Err(error) = result {
+            log::warn!("WebTransport media switched to GameStream: {error}");
+        }
+        let (offers, format, ended, wait) = {
+            let mut video = lock(video);
+            video.mirror_ended();
+            let played = if video.mirror_frames == pictures {
+                Duration::ZERO
+            } else {
+                started.elapsed()
+            };
+            pictures = video.mirror_frames;
+            let ended = video.fell_back.filter(|&at| at > started).unwrap_or_else(Instant::now);
+            (
+                video.offers.clone().filter(|_| offer.pause.is_some()),
+                video.format.filter(|&format| can_mirror(format)),
+                ended,
+                retries.next(played, video.leaving),
+            )
+        };
+        let (Some(offers), Some(format), Some(wait)) = (offers, format, wait) else {
+            return;
+        };
+        tokio::time::sleep_until((ended + wait).into()).await;
+        // Both routes may be down. The session ends if that lasts.
+        while lock(video).route != VideoRoute::GameStream {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if lock(video).closed {
+            return;
+        }
+        started = Instant::now();
+        result = match new_offer(&offers).await {
+            Some(new) => {
+                offer.endpoint.set_port(new.port);
+                offer.ticket = new.ticket;
+                offer.pause = Some(new.longest_gap);
+                {
+                    let mut video = lock(video);
+                    video.game.expect_new_mirror();
+                    video.route = VideoRoute::Starting(video.game);
+                }
+                receive(&client, &offer, std::future::ready(Ok(format)), video, audio).await
+            }
+            None => Err("the host gave no new ticket".into()),
+        };
+    }
+}
+
+async fn new_offer(offers: &MediaOfferRequester) -> Option<MediaOffer> {
+    offers.request();
+    let answer = async {
+        loop {
+            if let Some(offer) = offers.answer() {
+                break offer;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(ATTACH_TIMEOUT, answer).await.ok()
+}
+
+async fn receive(
+    client: &NvHttpClient,
+    offer: &WebTransportMediaOffer,
+    sink_ready: impl Future<Output = Result<VideoFormat, oneshot::error::RecvError>>,
     video: &SharedVideo,
     audio: Option<&SharedAudio>,
 ) -> WorkerResult<()> {
     // Connect alongside RTSP. Claim the encoder only when the negotiated sink is ready.
-    let connected = timeout(ATTACH_TIMEOUT, connect_paired_with_path(&client, offer.endpoint)).await;
+    let connected = timeout(ATTACH_TIMEOUT, connect_paired_with_path(client, offer.endpoint)).await;
     if connected.is_err() {
         let port = offer.endpoint.port();
         lock(video).reason.get_or_insert(GameStreamReason::NoAnswer { port });
@@ -746,7 +862,11 @@ async fn receive(
     let mut keyframes = KeyframeRequests::after_attach();
     let mut decoder_needs_keyframe = false;
     let mut reported_repairs = 0;
-    let (mut bytes, mut requests, mut taken) = (0, 0, Taken::default());
+    let mut taken = Taken::default();
+    // Earlier connections of this stream count too.
+    let before = lock(video).status().webtransport;
+    let (mut bytes, mut requests) = (before.bytes, before.keyframe_requests);
+    lock(video).leaving = false;
     let mut attached = Instant::now();
     let mut pause = lock(video)
         .pause
@@ -767,7 +887,7 @@ async fn receive(
         let (closed, game_video, started) = {
             let mut video = lock(video);
             video.mirror_bytes = bytes;
-            video.mirror_lost = taken.lost(&assembler);
+            video.mirror_lost = before.lost + taken.lost(&assembler);
             video.keyframe_requests = requests;
             (
                 video.closed,
@@ -791,6 +911,8 @@ async fn receive(
             }
             if since >= REJOIN_AFTER && pause.is_alive(now) {
                 log::info!("WebTransport works again");
+                // A keyframe that came while GameStream played was not compared.
+                decoder_needs_keyframe |= video.game.needs_keyframe();
                 video.route = VideoRoute::Starting(video.game);
                 (fell_back, yielding, attached) = (None, None, now);
                 continue;
@@ -850,7 +972,7 @@ async fn receive(
                 }
                 let repaired = assembler.repaired_fragments();
                 if repaired != reported_repairs {
-                    lock(video).repaired_fragments = repaired;
+                    lock(video).repaired_fragments = before.repaired + repaired;
                     reported_repairs = repaired;
                 }
                 let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, format.codec);
@@ -982,6 +1104,8 @@ mod tests {
                 game: GameStart::default(),
                 mirror: Arc::default(),
                 pause: None,
+                offers: None,
+                format: None,
                 leaving: false,
                 playing: Route::WebTransport,
                 reason: None,
@@ -996,6 +1120,7 @@ mod tests {
                 first_submit: None,
                 game_handoff: None,
                 fallbacks: 0,
+                fell_back: None,
                 on_first_submit: None,
                 closed: false,
             })),
@@ -1114,6 +1239,23 @@ mod tests {
     }
 
     #[test]
+    fn a_new_ticket_is_asked_for_after_5_15_and_60_seconds() {
+        const S: Duration = Duration::from_secs(1);
+        let mut retries = Retries::default();
+        let mut next = |played, too_lossy| retries.next(played * S, too_lossy).map(|wait| wait.as_secs());
+        assert_eq!(next(3600, false), Some(5));
+        assert_eq!(next(0, false), Some(15));
+        // It played, but not for long.
+        assert_eq!(next(20, false), Some(60));
+        // Then long enough to start over.
+        assert_eq!(next(61, false), Some(5));
+        // A link that loses too much gets one more chance, a minute later.
+        assert_eq!(next(10, true), Some(60));
+        assert_eq!(next(10, true), None);
+        assert_eq!(next(0, false), None);
+    }
+
+    #[test]
     fn the_host_time_wraps_with_the_90_khz_clock() {
         assert_eq!(host_time(1_000_000), 90_000);
         let wrap = (1_u64 << 32) * 100 / 9 + 1;
@@ -1223,6 +1365,10 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Link {
         Blocked,
+        /// Nothing the client sends arrives, as when its socket fails to send.
+        Mute,
+        /// The client's address changes, as with another network.
+        Moved,
         /// The mirror's packets from the host arrive this much later.
         Delayed(Duration),
         /// The host's packets share 1 Mbps.
@@ -1235,17 +1381,24 @@ mod tests {
 
     /// Forwards one client's datagrams as the link allows.
     async fn relay(outer: UdpSocket, host: SocketAddr, link: Arc<Mutex<Link>>) {
-        let inner = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        inner.connect(host).await.unwrap();
+        let connected = || async {
+            let inner = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            inner.connect(host).await.unwrap();
+            inner
+        };
+        let (mut inner, mut moved) = (connected().await, false);
         let (mut up, mut down) = ([0; 2048], [0; 2048]);
         let (mut client, mut late) = (None, std::collections::VecDeque::new());
         let mut random = 1_u32;
         loop {
+            if *lock(&link) == Link::Moved && !moved {
+                (inner, moved) = (connected().await, true);
+            }
             let due = late.front().map_or(Instant::now(), |&(due, _)| due);
             tokio::select! {
                 Ok((size, from)) = outer.recv_from(&mut up) => {
                     client = Some(from);
-                    if *lock(&link) != Link::Blocked {
+                    if !matches!(*lock(&link), Link::Blocked | Link::Mute) {
                         let _ = inner.send(&up[..size]).await;
                     }
                 }
@@ -1254,6 +1407,7 @@ mod tests {
                     let delay = match link {
                         Link::Blocked => continue,
                         Link::Delayed(delay) => delay,
+                        Link::Mute | Link::Moved => Duration::ZERO,
                         Link::Lossy(share) => {
                             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                             if (random >> 8) % 1000 < share {
@@ -1278,6 +1432,9 @@ mod tests {
 
     struct Mirror {
         source: EncodedSource,
+        /// Makes another offer for the same client.
+        offer_again: Box<dyn Fn() -> (MediaTicket, EncodedSource)>,
+        port: u16,
         link: Arc<Mutex<Link>>,
         video: Box<dyn VideoSink>,
         audio: Box<dyn AudioSink>,
@@ -1294,17 +1451,18 @@ mod tests {
         video: Box<dyn VideoSink>,
         audio: Box<dyn AudioSink>,
     ) -> Mirror {
-        start_mirror_of(format, link, video, audio, None).await
+        start_mirror_of(format, link, video, audio, None, Duration::ZERO).await
     }
 
     /// `pause` has the host's longest picture gap, if it can pause its GameStream
-    /// copy, and what the session gives the sink.
+    /// copy, and what the session gives the sink. RTSP takes `negotiated_after`.
     async fn start_mirror_of(
         format: VideoFormat,
         link: Link,
         video: Box<dyn VideoSink>,
         audio: Box<dyn AudioSink>,
-        pause: Option<(Option<Duration>, MediaPause)>,
+        pause: Option<(Option<Duration>, MediaPause, MediaOfferRequester)>,
+        negotiated_after: Duration,
     ) -> Mirror {
         let host = ClientIdentity::generate().unwrap();
         let client = Arc::new(ClientIdentity::generate().unwrap());
@@ -1320,10 +1478,12 @@ mod tests {
         let offer = WebTransportMediaOffer {
             endpoint: port.local_addr().unwrap(),
             ticket: ticket.to_bytes(),
-            pause: pause.as_ref().and_then(|(longest_gap, _)| *longest_gap),
+            pause: pause.as_ref().and_then(|(longest_gap, ..)| *longest_gap),
         };
+        let port_number = offer.endpoint.port();
         let link = Arc::new(Mutex::new(link));
         tokio::spawn(relay(port, listener.local_addr().unwrap(), link.clone()));
+        let (offers, certificate) = (listener.media_offers(), client.cert_der().to_vec());
         tokio::spawn(listener.run(std::future::pending()));
         let (mut video, mut audio, playback) = MirrorPlayback::start(
             NvHttpClient::new("127.0.0.1", 0, client).with_server_cert(Some(host.cert_der().to_vec())),
@@ -1333,13 +1493,17 @@ mod tests {
             true,
             || {},
         );
+        tokio::time::sleep(negotiated_after).await;
         audio.setup(&AudioFormat::stereo()).unwrap();
-        if let Some((_, pause)) = pause {
+        if let Some((_, pause, offers)) = pause {
             video.attach_media_pause(pause);
+            video.attach_media_offers(offers);
         }
         video.setup(format, 1280, 720, 60).unwrap();
         Mirror {
             source,
+            offer_again: Box::new(move || offers.prepare(&certificate).unwrap()),
+            port: port_number,
             link,
             video,
             audio,
