@@ -276,10 +276,13 @@ impl RoutedAudio {
             match (route, packet.is_empty()) {
                 (Route::WebTransport, false) => self.handoff.note_mirror_packet(now),
                 (Route::GameStream, false) => {
-                    if self.handoff.start_game_stream(now)
-                        && let Err(error) = self.sink.reset_decoder()
-                    {
-                        log::warn!("unable to reset Opus at the GameStream handoff: {error}");
+                    if self.handoff.start_game_stream(now) {
+                        if let Err(error) = self.sink.reset_decoder() {
+                            log::warn!("unable to reset Opus at the GameStream handoff: {error}");
+                        }
+                        for packet in self.handoff.take_missed() {
+                            self.play(route, &packet, now);
+                        }
                     }
                 }
                 // A packet lost on GameStream can't replace the mirror.
@@ -287,6 +290,8 @@ impl RoutedAudio {
                 _ => {}
             }
             self.play(route, packet, now);
+        } else if route == Route::GameStream {
+            self.handoff.keep_game_packet(packet, now);
         }
         for packet in self.handoff.join_mirror(video_route, route, packet, now) {
             self.play(Route::WebTransport, &packet, now);

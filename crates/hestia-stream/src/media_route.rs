@@ -20,6 +20,9 @@ const MAX_MIRROR_LAG: i32 = 2;
 const OPUS_HISTORY: usize = 24;
 /// The most packets either route may be behind when audio moves to the mirror.
 const MAX_OPUS_SHIFT: usize = 8;
+/// How many of GameStream's latest packets fill the playback buffer when audio
+/// goes back to it. 40 ms of 5 ms packets, about what the buffer held before.
+const OPUS_REFILL: usize = 8;
 /// Packets both routes must agree on before audio moves to the mirror.
 const OPUS_MATCHES: usize = 4;
 
@@ -326,6 +329,8 @@ pub struct AudioHandoff {
     /// Mirror packets still to skip because GameStream played them.
     skip: usize,
     last_mirror_packet: Option<Instant>,
+    /// GameStream's latest packets while the mirror plays, oldest first.
+    standby: VecDeque<(Instant, Vec<u8>)>,
     first_game_packet: Option<Instant>,
     gap: Option<Duration>,
 }
@@ -401,6 +406,17 @@ impl AudioHandoff {
         self.last_mirror_packet = Some(now);
     }
 
+    /// Keeps a GameStream packet that [`accepts`](Self::accepts) refused.
+    pub fn keep_game_packet(&mut self, packet: &[u8], now: Instant) {
+        if !self.on_mirror {
+            return;
+        }
+        if self.standby.len() == OPUS_REFILL {
+            self.standby.pop_front();
+        }
+        self.standby.push_back((now, packet.to_vec()));
+    }
+
     /// The first packet GameStream played after the mirror.
     pub fn first_game_packet(&self) -> Option<Instant> {
         self.first_game_packet
@@ -416,8 +432,19 @@ impl AudioHandoff {
             return false;
         }
         self.first_game_packet = Some(now);
-        self.gap = self.last_mirror_packet.take().map(|last| now - last);
+        let last = self.last_mirror_packet.take();
+        self.gap = last.map(|last| now - last);
+        self.standby.retain(|&(at, _)| last.is_none_or(|last| at > last));
         true
+    }
+
+    /// The packets to play before the one that [`start_game_stream`] is for.
+    /// The playback buffer ran dry in the gap, and packets that come in real
+    /// time never fill it again, so later jitter would be heard.
+    ///
+    /// [`start_game_stream`]: Self::start_game_stream
+    pub fn take_missed(&mut self) -> impl Iterator<Item = Vec<u8>> + use<> {
+        std::mem::take(&mut self.standby).into_iter().map(|(_, packet)| packet)
     }
 }
 
@@ -809,6 +836,29 @@ mod tests {
         assert!(!audio.accepts(video, Game, now));
         assert!(audio.accepts(VideoRoute::GameStream, Game, now));
         assert!(!audio.accepts(VideoRoute::GameStream, Mirror, now));
+    }
+
+    #[test]
+    fn gamestream_audio_starts_with_the_latest_packets_missed_in_the_gap() {
+        let start = Instant::now();
+        let mut audio = audio_on_mirror(start + Duration::from_millis(100));
+        for packet in 0..40u8 {
+            audio.keep_game_packet(&[packet], start + Duration::from_millis(5 * u64::from(packet) + 1));
+        }
+        assert!(audio.start_game_stream(start + Duration::from_millis(200)));
+        assert_eq!(
+            audio.take_missed().flatten().collect::<Vec<_>>(),
+            (32..40).collect::<Vec<_>>()
+        );
+        assert_eq!(audio.take_missed().count(), 0);
+
+        // The mirror played what came before its last packet.
+        let mut audio = audio_on_mirror(start + Duration::from_millis(100));
+        for packet in 0..22u8 {
+            audio.keep_game_packet(&[packet], start + Duration::from_millis(5 * u64::from(packet) + 1));
+        }
+        assert!(audio.start_game_stream(start + Duration::from_millis(110)));
+        assert_eq!(audio.take_missed().flatten().collect::<Vec<_>>(), [20, 21]);
     }
 
     #[test]
