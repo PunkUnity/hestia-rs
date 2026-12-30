@@ -61,6 +61,8 @@ pub struct AudioConfig {
     pub format: AudioFormat,
     /// `(rikey, rikeyid)` when the host encrypts audio.
     pub decrypt: Option<([u8; 16], u32)>,
+    /// Set while the host was told not to send audio.
+    pub paused: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Default)]
@@ -246,7 +248,13 @@ fn receive_loop(
                 reorder.push(seq, opus, now, &mut released);
             }
             Some(_) => continue,
-            None => reorder.release(now, &mut released),
+            None => {
+                if cfg.paused.load(Ordering::Relaxed) {
+                    // The next packet doesn't end a silence of the link.
+                    last_arrival = None;
+                }
+                reorder.release(now, &mut released);
+            }
         }
         for packet in released.drain(..) {
             match tx.try_send(packet) {
@@ -512,5 +520,40 @@ mod tests {
         assert_eq!(c.arrival_gaps_50ms.load(Ordering::Relaxed), 2);
         assert_eq!(c.arrival_gaps_100ms.load(Ordering::Relaxed), 1);
         assert_eq!(c.max_arrival_gap_us.load(Ordering::Relaxed), 120_000);
+    }
+
+    #[test]
+    fn a_paused_copy_is_no_silence_of_the_link() {
+        struct Null;
+        impl AudioSink for Null {
+            fn setup(&mut self, _: &AudioFormat) -> Result<(), String> {
+                Ok(())
+            }
+            fn submit(&mut self, _: &[u8]) {}
+        }
+
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let paused = Arc::new(AtomicBool::new(false));
+        let config = AudioConfig {
+            remote: host.local_addr().unwrap(),
+            local: None,
+            ping_payload: None,
+            format: AudioFormat::stereo(),
+            decrypt: None,
+            paused: paused.clone(),
+        };
+        let receiver = AudioReceiver::start(config, Box::new(Null)).unwrap();
+        let client = host.recv_from(&mut [0; 64]).unwrap().1;
+        for (seq, pause) in [(0, true), (1, false), (2, false)] {
+            let mut packet = [0; RTP_HEADER_LEN + 1];
+            (packet[1], packet[3]) = (PT_OPUS, seq);
+            host.send_to(&packet, client).unwrap();
+            paused.store(pause, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let counters = receiver.counters.clone();
+        receiver.stop();
+        assert_eq!(counters.packets.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.arrival_gaps_100ms.load(Ordering::Relaxed), 1);
     }
 }

@@ -16,7 +16,7 @@ use log::{debug, info, warn};
 
 use crate::enet::{self, Delivery, EnetClient, Event};
 use crate::input::{EncodedInput, MotionSensor};
-use crate::sink::HdrStaticMetadata;
+use crate::sink::{HdrStaticMetadata, PausedTracks};
 
 /// Channels (one per input class keeps them from blocking each other).
 pub const CHANNEL_GENERIC: u8 = 0x00;
@@ -50,6 +50,9 @@ pub const PT_LOSS_STATS: u16 = 0x0201;
 /// the client's model of the rate and the host's actual rate diverged until
 /// the next change.
 pub const PT_BITRATE: u16 = 0x5507;
+/// Which GameStream tracks the host pauses while another route plays them, in
+/// one byte. Only for a host that said it can.
+const PT_MEDIA_PAUSE: u16 = 0x5508;
 const PT_FRAME_FEC_STATUS: u16 = 0x5502;
 const PT_ENCRYPTED: u16 = 0x0001;
 /// Input-latency measurement (chain-audit P8): the client timestamps this
@@ -297,6 +300,12 @@ impl ControlStream {
     pub fn report_bitrate(&self, kbps: u32) -> io::Result<()> {
         let payload = Self::bitrate_payload(kbps);
         self.send(PT_BITRATE, &payload, CHANNEL_GENERIC, Delivery::Reliable)
+    }
+
+    /// Pauses these GameStream tracks and has the host send the others again.
+    pub fn pause_media(&self, tracks: PausedTracks) -> io::Result<()> {
+        debug!("GameStream copy paused: {tracks:?}");
+        self.send(PT_MEDIA_PAUSE, &[tracks.byte()], CHANNEL_URGENT, Delivery::Reliable)
     }
 
     pub fn round_trip(&self) -> (u32, u32) {

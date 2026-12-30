@@ -23,8 +23,11 @@ const MAX_OPUS_SHIFT: usize = 8;
 /// How many of GameStream's latest packets fill the playback buffer when audio
 /// goes back to it. 40 ms of 5 ms packets, about what the buffer held before.
 const OPUS_REFILL: usize = 8;
-/// Packets both routes must agree on before audio moves to the mirror.
+/// Packets both routes must agree on before audio moves to the mirror, and
+/// those GameStream must be ahead when audio alone goes back to it.
 const OPUS_MATCHES: usize = 4;
+/// How long audio stays on GameStream after the mirror failed.
+const OPUS_REJOIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -68,7 +71,19 @@ pub struct GameStart {
 }
 
 impl GameStart {
-    fn play(&mut self, frame: &EncodedFrame, now: Instant) {
+    /// GameStream took over from the mirror, which played on `route`.
+    pub fn after(route: VideoRoute) -> Self {
+        let offset = match route {
+            VideoRoute::CatchingUp(mirror, _) | VideoRoute::WebTransport(mirror) => mirror.offset,
+            _ => None,
+        };
+        Self {
+            offset,
+            ..Self::default()
+        }
+    }
+
+    pub fn play(&mut self, frame: &EncodedFrame, now: Instant) {
         // GameStream numbers its pictures from 1.
         if frame.frame_number != self.last.map_or(1, |last| last.wrapping_add(1)) {
             self.resumed = Some(now);
@@ -119,6 +134,8 @@ pub struct OnMirror {
     keyframe: Option<(u64, u32)>,
     /// Since when GameStream has a picture that the mirror hasn't delivered.
     behind: Option<Instant>,
+    /// GameStream takes over as soon as it can continue.
+    yields: bool,
 }
 
 impl OnMirror {
@@ -130,6 +147,7 @@ impl OnMirror {
             offset: None,
             keyframe: None,
             behind: None,
+            yields: false,
         }
     }
 
@@ -142,10 +160,8 @@ impl OnMirror {
         }
     }
 
-    /// Notes a GameStream picture. Returns whether GameStream went on while the
-    /// mirror stopped. After a pause on both routes, the mirror's copy of the
-    /// next picture may just be the later one.
-    fn stopped(&mut self, frame: &EncodedFrame, now: Instant) -> bool {
+    /// How many pictures GameStream is ahead with this one, if that is known.
+    fn ahead(&mut self, frame: &EncodedFrame) -> Option<i32> {
         if frame.keyframe
             && self.offset.is_none()
             && let Some((hash, number)) = self.keyframe
@@ -153,12 +169,17 @@ impl OnMirror {
         {
             self.offset = Some(frame.frame_number.wrapping_sub(number));
         }
-        // How many pictures GameStream is ahead. Without an offset, every picture counts.
-        let ahead = self
-            .offset
-            .map(|offset| frame.frame_number.wrapping_sub(self.number.wrapping_add(offset)) as i32);
+        self.offset
+            .map(|offset| frame.frame_number.wrapping_sub(self.number.wrapping_add(offset)) as i32)
+    }
+
+    /// Notes a GameStream picture. Returns whether GameStream went on while the
+    /// mirror stopped. After a pause on both routes, the mirror's copy of the
+    /// next picture may just be the later one.
+    fn stopped(&mut self, frame: &EncodedFrame, ahead: Option<i32>, now: Instant) -> bool {
         let skipped = self.game.is_some_and(|game| frame.frame_number != game.wrapping_add(1));
         self.game = Some(frame.frame_number);
+        // Without an offset, every picture counts.
         if ahead.is_none_or(|ahead| ahead > 0) {
             // Pictures lost on both routes show that the host didn't pause.
             let missed = skipped && ahead != Some(1);
@@ -227,7 +248,12 @@ impl VideoRoute {
                 VideoAction::Decode
             }
             (Self::CatchingUp(mirror, _) | Self::WebTransport(mirror), Route::GameStream) => {
-                if mirror.stopped(frame, now) {
+                let ahead = mirror.ahead(frame);
+                // The picture after the mirror's last one needs no keyframe.
+                if mirror.yields && (ahead == Some(1) || keyframe && ahead.is_none_or(|ahead| ahead > 0)) {
+                    *self = Self::GameStream;
+                    VideoAction::Decode
+                } else if mirror.stopped(frame, ahead, now) {
                     self.begin_fallback(keyframe)
                 } else {
                     VideoAction::Skip
@@ -254,6 +280,19 @@ impl VideoRoute {
         } else {
             *self = Self::WaitingForGameStreamKeyframe;
             VideoAction::RequestKeyframe
+        }
+    }
+
+    /// While `yields`, GameStream takes over at its next picture that can
+    /// follow the mirror's last one. The mirror plays on until then.
+    pub fn yield_to_game_stream(&mut self, yields: bool) {
+        if let Self::CatchingUp(mirror, _) | Self::WebTransport(mirror) = self {
+            if yields {
+                // GameStream comes back from a pause, not from losses.
+                mirror.game = None;
+                mirror.behind = None;
+            }
+            mirror.yields = yields;
         }
     }
 
@@ -318,7 +357,7 @@ impl OtherRoute {
 }
 
 /// Chooses the audio route. GameStream plays until the mirror can continue at
-/// the exact next packet, and plays again for good once the mirror fails.
+/// the exact next packet, and plays again once the mirror fails.
 #[derive(Default)]
 pub struct AudioHandoff {
     /// The latest packets of each route while GameStream plays, oldest first.
@@ -332,6 +371,8 @@ pub struct AudioHandoff {
     /// GameStream's latest packets while the mirror plays, oldest first.
     standby: VecDeque<(Instant, Vec<u8>)>,
     first_game_packet: Option<Instant>,
+    /// When audio may move to the mirror again.
+    rejoin: Option<Instant>,
     gap: Option<Duration>,
 }
 
@@ -343,12 +384,19 @@ impl AudioHandoff {
         }
         match video {
             VideoRoute::GameStream => route == Route::GameStream,
-            VideoRoute::FallbackPending | VideoRoute::WaitingForGameStreamKeyframe if route == Route::GameStream => {
+            _ if route == Route::GameStream => {
                 // Keep mirror Opus while it is healthy, even when video needs a keyframe.
-                self.last_mirror_packet
-                    .is_none_or(|last| now.duration_since(last) >= OPUS_STALL_TIMEOUT)
+                let Some(last) = self.last_mirror_packet else {
+                    return true;
+                };
+                let ended = matches!(
+                    video,
+                    VideoRoute::FallbackPending | VideoRoute::WaitingForGameStreamKeyframe
+                );
+                // While the mirror carries video, both routes may just have been silent.
+                now.duration_since(last) >= OPUS_STALL_TIMEOUT
+                    && (ended || self.standby.iter().filter(|(at, _)| *at > last).count() >= OPUS_MATCHES)
             }
-            _ if route == Route::GameStream => false,
             _ if self.skip > 0 => {
                 self.skip -= 1;
                 self.last_mirror_packet = Some(now);
@@ -362,7 +410,7 @@ impl AudioHandoff {
     /// carries video and both routes line up, the mirror plays from then on.
     /// Returns the mirror packets that already follow GameStream's last one.
     pub fn join_mirror(&mut self, video: VideoRoute, route: Route, packet: &[u8], now: Instant) -> Vec<Vec<u8>> {
-        if self.on_mirror || self.first_game_packet.is_some() || video == VideoRoute::GameStream {
+        if self.on_mirror || self.rejoin.is_some_and(|at| now < at) || video == VideoRoute::GameStream {
             return Vec::new();
         }
         let history = match route {
@@ -431,7 +479,8 @@ impl AudioHandoff {
         if !std::mem::take(&mut self.on_mirror) {
             return false;
         }
-        self.first_game_packet = Some(now);
+        self.first_game_packet.get_or_insert(now);
+        self.rejoin = Some(now + OPUS_REJOIN);
         let last = self.last_mirror_packet.take();
         self.gap = last.map(|last| now - last);
         self.standby.retain(|&(at, _)| last.is_none_or(|last| at > last));
@@ -877,5 +926,104 @@ mod tests {
         // The mirror can't take over again.
         assert!(hear(&mut audio, (0..8).flat_map(|at| [(Game, at), (Mirror, at)])).len() == 8);
         assert!(!audio.on_mirror());
+    }
+
+    #[test]
+    fn a_mirror_that_yields_plays_until_gamestream_can_continue() {
+        let ms = Duration::from_millis;
+        let (mut choice, last) = on_mirror(Instant::now(), 0);
+        assert_eq!(select(&mut choice, Game, 61, false, last + ms(16)), VideoAction::Skip);
+        assert_eq!(
+            select(&mut choice, Mirror, 61, false, last + ms(17)),
+            VideoAction::Decode
+        );
+        choice.yield_to_game_stream(true);
+        // A keyframe that the mirror has played already is no step back.
+        assert_eq!(select(&mut choice, Mirror, 62, KEY, last + ms(33)), VideoAction::Decode);
+        assert_eq!(select(&mut choice, Game, 62, KEY, last + ms(34)), VideoAction::Skip);
+        assert_eq!(
+            select(&mut choice, Mirror, 63, false, last + ms(50)),
+            VideoAction::Decode
+        );
+        assert_eq!(select(&mut choice, Game, 63, false, last + ms(51)), VideoAction::Skip);
+        // Both have this one in order, so whichever comes first goes on.
+        assert_eq!(select(&mut choice, Game, 64, false, last + ms(66)), VideoAction::Decode);
+        assert_eq!(choice, VideoRoute::GameStream);
+        assert_eq!(select(&mut choice, Mirror, 64, false, last + ms(67)), VideoAction::Skip);
+
+        // A silent mirror doesn't hold a new keyframe up.
+        let (mut choice, last) = on_mirror(Instant::now(), 0);
+        choice.yield_to_game_stream(true);
+        assert_eq!(select(&mut choice, Game, 70, false, last + ms(160)), VideoAction::Skip);
+        assert_eq!(select(&mut choice, Game, 71, KEY, last + ms(176)), VideoAction::Decode);
+
+        // It came back before GameStream did, and gets its time.
+        let (mut choice, last) = on_mirror(Instant::now(), 0);
+        choice.yield_to_game_stream(true);
+        choice.yield_to_game_stream(false);
+        assert_eq!(select(&mut choice, Game, 90, KEY, last + ms(480)), VideoAction::Skip);
+        assert_eq!(
+            select(&mut choice, Mirror, 90, KEY, last + ms(560)),
+            VideoAction::Decode
+        );
+    }
+
+    #[test]
+    fn a_mirror_that_works_again_continues_at_the_next_picture() {
+        let ms = Duration::from_millis;
+        let (before, last) = on_mirror(Instant::now(), 0);
+        let mut game = GameStart::after(before);
+        for number in 80..100 {
+            game.play(&picture(Game, number, number == 80), last + ms(16) * (number - 60));
+        }
+        let mut choice = VideoRoute::Starting(game);
+        let now = last + ms(700);
+        // GameStream needs no keyframe, and what it played doesn't come again.
+        assert_eq!(select(&mut choice, Game, 100, false, now), VideoAction::Decode);
+        assert_eq!(select(&mut choice, Mirror, 80, KEY, now), VideoAction::Skip);
+        assert_eq!(select(&mut choice, Mirror, 101, false, now), VideoAction::Decode);
+        assert_eq!(select(&mut choice, Game, 101, false, now), VideoAction::Skip);
+    }
+
+    #[test]
+    fn audio_alone_falls_back_while_the_mirror_carries_video() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let video = ON_MIRROR(start);
+        let mut audio = audio_on_mirror(start);
+        let heard = (1..60).find(|&packet| {
+            let now = start + ms(5) * packet;
+            let accepted = audio.accepts(video, Game, now);
+            if !accepted {
+                audio.keep_game_packet(&[packet as u8], now);
+            }
+            accepted
+        });
+        assert_eq!(heard, Some(24));
+        assert!(audio.start_game_stream(start + ms(120)));
+
+        // After a pause on both routes the mirror may just be the later one.
+        let mut audio = audio_on_mirror(start);
+        for packet in 0..4 {
+            let now = start + ms(500 + 5 * packet);
+            assert!(!audio.accepts(video, Game, now));
+            audio.keep_game_packet(&[0], now);
+        }
+        assert!(audio.accepts(video, Mirror, start + ms(516)));
+    }
+
+    #[test]
+    fn audio_moves_to_the_mirror_again_after_a_while() {
+        let start = Instant::now();
+        let mut audio = audio_on_mirror(start);
+        assert!(audio.start_game_stream(start));
+        for (after, on_mirror) in [(Duration::from_secs(4), false), (OPUS_REJOIN, true)] {
+            for packet in 0..8 {
+                for route in [Game, Mirror] {
+                    audio.join_mirror(ON_MIRROR(start), route, &[packet], start + after);
+                }
+            }
+            assert_eq!(audio.on_mirror(), on_mirror, "{after:?}");
+        }
     }
 }

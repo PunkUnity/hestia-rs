@@ -996,6 +996,7 @@ mod tests {
             media: WebTransportMediaOffer {
                 endpoint: "[2001:db8::1]:47990".parse().unwrap(),
                 ticket: [0xab; 16],
+                pause: None,
             },
             certificate_sha256: [0x34; 32],
             websocket_url: None,

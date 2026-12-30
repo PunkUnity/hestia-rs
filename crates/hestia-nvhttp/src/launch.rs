@@ -1,5 +1,7 @@
 //! `/launch` and `/resume`.
 
+use std::time::Duration;
+
 use hestia_crypto::{hex, pairing::random_bytes};
 use url::Url;
 
@@ -190,6 +192,9 @@ impl LaunchRequest {
 pub struct WebTransportMediaOffer {
     pub endpoint: std::net::SocketAddr,
     pub ticket: [u8; 16],
+    /// The longest time between two pictures of a still screen, from a host
+    /// that can pause its GameStream copy of the stream.
+    pub pause: Option<Duration>,
 }
 
 impl std::fmt::Debug for WebTransportMediaOffer {
@@ -202,7 +207,12 @@ impl std::fmt::Debug for WebTransportMediaOffer {
 
 impl WebTransportMediaOffer {
     pub(crate) fn from_launch(root: &crate::xml::Element, peer: std::net::SocketAddr) -> Option<Self> {
-        Self::parse(root, peer, "hestiaWebTransportPort", "hestiaWebTransportTicket")
+        let mut offer = Self::parse(root, peer, "hestiaWebTransportPort", "hestiaWebTransportTicket")?;
+        offer.pause = root
+            .child_text("hestiaWebTransportPause")
+            .and_then(|text| text.parse().ok())
+            .map(|ms: u32| Duration::from_millis(ms.into()));
+        Some(offer)
     }
 
     fn parse(
@@ -218,7 +228,11 @@ impl WebTransportMediaOffer {
         }
         let ticket = hex::decode(text)?.try_into().ok()?;
         peer.set_port(port);
-        Some(Self { endpoint: peer, ticket })
+        Some(Self {
+            endpoint: peer,
+            ticket,
+            pause: None,
+        })
     }
 }
 
@@ -354,5 +368,27 @@ mod tests {
                 .iter()
                 .any(|(key, value)| *key == "preferVulkanVideo" && value == "1")
         );
+    }
+
+    #[test]
+    fn a_media_offer_says_whether_the_host_can_pause() {
+        let peer = "192.0.2.7:47984".parse().unwrap();
+        let ticket = "07".repeat(16);
+        for (pause, expected) in [
+            ("", None),
+            ("<hestiaWebTransportPause>84</hestiaWebTransportPause>", Some(84)),
+            ("<hestiaWebTransportPause>-1</hestiaWebTransportPause>", None),
+            ("<hestiaWebTransportPause>soon</hestiaWebTransportPause>", None),
+        ] {
+            let reply = format!(
+                "<root><hestiaWebTransportPort>48003</hestiaWebTransportPort>\
+                 <hestiaWebTransportTicket>{ticket}</hestiaWebTransportTicket>{pause}</root>"
+            );
+            let root = crate::xml::parse(&reply).unwrap();
+            let offer = WebTransportMediaOffer::from_launch(&root, peer).unwrap();
+            assert_eq!(offer.endpoint, "192.0.2.7:48003".parse().unwrap());
+            assert_eq!(offer.ticket, [7; 16]);
+            assert_eq!(offer.pause, expected.map(Duration::from_millis), "{pause}");
+        }
     }
 }

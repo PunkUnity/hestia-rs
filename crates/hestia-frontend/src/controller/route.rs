@@ -26,7 +26,7 @@ pub(super) fn request(settings: &StreamSettings, metered: Option<bool>) -> (Medi
         return (MediaMirrorRequest::Off, None);
     }
     let why = if metered == Some(true) {
-        // The host sends the stream on both routes.
+        // The host sends the stream on both routes, at least at first.
         "metered network"
     } else if settings.audio != AudioLayout::Stereo {
         "no surround sound over WebTransport"
@@ -54,6 +54,7 @@ fn reason(why: GameStreamReason, format: Option<&VideoFormat>) -> String {
         },
         GameStreamReason::NotReady => "WebTransport did not start".into(),
         GameStreamReason::FellBack => "WebTransport stopped".into(),
+        GameStreamReason::TooLossy => "WebTransport lost or delayed too much".into(),
     }
 }
 

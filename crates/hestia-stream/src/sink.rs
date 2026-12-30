@@ -166,6 +166,33 @@ impl fmt::Debug for KeyframeRequester {
     }
 }
 
+/// The GameStream tracks that the host does not send.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PausedTracks {
+    pub video: bool,
+    pub audio: bool,
+}
+
+impl PausedTracks {
+    pub(crate) fn byte(self) -> u8 {
+        u8::from(self.video) | u8::from(self.audio) << 1
+    }
+}
+
+/// Lets the other route of a sink have the host pause its GameStream copy.
+#[derive(Clone)]
+pub struct MediaPause(Arc<dyn Fn(PausedTracks) + Send + Sync>);
+
+impl MediaPause {
+    pub fn new(f: impl Fn(PausedTracks) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn set(&self, tracks: PausedTracks) {
+        (self.0)(tracks)
+    }
+}
+
 /// `submit` runs on the network receive thread: implementations must not
 /// block on decoding there (queue the frame and decode elsewhere).
 pub trait VideoSink: Send {
@@ -190,6 +217,8 @@ pub trait VideoSink: Send {
     fn attach_hdr_metadata(&mut self, _source: HdrMetadataSource) {}
     /// Reports a permanent sink failure from the decoder thread.
     fn attach_failure_handler(&mut self, _handler: Box<dyn Fn(String) + Send>) {}
+    /// Called before setup, unless the control stream is not encrypted.
+    fn attach_media_pause(&mut self, _pause: MediaPause) {}
     /// A second route that feeds the same decoder. While it plays, the session
     /// goes on without video of its own.
     fn other_route(&self) -> Option<Arc<OtherRoute>> {

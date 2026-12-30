@@ -327,8 +327,10 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   touch and orientation apply across hosts on this device.
 - **Network**: **Streaming protocol** is GameStream unless you choose
   WebTransport, which is experimental and applies to all hosts. It needs a
-  Hermes with WebTransport turned on. GameStream keeps running next to it and
-  takes over when WebTransport fails, so it uses about twice the data for now.
+  Hermes with WebTransport turned on. GameStream stays ready and takes over when
+  WebTransport fails or loses too many pictures. A Hermes that can pause its
+  GameStream copy does so after two seconds. Others send both, about twice the
+  data.
   HDR, AV1, PyroWave, surround sound and, on Android, metered networks stay on
   GameStream. The statistics overlay and the session report say which one plays
   and why.
@@ -582,7 +584,8 @@ GameStream at a fresh keyframe if the mirror stalls. GameStream carries
 audio and control. The report records the first picture submitted to the
 video sink and the number submitted from each route. The transport time
 series describes GameStream. The experimental session receives both video
-paths until fallback.
+paths at first. A Hermes that can pause its GameStream copy does so while
+WebTransport plays, and sends it again when WebTransport goes silent.
 
 To route stereo Opus with the mirrored video, use `--webtransport-media`.
 Add `--audio` and the `audio` build feature for desktop playback.

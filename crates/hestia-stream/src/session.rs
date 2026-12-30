@@ -16,7 +16,7 @@ use crate::input::{self, InputEvent};
 use crate::microphone::MicrophoneSender;
 use crate::rtsp::{self, HandshakeConfig, Negotiated};
 use crate::sdp;
-use crate::sink::{AudioSink, HdrMetadataSource, VideoSink};
+use crate::sink::{AudioSink, HdrMetadataSource, MediaPause, VideoSink};
 use crate::video::{RoundTrip, VideoConfig, VideoCounters, VideoFeedback, VideoReceiver};
 use crate::{APP_CLOSED, SessionListener, StreamConfig, StreamError, StreamEvent, StreamStage, StreamStats};
 
@@ -113,6 +113,21 @@ impl StreamSession {
             .map_err(|e| StreamError::Io(fail(StreamStage::Control, format!("START: {e}"))))?;
         let control = Arc::new(control);
 
+        let audio_paused = Arc::new(AtomicBool::new(false));
+        if encrypted_control {
+            // Not kept alive by the sink: the connection ends with its last handle.
+            let control = Arc::downgrade(&control);
+            let audio_paused = audio_paused.clone();
+            video_sink.attach_media_pause(MediaPause::new(move |tracks| {
+                audio_paused.store(tracks.audio, Ordering::Relaxed);
+                if let Some(control) = control.upgrade()
+                    && let Err(e) = control.pause_media(tracks)
+                {
+                    warn!("could not pause or resume the GameStream copy: {e}");
+                }
+            }));
+        }
+
         stage(StreamStage::Video);
         let announced_packet_size = if negotiated.encryption_enabled & sdp::SS_ENC_VIDEO != 0 {
             negotiated.packet_size - sdp::ENC_VIDEO_HEADER_LEN
@@ -167,6 +182,7 @@ impl StreamSession {
                 decrypt: negotiated
                     .audio_encrypted
                     .then_some((config.remote_input_key, config.remote_input_key_id)),
+                paused: audio_paused,
             },
             audio_sink,
         ) {
@@ -1096,5 +1112,53 @@ mod tests {
         let (probe, _) = requests.next().expect("IDR probe for stalled video");
         assert!(types[probe + 1..].contains(&crate::control::PT_PERIODIC_PING));
         session.stop();
+    }
+
+    #[test]
+    fn a_sink_with_another_route_can_pause_the_hosts_copy() {
+        struct Pausing(Arc<Mutex<Option<MediaPause>>>);
+        impl VideoSink for Pausing {
+            fn attach_media_pause(&mut self, pause: MediaPause) {
+                *self.0.lock().unwrap() = Some(pause);
+            }
+            fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                assert!(self.0.lock().unwrap().is_some());
+                Ok(())
+            }
+            fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+                SubmitResult::Ok
+            }
+        }
+
+        let key = [0x17; 16];
+        let host = MockHost::start_on(std::net::Ipv4Addr::LOCALHOST.into(), key, vec![frame(0, 300)], 1392);
+        let pause = Arc::new(Mutex::new(None));
+        let session = StreamSession::start(
+            test_config(&host, key),
+            Box::new(Pausing(pause.clone())),
+            Box::new(NoAudio),
+            Arc::new(Events(Mutex::default())),
+        )
+        .expect("session starts");
+        let pause = pause.lock().unwrap().take().unwrap();
+        let tracks = |video, audio| crate::sink::PausedTracks { video, audio };
+        pause.set(tracks(true, false));
+        pause.set(tracks(true, true));
+        pause.set(tracks(false, false));
+        let sent = || -> Vec<Vec<u8>> {
+            let messages = host.control_messages.lock().unwrap();
+            let messages = messages.iter().filter(|(kind, _)| *kind == 0x5508);
+            messages.map(|(_, payload)| payload.clone()).collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sent().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sent(), [[1], [3], [0]]);
+        // The session ends although the sink still holds this.
+        let control = Arc::downgrade(&session.control);
+        session.stop();
+        assert!(control.upgrade().is_none());
+        pause.set(tracks(true, true));
     }
 }

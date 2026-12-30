@@ -254,6 +254,8 @@ struct HostState {
     tools_answers: u32,
     stream: Option<MockHost>,
     webtransport: WebTransport,
+    /// The host says that it can pause its GameStream copy. It never does.
+    can_pause: bool,
     /// Whether each `/launch` and `/resume` asked for WebTransport.
     asked_for_webtransport: Vec<bool>,
     /// What serves the latest offer.
@@ -640,7 +642,10 @@ fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: 
         WebTransport::NotOffered => None,
         offered => Some(Mirror::start(offered == WebTransport::Works)),
     };
-    let offer = state.mirror.as_ref().filter(|_| asked).map(Mirror::offer);
+    let mut offer = state.mirror.as_ref().filter(|_| asked).map(Mirror::offer);
+    if let Some(offer) = offer.as_mut().filter(|_| state.can_pause) {
+        offer.push_str("<hestiaWebTransportPause>84</hestiaWebTransportPause>");
+    }
     let key = hestia_crypto::hex::decode(parameter(target, "rikey")).unwrap();
     let key: [u8; 16] = key.try_into().unwrap();
     let packet_size = hestia_core::stream::StreamConfig::LAN_PACKET_SIZE as usize;
@@ -983,6 +988,27 @@ fn a_stream_on_webtransport_goes_on_when_that_is_blocked() {
     ] {
         assert!(report.contains(text), "no {text:?} in {report}");
     }
+}
+
+#[test]
+fn a_host_that_can_pause_its_gamestream_copy_is_asked_to() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Works);
+    app.host.state().can_pause = true;
+    app.controller.launch(APP);
+    let asked = || -> Vec<Vec<u8>> {
+        let state = app.host.state();
+        let stream = state.stream.as_ref();
+        let messages = stream.map(|stream| stream.control_messages.lock().unwrap().clone());
+        let pauses = messages.into_iter().flatten().filter(|message| message.0 == 0x5508);
+        pauses.map(|message| message.1).collect()
+    };
+    // Only the video: this host's sound stays on GameStream.
+    app.until("pause of the GameStream video", || asked() == [[1]]);
+    app.wait_stats("  ·  WebTransport  ·  ");
+    let mirror_blocked = app.host.state().mirror.as_ref().unwrap().blocked.clone();
+    mirror_blocked.store(true, Ordering::Relaxed);
+    app.wait_stats("GameStream (WebTransport stopped)");
+    assert_eq!(asked(), [[1], [0]]);
 }
 
 #[test]
