@@ -28,7 +28,9 @@ const VIDEO_TIME_PER_BYTE: Duration = Duration::from_nanos(2_600);
 /// Holds the pictures encoded while a large keyframe is sent. They depend on
 /// it, so losing one would cost another keyframe.
 const VIDEO_QUEUE_CAPACITY: usize = 128;
-const AUDIO_QUEUE_CAPACITY: usize = 8;
+/// 160 ms of 5 ms packets. After a short hiccup the host's sound comes in one
+/// burst, which GameStream sends whole.
+const AUDIO_QUEUE_CAPACITY: usize = 32;
 
 struct Packet {
     sequence: u32,
@@ -774,6 +776,14 @@ mod tests {
         drop(sender);
         assert_eq!(source.try_opus(1, 5_000, payload()), Err(EnqueueError::Closed));
         assert_eq!(drops.load(Ordering::Relaxed), VIDEO_QUEUE_CAPACITY + 3);
+    }
+
+    #[test]
+    fn a_burst_of_audio_after_a_hiccup_is_queued_whole() {
+        let (source, _sender) = encoded_channel();
+        for number in 0..20 {
+            assert_eq!(source.try_opus(number, 5_000 * u64::from(number), [1]), Ok(()));
+        }
     }
 
     #[test]
