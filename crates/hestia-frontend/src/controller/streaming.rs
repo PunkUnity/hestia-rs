@@ -1088,6 +1088,11 @@ impl SessionListener for Listener {
 /// Why a stream ended, when its device was removed on the host.
 const UNPAIRED: &str = "the host no longer accepts this device's pairing";
 
+/// Into a stream, when to say that "Follow the game's rhythm" does nothing.
+/// Long enough to go full screen first.
+#[cfg(not(target_os = "android"))]
+const RHYTHM_SHOWS: Duration = Duration::from_secs(12);
+
 /// How long another screen has to stay before the stream follows it.
 const SCREEN_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 
@@ -1655,6 +1660,11 @@ impl Controller {
                     };
                     self.toast_for(lines.join("\n"), shown_for);
                 }
+                #[cfg(not(target_os = "android"))]
+                if launch.restarted.is_none() {
+                    let c = self.clone();
+                    self.ui_after(RHYTHM_SHOWS, move |_| c.explain_missing_rhythm(generation));
+                }
             }
             LaunchStatus::TimedOut => {
                 self.end_stream(
@@ -1663,6 +1673,19 @@ impl Controller {
                     false,
                 );
             }
+        }
+    }
+
+    /// Says so when "Follow the game's rhythm" is on but did nothing so far.
+    #[cfg(not(target_os = "android"))]
+    fn explain_missing_rhythm(self: &Shared, generation: u64) {
+        let hint = self
+            .active_stream()
+            .as_ref()
+            .filter(|active| active.generation == generation)
+            .and_then(|active| active.present.gpu.no_rhythm_hint(platform::native_rate_known()));
+        if let Some(hint) = hint {
+            self.toast_for(hint.to_owned(), Duration::from_secs(7));
         }
     }
 

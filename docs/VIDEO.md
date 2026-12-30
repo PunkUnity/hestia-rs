@@ -511,6 +511,9 @@ picture by picture, when
   rate marked *for variable refresh*, such as 116 fps on a 120 Hz screen,
 * the host sends no usable times.
 
+If no picture was shown this way twelve seconds into a stream, Hestia says why,
+where it can tell.
+
 To use it, turn on variable refresh for the screen: in KDE Plasma under Display
 Configuration → Adaptive sync → Automatic, in Hyprland with `vrr = 2`. Then
 stream in full screen, at that frame rate. The report says *shown in the host's rhythm: X of Y

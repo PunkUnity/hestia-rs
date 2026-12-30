@@ -353,6 +353,36 @@ impl PipDraw {
 }
 
 impl GpuVideoStats {
+    /// What to tell a user whose "Follow the game's rhythm" does nothing.
+    /// `None` when it works, or when there is nothing to go by.
+    /// `rate_known`: the screen's highest refresh rate is.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn no_rhythm_hint(&self, rate_known: bool) -> Option<&'static str> {
+        let why = self.host_pacing.never_followed()?;
+        if self.glass.presented.load(Ordering::Relaxed) == 0 {
+            // A window that is minimised draws nothing either.
+            return (self.drawn.load(Ordering::Relaxed) > 0).then_some(
+                "\"Follow the game's rhythm\" can't work here: this desktop doesn't tell Hestia when a picture \
+                 is on screen. It needs Wayland.",
+            );
+        }
+        if self.glass.always_fixed_refresh.load(Ordering::Relaxed) {
+            return Some(
+                "\"Follow the game's rhythm\" can't work in Gamescope, which doesn't say when the refresh is variable.",
+            );
+        }
+        match why {
+            Pacing::TooFast => rate_known.then_some(
+                "\"Follow the game's rhythm\" is waiting: the stream is about as fast as this screen. \
+                 Choose a lower frame rate.",
+            ),
+            _ => Some(
+                "\"Follow the game's rhythm\" is waiting: this screen refreshes at a fixed rate. \
+                 Turn on variable refresh in your display settings and stream in full screen.",
+            ),
+        }
+    }
+
     pub fn record_draw(&self, requested_at: Option<Instant>, loss_at: Option<Instant>, now: Instant) {
         self.recovery.record(requested_at, now);
         self.loss_to_draw.record(loss_at, now);
@@ -731,6 +761,43 @@ mod tests {
     }
 
     #[test]
+    fn the_rhythm_hint_claims_only_what_is_known() {
+        let now = Instant::now();
+        let hint = |why, shown: Option<u32>, drawn, gamescope, rate_known| {
+            let gpu = GpuVideoStats::default();
+            (0..100).for_each(|_| gpu.host_pacing.record(why, now));
+            gpu.drawn.store(drawn, Ordering::Relaxed);
+            gpu.glass.always_fixed_refresh.store(gamescope, Ordering::Relaxed);
+            if let Some(refresh_ns) = shown {
+                gpu.glass
+                    .record_presented(now, now, None, screen(now, 0, None, None, refresh_ns));
+            }
+            gpu.no_rhythm_hint(rate_known)
+        };
+        let says = |hint: Option<&str>, part: &str| hint.is_some_and(|hint| hint.contains(part));
+        assert!(says(
+            hint(Pacing::FixedRefresh, Some(16_666_667), 100, false, true),
+            "fixed rate"
+        ));
+        assert!(says(
+            hint(Pacing::TooFast, Some(0), 100, false, true),
+            "as fast as this screen"
+        ));
+        assert_eq!(hint(Pacing::TooFast, Some(0), 100, false, false), None);
+        assert!(says(
+            hint(Pacing::FixedRefresh, Some(16_666_667), 100, true, true),
+            "Gamescope"
+        ));
+        // X11 never says when a picture is on screen, so nothing about its rate.
+        assert!(says(
+            hint(Pacing::FixedRefresh, None, 100, false, true),
+            "needs Wayland"
+        ));
+        assert_eq!(hint(Pacing::FixedRefresh, None, 0, false, true), None, "minimised");
+        assert_eq!(hint(Pacing::At(now), Some(0), 100, false, true), None);
+    }
+
+    #[test]
     fn pictures_wait_for_the_hosts_rhythm_only_with_variable_refresh() {
         for refresh_ns in [0, 6_944_444] {
             let status = Arc::new(GpuRendererStatus::default());
@@ -778,6 +845,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             let in_time = ui.in_time.load(Ordering::Relaxed);
             let report = presentation.gpu.host_pacing.report().unwrap();
+            let hint = presentation.gpu.no_rhythm_hint(true);
+            assert_eq!(hint.is_some_and(|hint| hint.contains("fixed rate")), refresh_ns != 0);
             if refresh_ns == 0 {
                 assert!(in_time > 5, "{in_time} waited: {report}");
             } else {

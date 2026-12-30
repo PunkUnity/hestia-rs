@@ -80,6 +80,22 @@ impl PacingStats {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Why no picture at all was shown in the host's rhythm:
+    /// [`Pacing::FixedRefresh`] or [`Pacing::TooFast`]. `None` when some were,
+    /// or when there were too few pictures to tell.
+    pub fn never_followed(&self) -> Option<Pacing> {
+        let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let (fixed, fast) = (of(&self.fixed), of(&self.too_fast));
+        if of(&self.followed) > 0 || fixed + fast < ENOUGH as u64 {
+            return None;
+        }
+        Some(if fast > fixed {
+            Pacing::TooFast
+        } else {
+            Pacing::FixedRefresh
+        })
+    }
+
     /// `None` when no picture came this way.
     pub fn report(&self) -> Option<String> {
         let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
@@ -98,7 +114,7 @@ impl PacingStats {
             text += &format!(", {} of them too late to wait; waited {waited}", of(&self.late));
         }
         for (count, why) in [
-            (fixed, "without variable refresh"),
+            (fixed, "without variable refresh reported"),
             (fast, "with the stream about as fast as the screen"),
             (untimed, "without enough times from the host"),
         ] {
@@ -379,6 +395,28 @@ mod tests {
         assert_eq!(pacer.show(None, due, true, 144), Pacing::NoTime);
         // The host's clock starts over: learn again.
         assert_eq!(pacer.show(Some(5), due, true, 144), Pacing::NoTime);
+    }
+
+    #[test]
+    fn it_says_why_it_never_followed() {
+        let now = Instant::now();
+        let after = |pictures: &[(Pacing, usize)]| {
+            let stats = PacingStats::default();
+            for &(pacing, times) in pictures {
+                (0..times).for_each(|_| stats.record(pacing, now));
+            }
+            stats.never_followed()
+        };
+        assert_eq!(after(&[]), None);
+        assert_eq!(after(&[(Pacing::NoTime, 500)]), None);
+        assert_eq!(after(&[(Pacing::FixedRefresh, 29)]), None, "a still picture");
+        assert_eq!(after(&[(Pacing::FixedRefresh, 30)]), Some(Pacing::FixedRefresh));
+        // The first pictures come before the compositor's first answer.
+        assert_eq!(
+            after(&[(Pacing::NoTime, 30), (Pacing::FixedRefresh, 3), (Pacing::TooFast, 500)]),
+            Some(Pacing::TooFast)
+        );
+        assert_eq!(after(&[(Pacing::FixedRefresh, 500), (Pacing::At(now), 1)]), None);
     }
 
     /// The connection gets 20 ms slower for good, then as fast as before.
