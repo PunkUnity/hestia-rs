@@ -550,8 +550,9 @@ fn call_wifi_locks(
 }
 
 /// Android direct video on/off: the helper adds (or removes) the surface
-/// behind the window that the decoder renders to, sized to the stream.
-pub fn set_direct_video(on: bool, width: u32, height: u32, fps: u32, scale: hestia_core::VideoScale) {
+/// behind the window that the decoder renders to, sized to the stream. `rate`
+/// is the display rate to ask for.
+pub fn set_direct_video(on: bool, width: u32, height: u32, rate: u32, scale: hestia_core::VideoScale) {
     #[cfg(target_os = "android")]
     {
         let result = with_helper(|env, activity, helper| {
@@ -565,7 +566,7 @@ pub fn set_direct_video(on: bool, width: u32, height: u32, fps: u32, scale: hest
                     JValue::Bool(u8::from(on)),
                     JValue::Int(width as i32),
                     JValue::Int(height as i32),
-                    JValue::Int(fps as i32),
+                    JValue::Int(rate as i32),
                     JValue::Int(scale.index()),
                 ],
             )?;
@@ -576,7 +577,7 @@ pub fn set_direct_video(on: bool, width: u32, height: u32, fps: u32, scale: hest
         }
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (on, width, height, fps, scale);
+    let _ = (on, width, height, rate, scale);
 }
 
 /// Resize the current Android direct-video surface in place.

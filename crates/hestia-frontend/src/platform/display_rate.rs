@@ -93,6 +93,22 @@ impl Reading {
         })
     }
 
+    /// The panel rate that shows a stream of `fps` soonest: the highest whole
+    /// multiple of it at the active size. A picture then waits less for the
+    /// next refresh, and each one still stays for as many refreshes.
+    /// `fps` itself when there is none.
+    fn soonest_for(&self, fps: u32) -> u32 {
+        let Some(stream) = Hz::new(fps.into()) else {
+            return fps;
+        };
+        self.modes
+            .iter()
+            .filter(|(size, _)| *size == self.rates.size)
+            .filter_map(|(_, hz)| hz.every(stream))
+            .max()
+            .map_or(fps, |times| fps * times)
+    }
+
     fn asked(&self) -> String {
         if self.asked > 0.0 {
             format!("{} Hz (Surface.setFrameRate, a hint)", self.asked)
@@ -317,7 +333,7 @@ impl DisplayLog {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use watch::{DisplayRates, DisplayWatch, native_display_rates};
+pub(crate) use watch::{DisplayRates, DisplayWatch, native_display_rates, soonest_rate_for};
 
 #[cfg(target_os = "android")]
 mod watch {
@@ -338,18 +354,45 @@ mod watch {
         }
 
         fn record(&self, env: &jni::JNIEnv<'_>, values: &JFloatArray<'_>) -> jni::errors::Result<()> {
-            if values.is_null() {
-                return Ok(());
-            }
-            let mut floats = vec![0f32; env.get_array_length(values)? as usize];
-            env.get_float_array_region(values, 0, &mut floats)?;
-            if let Some(reading) = Reading::new(&floats)
+            if let Some(reading) = reading(env, values)?
                 && let Some(text) = self.lock().record(Instant::now(), reading)
             {
                 log::info!("{text}");
             }
             Ok(())
         }
+    }
+
+    fn reading(env: &jni::JNIEnv<'_>, values: &JFloatArray<'_>) -> jni::errors::Result<Option<Reading>> {
+        if values.is_null() {
+            return Ok(None);
+        }
+        let mut floats = vec![0f32; env.get_array_length(values)? as usize];
+        env.get_float_array_region(values, 0, &mut floats)?;
+        Ok(Reading::new(&floats))
+    }
+
+    /// See [`Reading::soonest_for`]. `fps` when Android can't tell.
+    pub(crate) fn soonest_rate_for(fps: u32) -> u32 {
+        let mut rate = fps;
+        let result = with_helper(|env, activity, helper| {
+            let values = env
+                .call_static_method(
+                    helper,
+                    "displayRates",
+                    "(Landroid/app/Activity;)[F",
+                    &[JValue::Object(activity)],
+                )?
+                .l()?;
+            if let Some(reading) = reading(env, &JFloatArray::from(values))? {
+                rate = reading.soonest_for(fps);
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::warn!("reading the display's refresh rates failed: {e}");
+        }
+        rate
     }
 
     /// The stream whose display is watched. One at a time: a new stream's
@@ -681,6 +724,33 @@ mod tests {
                 "display changed to 1920x1080 at 60 Hz, 60 Hz for the app (was 3840x2160 at 60 Hz, 60 Hz for the app)"
             )
         );
+    }
+
+    #[test]
+    fn lowest_latency_asks_for_the_fastest_multiple() {
+        let asks = |panel: &[f32], fps| {
+            let size = [1080.0, 2400.0];
+            let mut values = vec![0.0, size[0], size[1], panel[0], panel[0]];
+            for &hz in panel {
+                values.extend([size[0], size[1], hz]);
+            }
+            // A faster mode of another size would need a mode switch.
+            values.extend([720.0, 1600.0, 240.0]);
+            Reading::new(&values).unwrap().soonest_for(fps)
+        };
+        let phone = [60.0, 90.0, 120.00001];
+        assert_eq!(asks(&phone, 60), 120);
+        assert_eq!(asks(&phone, 30), 120);
+        assert_eq!(asks(&phone, 40), 120);
+        assert_eq!(asks(&phone, 90), 90);
+        assert_eq!(asks(&phone, 120), 120);
+        assert_eq!(asks(&phone, 50), 50, "no multiple");
+        assert_eq!(asks(&[60.0, 90.0], 60), 60, "90 Hz would be uneven");
+        assert_eq!(asks(&[59.94, 119.88], 60), 120);
+        assert_eq!(asks(&[60.0, 144.0], 60), 60);
+        assert_eq!(asks(&[60.0, 144.0], 72), 144);
+        assert_eq!(asks(&[60.0], 120), 120, "slower than the stream");
+        assert_eq!(asks(&[60.0], 0), 0);
     }
 
     #[test]

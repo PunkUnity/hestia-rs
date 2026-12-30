@@ -54,7 +54,7 @@ pub(crate) use display::{
     refresh_native_display, set_direct_video_scale, system_build,
 };
 #[cfg(target_os = "android")]
-pub(crate) use display_rate::{DisplayRates, DisplayWatch};
+pub(crate) use display_rate::{DisplayRates, DisplayWatch, soonest_rate_for};
 #[cfg(test)]
 pub(crate) use gamepads::TEST_STREAMS;
 pub use gamepads::controller_deadzones;

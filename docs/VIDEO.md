@@ -654,9 +654,11 @@ The report's video sections, from the network to the screen:
   * *At the start* is from before the stream asks for a rate, *at the end*
     from just before the stream stops. Changes in between are in the report's
     events with their time, the first 100 of them.
-  * *Rate asked for* is the stream's frame rate, given to
-    `Surface.setFrameRate` on Android 11+, for direct video and, above 60 fps,
-    for the app's own window. It is a hint: Android may keep another rate.
+  * *Rate asked for* is what `Surface.setFrameRate` was given on Android 11+,
+    for direct video and, above 60 fps, for the app's own window. It is the
+    stream's frame rate. Direct video with *Prefer lowest latency* asks for the
+    highest rate of the panel that is a whole multiple of it, such as 120 Hz
+    for 60 fps: a picture then waits less for the next refresh. It is a hint: Android may keep another rate.
     *Rates the panel has* lists those at the active size, and a faster one if
     another size has it.
   * It doesn't show when a picture was on screen: the *Direct video* and *Frame

@@ -1311,7 +1311,15 @@ impl Controller {
         let stats_position = launched.settings.stats_position;
         let shortcuts = launched.settings.shortcuts;
         if direct {
-            platform::set_direct_video(true, width, height, fps, scale);
+            // The other two pacings plan with the stream's own rate.
+            #[cfg(target_os = "android")]
+            let rate = match launched.settings.frame_pacing {
+                hestia_core::FramePacing::MinLatency => platform::soonest_rate_for(fps),
+                _ => fps,
+            };
+            #[cfg(not(target_os = "android"))]
+            let rate = fps;
+            platform::set_direct_video(true, width, height, rate, scale);
         }
         self.ui(move |ui| {
             ui.clear_video();
