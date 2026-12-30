@@ -33,8 +33,9 @@ pub fn frame_datagrams(
     frame_packets(frame_number, timestamp_us, frame, false)
 }
 
-/// Add one XOR repair shard after each group of up to eight data fragments.
-/// A group with only one fragment sends only the original fragment.
+/// Add one XOR repair shard for each group of up to eight data fragments. The
+/// groups are interleaved, with their repair shards last. A group with only one
+/// fragment sends only the original fragment.
 pub fn frame_datagrams_with_repair(
     frame_number: u32,
     timestamp_us: u64,
@@ -63,24 +64,29 @@ pub(crate) fn frame_packets(
         packet.extend_from_slice(payload);
         packet
     };
-    Ok(frame
+    // With repair, take one fragment from each group in turn, so that packets
+    // lost together belong to different groups. Receivers accept any order.
+    let fragments = frame.len().div_ceil(FRAGMENT_BYTES);
+    let step = if repair { REPAIR_GROUP_FRAGMENTS } else { 1 };
+    let data = (0..step)
+        .flat_map(move |first| (first..fragments).step_by(step))
+        .map(move |index| {
+            let start = index * FRAGMENT_BYTES;
+            let end = (start + FRAGMENT_BYTES).min(frame.len());
+            packet(VIDEO_DATAGRAM, start, &frame[start..end])
+        });
+    let parity = frame
         .chunks(REPAIR_GROUP_BYTES)
         .enumerate()
-        .flat_map(move |(group_index, group)| {
-            let start = group_index * REPAIR_GROUP_BYTES;
-            let data = group
-                .chunks(FRAGMENT_BYTES)
-                .enumerate()
-                .map(move |(index, payload)| packet(VIDEO_DATAGRAM, start + index * FRAGMENT_BYTES, payload));
-            let parity = std::iter::once_with(move || {
-                let mut payload = [0; FRAGMENT_BYTES];
-                for fragment in group.chunks(FRAGMENT_BYTES) {
-                    xor_fragment(&mut payload, fragment);
-                }
-                packet(VIDEO_REPAIR_DATAGRAM, start, &payload)
-            });
-            data.chain(parity.take(usize::from(repair && group.len() > FRAGMENT_BYTES)))
-        }))
+        .filter(move |(_, group)| repair && group.len() > FRAGMENT_BYTES)
+        .map(move |(index, group)| {
+            let mut payload = [0; FRAGMENT_BYTES];
+            for fragment in group.chunks(FRAGMENT_BYTES) {
+                xor_fragment(&mut payload, fragment);
+            }
+            packet(VIDEO_REPAIR_DATAGRAM, index * REPAIR_GROUP_BYTES, &payload)
+        });
+    Ok(data.chain(parity))
 }
 
 fn xor_fragment(target: &mut [u8], source: &[u8]) {
@@ -550,7 +556,10 @@ mod tests {
             .collect();
         let packets: Vec<_> = frame_datagrams_with_repair(0, 123, &picture).unwrap().collect();
         let mut assembler = VideoFrameAssembler::default();
-        let last_data = packets.iter().rposition(|packet| packet[0] == VIDEO_DATAGRAM).unwrap();
+        let last_data = (0..packets.len())
+            .filter(|&index| packets[index][0] == VIDEO_DATAGRAM)
+            .max_by_key(|&index| Fragment::parse(&packets[index]).unwrap().offset)
+            .unwrap();
         for (index, packet) in packets.iter().enumerate().rev() {
             if index != 0 && index != last_data {
                 assembler.insert(packet).unwrap();
@@ -565,6 +574,31 @@ mod tests {
                 bytes: picture
             })
         );
+    }
+
+    #[test]
+    fn video_repair_recovers_packets_lost_in_a_row() {
+        // A short last group can bring two packets of a group one closer.
+        for (fragments, burst) in [(24, 3), (40, 5), (41, 5), (97, 12), (100, 12)] {
+            let picture: Vec<u8> = (0..fragments * FRAGMENT_BYTES)
+                .map(|index| (index % 251) as u8)
+                .collect();
+            let packets: Vec<_> = frame_datagrams_with_repair(0, 0, &picture).unwrap().collect();
+            // A last fragment alone in its group has no repair shard.
+            let alone = (fragments % REPAIR_GROUP_FRAGMENTS == 1).then_some((fragments - 1) * FRAGMENT_BYTES);
+            for first in 0..=packets.len() - burst {
+                let lost = first..first + burst;
+                let mut assembler = VideoFrameAssembler::default();
+                for (index, packet) in packets.iter().enumerate() {
+                    let offset = Fragment::parse(packet).unwrap().offset;
+                    if !lost.contains(&index) || alone == Some(offset) {
+                        assembler.insert(packet).unwrap();
+                    }
+                }
+                let received = assembler.take_next().map(|frame| frame.bytes);
+                assert!(received.as_ref() == Some(&picture), "{fragments} fragments, {lost:?}");
+            }
+        }
     }
 
     #[test]

@@ -404,8 +404,10 @@ to be tested.
 #### Video fragment repair
 
 The native probe, the opt-in CLI routes and the browser WebTransport receiver
-ask the host for one repair packet after each group of two to eight video
-fragments. The receiver can rebuild one missing fragment per group. A host
+ask the host for one repair packet for each group of two to eight video
+fragments. The receiver can rebuild one missing fragment per group. The host
+takes one fragment from each group in turn and sends the repair packets last,
+so packets lost in a row belong to different groups. A host
 that doesn't know the request answers that it is unsupported, and the
 receiver claims the same ticket without repair. The probe and the CLI stream
 report count repaired fragments.
@@ -415,6 +417,8 @@ A packaged Hermes captured moving 720p60 content with software H.264 at an
 host. Runs lasted ten seconds and alternated between requests with and
 without repair. The probe rows count complete WebTransport pictures out of
 about 600, as medians, with loss applied to the WebTransport route only.
+In all runs in this section, each repair packet still directly followed its
+group.
 
 | Link | Runs each | Without repair | With repair |
 | --- | ---: | ---: | ---: |
