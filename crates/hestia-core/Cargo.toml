@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Plays a paired host's WebTransport media, with GameStream as the fallback.
+webtransport-media = ["dep:hestia-webtransport", "dep:tokio"]
+
 [dependencies]
 hestia-crypto.workspace = true
 hestia-nvhttp.workspace = true
@@ -19,3 +23,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 log = { workspace = true, features = ["std"] }
+hestia-webtransport = { path = "../hestia-webtransport", optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+rustls.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }

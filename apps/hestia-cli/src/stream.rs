@@ -14,15 +14,13 @@ use hestia_core::diagnosis;
 use hestia_core::nvhttp::launch::MediaMirrorRequest;
 use hestia_core::report::{StatsSample, StreamReport};
 use hestia_core::stream::{SessionListener, StreamEvent, VideoCodec, VideoFormat, VideoSink};
+#[cfg(feature = "webtransport-video")]
+use hestia_core::webtransport_media;
 use hestia_core::{DeviceInfo, HestiaClient, logcapture};
 use hestia_media::null::{NullAudioSink, NullVideoSink};
 use hestia_media::{Colorimetry, DecodeStats, DecodedFrame, DecodingSink, dump::DumpVideoSink};
 
 use crate::Result;
-
-#[cfg(feature = "webtransport-video")]
-#[path = "webtransport_media.rs"]
-mod webtransport_media;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoMode {

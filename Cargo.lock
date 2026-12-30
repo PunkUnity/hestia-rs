@@ -2443,14 +2443,11 @@ dependencies = [
  "directories",
  "env_logger",
  "hestia-core",
- "hestia-crypto",
  "hestia-media",
  "hestia-webtransport",
  "log",
- "rustls",
  "serde_json",
  "sha2",
- "tokio",
 ]
 
 [[package]]
@@ -2462,10 +2459,13 @@ dependencies = [
  "hestia-discovery",
  "hestia-nvhttp",
  "hestia-stream",
+ "hestia-webtransport",
  "log",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.26",
+ "tokio",
  "zip",
 ]
 

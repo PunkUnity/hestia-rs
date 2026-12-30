@@ -21,6 +21,8 @@ pub mod report;
 pub mod settings;
 pub mod shortcuts;
 pub mod store;
+#[cfg(feature = "webtransport-media")]
+pub mod webtransport_media;
 pub mod wol;
 
 use std::path::PathBuf;

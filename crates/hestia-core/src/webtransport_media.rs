@@ -4,16 +4,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hestia_core::nvhttp::NvHttpClient;
-use hestia_core::nvhttp::launch::WebTransportMediaOffer;
-use hestia_core::report::StreamReport;
-use hestia_core::stream::media_route::{AudioHandoff, OtherRoute, Route, VideoAction, VideoRoute};
-use hestia_core::stream::sink::HdrMetadataSource;
-use hestia_core::stream::video::is_keyframe_bitstream;
-use hestia_core::stream::{
-    AudioFormat, AudioSink, EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat,
-    VideoSink,
-};
 use hestia_webtransport::media::{
     AudioPlayout, OPUS_DATAGRAM, OpusReorderBuffer, VIDEO_DATAGRAM, VIDEO_REPAIR_DATAGRAM, VideoFrameAssembler,
     parse_opus_datagram,
@@ -23,6 +13,17 @@ use hestia_webtransport::{MediaTicket, attach_media_with_video_repair};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::nvhttp::NvHttpClient;
+use crate::nvhttp::launch::WebTransportMediaOffer;
+use crate::report::StreamReport;
+use crate::stream::media_route::{AudioHandoff, OtherRoute, Route, VideoAction, VideoRoute};
+use crate::stream::sink::HdrMetadataSource;
+use crate::stream::video::is_keyframe_bitstream;
+use crate::stream::{
+    AudioFormat, AudioSink, EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat,
+    VideoSink,
+};
+
 const ATTACH_TIMEOUT: Duration = Duration::from_millis(750);
 /// How long the mirror may take to replace GameStream before it is given up.
 /// A host that has no picture yet doesn't count against it.
@@ -31,8 +32,49 @@ const ROUTE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Whether the mirror supports `format`. The transport has no keyframe flag,
 /// so AV1 and PyroWave can't start.
-pub(super) fn can_mirror(format: VideoFormat) -> bool {
+pub fn can_mirror(format: VideoFormat) -> bool {
     matches!(format.codec, VideoCodec::H264 | VideoCodec::Hevc) && !format.ten_bit && !format.yuv444
+}
+
+/// Why GameStream plays although WebTransport was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameStreamReason {
+    /// The host made no offer, so there is no [`MirrorPlayback`].
+    NotOffered,
+    /// Nothing answered on the offered UDP port in time.
+    NoAnswer { port: u16 },
+    /// The transport doesn't carry the negotiated video format.
+    UnsupportedFormat,
+    /// The attempt ended before WebTransport played: refused, too far behind
+    /// or disconnected.
+    NotReady,
+    /// WebTransport played, then GameStream took over.
+    FellBack,
+}
+
+/// What came over WebTransport. The session's `StreamStats` count GameStream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebTransportCounters {
+    /// Pictures handed to the decoder.
+    pub pictures: u32,
+    /// Video datagrams' bytes, also while GameStream played.
+    pub bytes: u64,
+    /// Pictures missing since the first complete one: lost, or unusable until
+    /// the next keyframe.
+    pub lost: u64,
+    /// Lost video fragments that were rebuilt.
+    pub repaired: u64,
+    /// When the first picture went to the decoder.
+    pub first_picture: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteStatus {
+    /// The route of the latest picture; GameStream before the first one.
+    pub playing: Route,
+    /// `None` while WebTransport plays or may still take over.
+    pub reason: Option<GameStreamReason>,
+    pub webtransport: WebTransportCounters,
 }
 
 type SharedVideo = Arc<Mutex<RoutedVideo>>;
@@ -48,7 +90,13 @@ struct RoutedVideo {
     route: VideoRoute,
     /// Tells the GameStream session when WebTransport plays.
     mirror: Arc<OtherRoute>,
+    playing: Route,
+    /// Why WebTransport hasn't played.
+    reason: Option<GameStreamReason>,
     mirror_frames: u32,
+    mirror_bytes: u64,
+    mirror_lost: u64,
+    first_mirror: Option<Instant>,
     repaired_fragments: u64,
     game_frames: u32,
     /// GameStream pictures played before the first WebTransport one.
@@ -60,6 +108,13 @@ struct RoutedVideo {
 }
 
 impl RoutedVideo {
+    fn mirror_ended(&mut self) {
+        self.route.mirror_ended();
+        if !self.closed {
+            self.reason.get_or_insert(GameStreamReason::NotReady);
+        }
+    }
+
     fn submit(&mut self, source: Route, mut frame: EncodedFrame) -> SubmitResult {
         if self.closed {
             return SubmitResult::Ok;
@@ -72,7 +127,9 @@ impl RoutedVideo {
         }
         if source == Route::WebTransport {
             self.mirror.played(frame.keyframe, now);
+            self.first_mirror.get_or_insert(now);
         }
+        self.playing = source;
         match source {
             Route::WebTransport if self.mirror_frames == 0 => self.start_frames = self.game_frames,
             Route::GameStream if self.mirror_frames != 0 => {
@@ -117,7 +174,12 @@ impl VideoSink for GameVideo {
     }
 
     fn setup(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
-        lock(&self.video).sink.setup(format, width, height, fps)?;
+        let mut video = lock(&self.video);
+        video.sink.setup(format, width, height, fps)?;
+        if !can_mirror(format) {
+            video.reason = Some(GameStreamReason::UnsupportedFormat);
+        }
+        drop(video);
         if let Some(ready) = self.ready.take() {
             let _ = ready.send(format);
         }
@@ -254,7 +316,7 @@ fn submit_audio(audio: &SharedAudio, video: &SharedVideo, route: Route, packet: 
     lock(audio).submit(route, packet, video_route);
 }
 
-pub(super) struct MirrorPlayback {
+pub struct MirrorPlayback {
     audio: Option<SharedAudio>,
     video: SharedVideo,
     stop: Option<oneshot::Sender<()>>,
@@ -262,7 +324,7 @@ pub(super) struct MirrorPlayback {
 }
 
 impl MirrorPlayback {
-    pub(super) fn start(
+    pub fn start(
         client: NvHttpClient,
         offer: WebTransportMediaOffer,
         sink: Box<dyn VideoSink>,
@@ -274,7 +336,12 @@ impl MirrorPlayback {
             sink,
             route: VideoRoute::new(true),
             mirror: Arc::default(),
+            playing: Route::GameStream,
+            reason: None,
             mirror_frames: 0,
+            mirror_bytes: 0,
+            mirror_lost: 0,
+            first_mirror: None,
             repaired_fragments: 0,
             game_frames: 0,
             start_frames: 0,
@@ -326,14 +393,14 @@ impl MirrorPlayback {
                     log::warn!("WebTransport media switched to GameStream: {error}");
                 }
                 let mut video = lock(&worker_video);
-                video.route.mirror_ended();
+                video.mirror_ended();
                 video.mirror.ended();
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
             Err(error) => {
                 log::warn!("WebTransport media worker could not start: {error}");
-                lock(&video).route.mirror_ended();
+                lock(&video).mirror_ended();
                 None
             }
         };
@@ -352,7 +419,26 @@ impl MirrorPlayback {
         )
     }
 
-    pub(super) fn record(&self, report: &mut StreamReport, startup: Instant) {
+    pub fn status(&self) -> RouteStatus {
+        let video = lock(&self.video);
+        RouteStatus {
+            playing: video.playing,
+            reason: match video.playing {
+                Route::WebTransport => None,
+                Route::GameStream if video.mirror_frames != 0 => Some(GameStreamReason::FellBack),
+                Route::GameStream => video.reason,
+            },
+            webtransport: WebTransportCounters {
+                pictures: video.mirror_frames,
+                bytes: video.mirror_bytes,
+                lost: video.mirror_lost,
+                repaired: video.repaired_fragments,
+                first_picture: video.first_mirror,
+            },
+        }
+    }
+
+    pub fn record(&self, report: &mut StreamReport, startup: Instant) {
         let video = lock(&self.video);
         report.field("Media route", "WebTransport pictures submitted", video.mirror_frames);
         report.field(
@@ -431,7 +517,7 @@ impl MirrorPlayback {
 
     /// Ends playback. GameStream keeps sending until its own session stops, so
     /// both tracks close first: packets from the teardown aren't a fallback.
-    pub(super) fn stop(&mut self) {
+    pub fn stop(&mut self) {
         lock(&self.video).closed = true;
         if let Some(audio) = &self.audio {
             lock(audio).closed = true;
@@ -459,7 +545,12 @@ async fn receive(
     audio: Option<&SharedAudio>,
 ) -> WorkerResult<()> {
     // Connect alongside RTSP. Claim the encoder only when the negotiated sink is ready.
-    let session = timeout(ATTACH_TIMEOUT, connect_paired(&client, offer.endpoint)).await??;
+    let connected = timeout(ATTACH_TIMEOUT, connect_paired(&client, offer.endpoint)).await;
+    if connected.is_err() {
+        let port = offer.endpoint.port();
+        lock(video).reason.get_or_insert(GameStreamReason::NoAnswer { port });
+    }
+    let session = connected??;
     let format = sink_ready.await?;
     if !can_mirror(format) {
         session.close(0, "unsupported video format");
@@ -483,10 +574,13 @@ async fn receive(
     let mut keyframes = KeyframeRequests::after_attach();
     let mut decoder_needs_keyframe = false;
     let mut reported_repairs = 0;
+    let (mut bytes, mut lost, mut last_picture) = (0, 0, None::<u32>);
     let attached = Instant::now();
     loop {
         let (closed, game_video, started) = {
-            let video = lock(video);
+            let mut video = lock(video);
+            video.mirror_bytes = bytes;
+            video.mirror_lost = lost;
             (
                 video.closed,
                 video.route == VideoRoute::GameStream,
@@ -534,9 +628,11 @@ async fn receive(
                     }
                     continue;
                 }
-                if !matches!(packet.first(), Some(&VIDEO_DATAGRAM | &VIDEO_REPAIR_DATAGRAM))
-                    || assembler.insert_recovering(&packet).is_err()
-                {
+                if !matches!(packet.first(), Some(&VIDEO_DATAGRAM | &VIDEO_REPAIR_DATAGRAM)) {
+                    continue;
+                }
+                bytes += packet.len() as u64;
+                if assembler.insert_recovering(&packet).is_err() {
                     continue;
                 }
                 let repaired = assembler.repaired_fragments();
@@ -546,6 +642,9 @@ async fn receive(
                 }
                 let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, format.codec);
                 while let Some(picture) = assembler.take_next_recovering(keyframe) {
+                    if let Some(last) = last_picture.replace(picture.number) {
+                        lost += u64::from(picture.number.wrapping_sub(last).wrapping_sub(1));
+                    }
                     let is_keyframe = keyframe(&picture.bytes);
                     if is_keyframe {
                         decoder_needs_keyframe = false;
@@ -580,8 +679,6 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use hestia_core::stream::media_route::OnMirror;
-    use hestia_core::stream::video::{VideoConfig, VideoFeedback, VideoReceiver};
     use hestia_crypto::ClientIdentity;
     use hestia_webtransport::encoded::{EncodedSource, EnqueueError};
     use hestia_webtransport::media::MAX_DATAGRAM_BYTES;
@@ -590,6 +687,8 @@ mod tests {
     use tokio::net::UdpSocket;
 
     use super::*;
+    use crate::stream::media_route::OnMirror;
+    use crate::stream::video::{VideoConfig, VideoFeedback, VideoReceiver};
 
     const H264: VideoFormat = eight_bit(VideoCodec::H264);
 
@@ -657,7 +756,12 @@ mod tests {
                 sink: Box::new(NullVideo),
                 route: VideoRoute::WebTransport(OnMirror::new(last)),
                 mirror: Arc::default(),
+                playing: Route::WebTransport,
+                reason: None,
                 mirror_frames: 1,
+                mirror_bytes: 0,
+                mirror_lost: 0,
+                first_mirror: None,
                 repaired_fragments: 0,
                 game_frames: 0,
                 start_frames: 0,
@@ -675,7 +779,7 @@ mod tests {
     /// picture and packet. Returns the GameStream counts and the switch gap.
     fn gamestream_after_the_mirror_ends(playback: &MirrorPlayback) -> (u32, u64, Option<Duration>) {
         let audio = playback.audio.as_ref().unwrap();
-        lock(&playback.video).route.mirror_ended();
+        lock(&playback.video).mirror_ended();
         lock(&playback.video).submit(
             Route::GameStream,
             EncodedFrame {
@@ -703,6 +807,7 @@ mod tests {
         let mut playback = playback_on_webtransport();
         playback.stop();
         assert_eq!(gamestream_after_the_mirror_ends(&playback), (0, 0, None));
+        assert_eq!(playback.status().reason, None);
     }
 
     #[test]
@@ -710,6 +815,11 @@ mod tests {
         let playback = playback_on_webtransport();
         let (pictures, packets, gap) = gamestream_after_the_mirror_ends(&playback);
         assert_eq!((pictures, packets), (1, 1));
+        let status = playback.status();
+        assert_eq!(
+            (status.playing, status.reason),
+            (Route::GameStream, Some(GameStreamReason::FellBack))
+        );
         assert!(gap.is_some_and(|gap| gap >= Duration::from_secs(1)));
     }
 
@@ -796,7 +906,11 @@ mod tests {
             .unwrap();
         assert!(!lose.load(Ordering::Relaxed), "no packet was lost");
         assert_eq!(received, Ok(picture));
-        assert_eq!(lock(&playback.video).repaired_fragments, 1);
+        let status = playback.status();
+        assert_eq!((status.playing, status.reason), (Route::WebTransport, None));
+        let counters = status.webtransport;
+        assert_eq!((counters.pictures, counters.lost, counters.repaired), (1, 0, 1));
+        assert!(counters.first_picture.is_some());
     }
 
     #[derive(Default)]
@@ -951,6 +1065,7 @@ mod tests {
         played: Played,
         /// Pictures and packets that came over WebTransport.
         mirrored: (u32, u64),
+        status: RouteStatus,
     }
 
     /// Streams one second of 60 fps video and 5 ms Opus over both routes.
@@ -1018,6 +1133,7 @@ mod tests {
             requested_keyframes,
             played,
             mirrored,
+            status: playback.status(),
         };
         println!(
             "{link:?}, GameStream {game_delay} late: first picture {} at {:.1?}, first Opus {} at {:.1?}, \
@@ -1088,6 +1204,7 @@ mod tests {
             let start = start_stream(format, OPEN, 0, Duration::ZERO).await;
             assert_prompt_and_continuous(&start, 0);
             assert_eq!((start.requested_keyframes, start.mirrored), (0, (0, 0)), "{format:?}");
+            assert_eq!(start.status.reason, Some(GameStreamReason::UnsupportedFormat));
             assert_eq!((start.played.pictures.len(), start.played.opus.len()), (60, 200));
         }
     }
@@ -1105,6 +1222,11 @@ mod tests {
         let start = start_stream(H264, Link::Blocked, 0, Duration::ZERO).await;
         assert_prompt_and_continuous(&start, 0);
         assert_eq!((start.requested_keyframes, start.mirrored), (0, (0, 0)));
+        assert!(
+            matches!(start.status.reason, Some(GameStreamReason::NoAnswer { port }) if port != 0),
+            "{:?}",
+            start.status
+        );
         assert_eq!(start.played.pictures.len(), 60);
         assert_eq!(start.played.opus.len(), 200);
     }
@@ -1251,6 +1373,9 @@ mod tests {
         }
         assert!(start.elapsed() >= TAKEOVER_TIMEOUT);
         assert_eq!(mirror.mirror_frames(), 0);
+        // The worker ends once the host has answered the close.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(mirror.playback.status().reason, Some(GameStreamReason::NotReady));
     }
 
     #[tokio::test]
@@ -1314,6 +1439,10 @@ mod tests {
         let pictures: Vec<_> = lock(&recorder.0).pictures.iter().map(|picture| picture.0).collect();
         assert!(!pictures.contains(&20), "no picture was lost");
         assert!(pictures.contains(&22), "{pictures:?}");
+        // Pictures up to the next keyframe are missing too.
+        let counters = mirror.playback.status().webtransport;
+        assert!((1..10).contains(&counters.lost), "{counters:?}");
+        assert!(counters.bytes > 40_000 * u64::from(counters.pictures), "{counters:?}");
     }
 
     #[tokio::test]

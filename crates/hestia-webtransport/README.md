@@ -17,8 +17,9 @@ listener bounds concurrent sessions, negotiation time, and message size.
 
 The Hestia command-line client uses this crate through its optional
 `webtransport-status`, `webtransport-video` and `webtransport-media` features,
-which are off by default. The other Hestia apps do not use it. The crate stays
-outside the main Cargo workspace and has its own lockfile. The
+which are off by default. The media player is in `hestia-core`, behind its
+`webtransport-media` feature. The other Hestia apps do not use it. The crate
+stays outside the main Cargo workspace and has its own lockfile. The
 [control spike](../../tools/webtransport-control-spike/README.md) is the
 standalone native and browser build harness and also has its own lockfile.
 When a dependency of this crate changes, update both lockfiles and the main

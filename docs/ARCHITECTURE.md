@@ -100,7 +100,9 @@ presets from the display's native mode (`presets`, with an EDID parser), the
 per-second bottleneck classifier (`diagnosis`), stream reports (`report`), the
 log capture that puts every log line into them (`logcapture`), the masking of
 addresses in anything meant to be shared (`redact`), and
-Wake-on-LAN (`wol`).
+Wake-on-LAN (`wol`). The optional `webtransport-media` feature adds the player
+for a host's WebTransport media, which falls back to GameStream
+(`webtransport_media`).
 
 ### hestia-stream
 Pure-Rust data plane, following moonlight-common-c's Sunshine path:
