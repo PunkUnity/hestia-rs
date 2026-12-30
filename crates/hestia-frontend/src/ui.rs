@@ -186,6 +186,7 @@ pub struct SettingsForm {
     pub host_audio: bool,
     pub microphone: bool,
     pub media_encryption: i32,
+    pub streaming_protocol: i32,
     pub gamescope: bool,
     pub optimize: bool,
     pub clipboard: bool,

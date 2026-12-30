@@ -2,7 +2,7 @@
 //! the stream itself from `hestia-stream`'s mock host with real H.264.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use hestia_core::stream::MicrophoneSender;
 use hestia_core::stream::mock_host::MockHost;
-use hestia_core::{CodecPreference, HestiaClient, HostAddress, HostRecord, Store, StreamSettings};
+use hestia_core::{CodecPreference, HestiaClient, HostAddress, HostRecord, Store, StreamSettings, StreamingProtocol};
 use hestia_crypto::ClientIdentity;
 
 use super::launch::{Restart, Resume};
@@ -42,6 +42,8 @@ struct Shown {
     /// It was on before the stream's menu could mute it.
     unseen_microphone: bool,
     tools_clipboard: String,
+    /// The statistics overlay's text.
+    stats: String,
 }
 
 struct Window(Arc<Mutex<Shown>>);
@@ -103,6 +105,9 @@ impl View for Window {
     fn set_tools_clipboard_text(&self, text: String) {
         self.shown().tools_clipboard = text;
     }
+    fn set_stream_stats(&self, text: String) {
+        self.shown().stats = text;
+    }
     fn stream_show_stats(&self) -> bool {
         false
     }
@@ -128,7 +133,7 @@ impl View for Window {
 
     ignored! {
         (bool) set_window_fullscreen set_starting set_debug_options set_debug_verbose_log set_scanning set_add_visible set_add_busy set_pair_visible set_pair_busy set_pair_failed set_pair_otp_mode set_host_edit_visible set_host_hermes set_apps_loading set_app_running set_report_can_send set_report_busy set_tools_loading set_tools_busy set_tools_display_allowed set_tools_commands_allowed set_tools_clipboard_allowed set_stream_show_stats set_stream_menu_open set_has_touch_input set_stream_pad_visible set_stream_clipboard set_stream_zoom_mode set_stream_keyboard_open set_stream_show_menu_button set_stream_soft_keyboard set_stream_pointer_capture_available set_physical_keyboard;
-        (String) set_starting_text set_version_text set_client_id set_data_dir set_debug_info set_add_error set_add_address set_pair_host_name set_pair_pin set_pair_status set_otp_pin set_otp_passphrase set_host_name show_shared_band_warning set_host_edit_name set_host_edit_address set_host_edit_connection_name set_host_edit_error set_host_detail set_session_title set_session_subtitle set_report_title set_report_path set_report_export_label set_tools_message set_tools_display_status set_tools_permissions set_stream_stats set_stream_status set_stream_banner set_settings_host_name;
+        (String) set_starting_text set_version_text set_client_id set_data_dir set_debug_info set_add_error set_add_address set_pair_host_name set_pair_pin set_pair_status set_otp_pin set_otp_passphrase set_host_name show_shared_band_warning set_host_edit_name set_host_edit_address set_host_edit_connection_name set_host_edit_error set_host_detail set_session_title set_session_subtitle set_report_title set_report_path set_report_export_label set_tools_message set_tools_display_status set_tools_permissions set_stream_status set_stream_banner set_settings_host_name;
         (Vec<HostCard>) set_hosts;
         (Vec<String>) set_host_edit_connections set_host_chips set_apps_profile_options set_report_summary set_report_log_tail set_tools_diagnostics set_tools_status_lines;
         (Vec<AppCard>) set_apps;
@@ -246,6 +251,143 @@ struct HostState {
     tools_held: bool,
     tools_answers: u32,
     stream: Option<MockHost>,
+    webtransport: WebTransport,
+    /// Whether each `/launch` and `/resume` asked for WebTransport.
+    asked_for_webtransport: Vec<bool>,
+    /// What serves the latest offer.
+    mirror: Option<Mirror>,
+}
+
+/// What the host answers when it is asked for WebTransport.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum WebTransport {
+    #[default]
+    NotOffered,
+    /// Offered, but nothing answers on the port.
+    Silent,
+    Works,
+}
+
+/// The host's WebTransport side: the pictures GameStream sends too, behind a
+/// link that can be blocked.
+struct Mirror {
+    /// The port of the offer.
+    port: UdpSocket,
+    ticket: String,
+    blocked: Arc<AtomicBool>,
+    /// Ends its threads.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Mirror {
+    fn start(works: bool) -> Self {
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut mirror = Self {
+            port,
+            ticket: "00".repeat(16),
+            blocked: Arc::default(),
+            stop: Arc::default(),
+        };
+        if works {
+            mirror.serve();
+        }
+        mirror
+    }
+
+    fn serve(&mut self) {
+        use hestia_webtransport::native::Listener;
+
+        let (ready, listening) = channel();
+        let stop = self.stop.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity().key_der().to_vec());
+                let listener = Listener::bind(
+                    (Ipv4Addr::LOCALHOST, 0).into(),
+                    vec![identity().cert_der().to_vec().into()],
+                    key.into(),
+                    |_, _| true,
+                )
+                .unwrap();
+                let offer = listener.media_offers().prepare(identity().cert_der()).unwrap();
+                ready.send((listener.local_addr().unwrap(), offer)).unwrap();
+                listener
+                    .run(async {
+                        while !stop.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await;
+            });
+        });
+        let (host, (ticket, source)) = listening.recv().unwrap();
+        self.ticket = hestia_crypto::hex::encode(&ticket.to_bytes());
+
+        // As fast as the other route.
+        let stop = self.stop.clone();
+        std::thread::spawn(move || {
+            let pictures = pictures();
+            for number in 0.. {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let picture = pictures[number as usize % pictures.len()].clone();
+                let _ = source.try_video(number, u64::from(number) * 5_000, picture);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let inner = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        inner.connect(host).unwrap();
+        let client = Arc::new(Mutex::new(None));
+        for to_host in [true, false] {
+            let (outer, inner) = (self.port.try_clone().unwrap(), inner.try_clone().unwrap());
+            let (client, blocked, stop) = (client.clone(), self.blocked.clone(), self.stop.clone());
+            let from = if to_host { &outer } else { &inner };
+            from.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            std::thread::spawn(move || {
+                let mut packet = [0; 2048];
+                while !stop.load(Ordering::Relaxed) {
+                    let received = if to_host {
+                        outer.recv_from(&mut packet).map(|(n, from)| {
+                            *client.lock().unwrap() = Some(from);
+                            n
+                        })
+                    } else {
+                        inner.recv(&mut packet)
+                    };
+                    let Ok(n) = received else { continue };
+                    if blocked.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let _ = match *client.lock().unwrap() {
+                        _ if to_host => inner.send(&packet[..n]),
+                        Some(client) => outer.send_to(&packet[..n], client),
+                        None => continue,
+                    };
+                }
+            });
+        }
+    }
+
+    fn offer(&self) -> String {
+        format!(
+            "<hestiaWebTransportPort>{}</hestiaWebTransportPort>\
+             <hestiaWebTransportTicket>{}</hestiaWebTransportTicket>",
+            self.port.local_addr().unwrap().port(),
+            self.ticket
+        )
+    }
 }
 
 struct FakeHost {
@@ -480,6 +622,13 @@ fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: 
     }
     state.running = parameter(target, "appid").parse().unwrap();
     state.modes.push(parameter(target, "mode").to_owned());
+    let asked = parameter(target, "hestiaWebTransportMedia") == "1";
+    state.asked_for_webtransport.push(asked);
+    state.mirror = match state.webtransport {
+        WebTransport::NotOffered => None,
+        offered => Some(Mirror::start(offered == WebTransport::Works)),
+    };
+    let offer = state.mirror.as_ref().filter(|_| asked).map(Mirror::offer);
     let key = hestia_crypto::hex::decode(parameter(target, "rikey")).unwrap();
     let key: [u8; 16] = key.try_into().unwrap();
     let packet_size = hestia_core::stream::StreamConfig::LAN_PACKET_SIZE as usize;
@@ -500,7 +649,8 @@ fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: 
     state.stream = Some(stream);
     format!(
         "<root status_code=\"200\"><sessionUrl0>{url}</sessionUrl0><gamesession>1</gamesession>\
-         <resume>1</resume></root>"
+         <resume>1</resume>{}</root>",
+        offer.unwrap_or_default()
     )
 }
 
@@ -581,6 +731,41 @@ impl App {
             dir,
             _streams: streams,
         }
+    }
+
+    /// Sets the protocol, and what the host answers when it is asked for WebTransport.
+    fn open_for(protocol: StreamingProtocol, host: WebTransport) -> Self {
+        let app = Self::open();
+        let core = app.controller.core().unwrap();
+        core.set_settings(StreamSettings {
+            streaming_protocol: protocol,
+            ..core.settings()
+        })
+        .unwrap();
+        app.host.state().webtransport = host;
+        app
+    }
+
+    fn wait_stats(&self, text: &str) {
+        self.wait(text, |shown| {
+            shown.screen == Screen::Stream && shown.stats.contains(text)
+        });
+    }
+
+    /// The overlay's frame rate and its number of lost pictures.
+    fn rate_and_losses(&self) -> (u32, u32) {
+        let shown = self.shown();
+        let number = |metric: Option<&str>| metric.and_then(|text| text.trim().parse().ok());
+        let mut metrics = shown.stats.lines().next().unwrap().split("  ·  ");
+        let rate = number(metrics.clone().find_map(|m| m.strip_suffix(" fps")));
+        let lost = number(metrics.find_map(|m| m.strip_prefix("lost ")));
+        (rate.unwrap(), lost.unwrap())
+    }
+
+    /// Reads the player of the stream running now, without keeping it.
+    fn player(&self) -> hestia_core::webtransport_media::RouteMonitor {
+        let stream = self.controller.active_stream();
+        stream.as_ref().unwrap().webtransport.as_ref().unwrap().monitor()
     }
 
     /// Starts the app and waits for its first picture.
@@ -694,6 +879,127 @@ fn a_dropped_stream_resumes_once() {
     assert!(!reports[0].contains("started again after"));
     assert!(reports[1].contains("started again after"));
     assert!(reports[1].contains("report of the stream before"));
+}
+
+#[test]
+fn without_the_setting_nothing_is_asked_for_or_shown() {
+    let app = App::open_for(StreamingProtocol::GameStream, WebTransport::Works);
+    app.controller.launch(APP);
+    app.wait_stats("RTT");
+    assert_eq!(app.host.state().asked_for_webtransport, [false]);
+    assert!(app.controller.active_stream().as_ref().unwrap().webtransport.is_none());
+    let stats = app.shown().stats.clone();
+    assert!(
+        !stats.contains("GameStream") && !stats.contains("WebTransport"),
+        "{stats}"
+    );
+    app.controller.stream_disconnect();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    let report = &app.reports()[0];
+    assert!(!report.contains("Media route") && !report.contains("media route"));
+    assert!(report.contains("Frames: host sent"));
+}
+
+#[test]
+fn a_host_that_offers_no_webtransport_plays_over_gamestream() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::NotOffered);
+    app.controller.launch(APP);
+    app.wait_stats("GameStream (the host does not offer WebTransport)");
+    assert_eq!(app.host.state().asked_for_webtransport, [true]);
+    app.controller.stream_disconnect();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    assert!(app.reports()[0].contains("media route: GameStream (the host does not offer WebTransport)"));
+}
+
+#[test]
+fn a_blocked_webtransport_port_is_named_and_delays_nothing() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Silent);
+    let start = Instant::now();
+    app.controller.launch(APP);
+    app.wait("the stream", |shown| shown.screen == Screen::Stream);
+    // The launch page stays for two seconds anyway.
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let port = app
+        .host
+        .state()
+        .mirror
+        .as_ref()
+        .unwrap()
+        .port
+        .local_addr()
+        .unwrap()
+        .port();
+    app.wait_stats(&format!("GameStream (UDP port {port} did not answer)"));
+    assert!(app.rate_and_losses().0 > 0);
+    assert_eq!(app.host.requests(), ["launch"]);
+}
+
+#[test]
+fn a_stream_on_webtransport_goes_on_when_that_is_blocked() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Works);
+    app.controller.launch(APP);
+    app.wait_stats("  ·  WebTransport  ·  ");
+    let player = app.player();
+    let on_webtransport = player.status().unwrap().webtransport.pictures;
+    app.settle();
+    let status = player.status().unwrap();
+    assert!(status.webtransport.pictures > on_webtransport, "{status:?}");
+    let (rate, lost) = app.rate_and_losses();
+    assert!(rate > 20, "the pictures of the route that plays: {rate} fps");
+
+    let mirror_blocked = app.host.state().mirror.as_ref().unwrap().blocked.clone();
+    mirror_blocked.store(true, Ordering::Relaxed);
+    app.wait_stats("GameStream (WebTransport stopped)");
+    app.settle();
+    let (rate_after, lost_after) = app.rate_and_losses();
+    assert!(rate_after > 20, "{rate_after} fps after the fallback");
+    assert!(lost_after >= lost, "the total goes on: {lost_after} after {lost}");
+    assert_eq!(app.shown().screen, Screen::Stream);
+    assert_eq!(app.host.requests(), ["launch"]);
+
+    app.controller.stream_disconnect();
+    app.wait("report", |shown| shown.screen == Screen::Report);
+    assert!(player.status().is_none(), "the player is gone with the stream");
+    let report = &app.reports()[0];
+    for text in [
+        "media route: WebTransport",
+        "media route: GameStream (WebTransport stopped)",
+        "WebTransport pictures submitted",
+        "at the end",
+    ] {
+        assert!(report.contains(text), "no {text:?} in {report}");
+    }
+    assert!(
+        !report.contains("Frames: host sent"),
+        "those are the GameStream copy's totals"
+    );
+}
+
+#[test]
+fn a_resumed_stream_gets_webtransport_of_its_own() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Works);
+    app.controller.launch(APP);
+    app.wait_stats("  ·  WebTransport  ·  ");
+    let first = app.player();
+    app.host.drop_stream();
+    app.wait_reconnecting();
+    app.shown().stats.clear();
+    app.wait_stats("  ·  WebTransport  ·  ");
+    assert_eq!(app.host.requests(), ["launch", "resume"]);
+    assert_eq!(app.host.state().asked_for_webtransport, [true, true]);
+    assert!(first.status().is_none(), "the first player is gone");
+    assert!(app.player().status().unwrap().webtransport.pictures > 0);
+}
+
+#[test]
+fn a_start_cancelled_while_webtransport_connects_leaves_no_player() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Silent);
+    app.controller.launch(APP);
+    app.until("the player", || app.controller.active_stream().is_some());
+    let player = app.player();
+    app.controller.back_to_apps();
+    app.wait("apps page", |shown| shown.screen == Screen::Apps);
+    app.until("the player's end", || player.status().is_none());
 }
 
 #[test]

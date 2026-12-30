@@ -1538,6 +1538,8 @@ export component SettingsPage inherits Page {
     in-out property <bool> host-audio;
     in-out property <bool> microphone;
     in-out property <int> media-encryption;
+    // 0 GameStream, 1 WebTransport
+    in-out property <int> streaming-protocol;
     in-out property <bool> gamescope;
     in-out property <bool> optimize;
     in-out property <bool> clipboard;
@@ -1680,6 +1682,7 @@ export component SettingsPage inherits Page {
     property <int> vulkan-decode-row: 49;
     // Keep clear of shortcuts, controller rows and profiles (100+).
     property <int> cursor-row: 91;
+    property <int> protocol-row: 92;
     property <[string]> stats-layout-names: ["Horizontal", "Vertical"];
     property <[string]> stats-position-names: ["Top left", "Top center", "Top right", "Middle left", "Center", "Middle right", "Bottom left", "Bottom center", "Bottom right"];
     property <int> hdr10plus-row: 41;
@@ -1691,6 +1694,7 @@ export component SettingsPage inherits Page {
     // Above the rows counted from gamepad-row, below the profiles' (100…).
     property <int> system-keys-row: 90;
     property <[string]> media-encryption-names: ["Automatic", "Host requirements only", "Prefer encryption", "Require encryption"];
+    property <[string]> protocol-names: ["GameStream", "WebTransport (experimental)"];
     property <string> custom-text;
     property <string> profile-text;
     private property <float> minimum-bitrate: 0.5;
@@ -1703,7 +1707,7 @@ export component SettingsPage inherits Page {
     // HDR10 game tone mapping (43), Speakers (15),
     // 7, Direct video (19), 8, Allow tearing (34), Video through losses (28),
     // Strict GPU-only (48), Vulkan Video decoding (49, desktop), 9…14,
-    // Vulkan Video (47), Host audio (16), Microphone (29), Media encryption (44), Optimize (17), 18,
+    // Vulkan Video (47), Host audio (16), Microphone (29), Media encryption (44), Optimize (17), Streaming protocol (92), 18,
     // saved profiles (100…), keyboard shortcuts (25…27, 30, 90), controller shortcuts, tester, deadzones, model, rumble and source (50…59), Report (20),
     // Statistics overlay (40, 45, 46), 21…23, then Debug (31…33) once unlocked.
     property <int> nav: -1;
@@ -1796,7 +1800,10 @@ export component SettingsPage inherits Page {
         if (from == root.microphone-row) { return dir > 0 ? root.media-encryption-row : 16; }
         if (from == root.media-encryption-row) { return dir > 0 ? 17 : root.microphone-row; }
         if (from == 16 && dir > 0) { return root.microphone-row; }
-        if (from == 17 && dir < 0) { return root.media-encryption-row; }
+        if (from == 17) { return dir < 0 ? root.media-encryption-row : root.protocol-row; }
+        // The first shortcut is a keyboard's or a controller's.
+        if (from == root.protocol-row) { return dir < 0 ? 17 : root.index-at(18); }
+        if (from == root.index-at(18) && dir < 0) { return root.protocol-row; }
         if (from == 18) { return dir < 0 ? 18 : root.profile-count > 0 ? 100 : root.theme-row; }
         if (from >= 100) {
             if (dir < 0) { return from == 100 ? 18 : from - 1; }
@@ -1854,14 +1861,15 @@ export component SettingsPage inherits Page {
         let first = root.host-name == "" ? root.theme-row : 18;
         let shortcuts = root.physical-keyboard ? 25 : root.gamepad-row;
         if (from == root.cursor-row) { return forward ? 9 : 0; }
+        if (from == root.protocol-row) { return forward ? shortcuts : 16; }
         if (from < 0) { return forward ? first : -3; }
         if (from == 18 || from >= 100) { return forward ? root.theme-row : -3; }
         if (from == root.theme-row || from == root.sounds-row) { return forward ? root.launch-row : first == 18 ? 18 : -3; }
         if (from == root.launch-row || from == root.preview-row) { return forward ? 0 : root.theme-row; }
-        if ((from >= 25 && from <= 27) || from == root.menu-shortcut-row || from == root.system-keys-row) { return forward ? root.gamepad-row : 16; }
+        if ((from >= 25 && from <= 27) || from == root.menu-shortcut-row || from == root.system-keys-row) { return forward ? root.gamepad-row : root.protocol-row; }
         if (from >= root.controller-tester-row) { return forward ? 20 : root.gamepad-row; }
-        if (from >= root.gamepad-row) { return forward ? (root.tester-available ? root.controller-tester-row : 20) : root.physical-keyboard ? 25 : 16; }
-        if (from == 16 || from == 17 || from == root.microphone-row || from == root.media-encryption-row) { return forward ? shortcuts : 12; }
+        if (from >= root.gamepad-row) { return forward ? (root.tester-available ? root.controller-tester-row : 20) : root.physical-keyboard ? 25 : root.protocol-row; }
+        if (from == 16 || from == 17 || from == root.microphone-row || from == root.media-encryption-row) { return forward ? root.protocol-row : 12; }
         if ((from >= 12 && from <= 14) || from == root.vulkan-video-row) { return forward ? 16 : 9; }
         if (from >= 9 && from <= 11) { return forward ? 12 : 7; }
         if (from == 7 || from == 8 || from == 19 || from == 28 || from == 34 || from == root.strict-gpu-row || from == root.vulkan-decode-row) {
@@ -2576,6 +2584,26 @@ export component SettingsPage inherits Page {
                         }
                     }
 
+                    Group {
+                        title: "Network";
+                        ChoiceRow {
+                            label: "Streaming protocol (all hosts)";
+                            hint: root.streaming-protocol == 0 ? "Works with every host"
+                                : "Experimental. Needs Hermes with WebTransport turned on. Falls back to GameStream by itself. Uses about twice the data for now";
+                            // Short enough for a phone. The list says the rest.
+                            options: ["GameStream", "WebTransport"];
+                            index <=> root.streaming-protocol;
+                            open => { root.sheet = root.protocol-row; }
+                            want-focus: root.at(root.protocol-row);
+                            nav(k) => {
+                                return root.move(root.protocol-row, k);
+                            }
+                            entered => {
+                                root.nav = root.protocol-row;
+                            }
+                        }
+                    }
+
                     // Desktop-style key combinations, for a keyboard that
                     // has the keys (not a phone's on-screen one).
                     if root.physical-keyboard: Group {
@@ -2980,6 +3008,20 @@ export component SettingsPage inherits Page {
             } else {
                 root.clear-gamepad(which);
             }
+        }
+        dismissed => { root.sheet = -1; }
+    }
+    if root.sheet == root.protocol-row: OptionSheet {
+        width: 100%;
+        height: 100%;
+        title: "Streaming protocol (all hosts)";
+        description: "WebTransport needs a Hermes host that has it turned on. HDR, AV1, PyroWave"
+            + (root.android ? ", surround sound and metered networks" : " and surround sound") + " always use GameStream. Uses about twice the data for now.";
+        options: root.protocol-names;
+        current: root.streaming-protocol;
+        picked(i) => {
+            root.streaming-protocol = i;
+            root.sheet = -1;
         }
         dismissed => { root.sheet = -1; }
     }

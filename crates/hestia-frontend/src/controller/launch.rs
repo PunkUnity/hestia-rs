@@ -26,6 +26,8 @@ pub(super) struct Launch {
     pub codec: CodecPreference,
     /// Why the stream is SDR although HDR is on, for the user.
     pub hdr_fallback: Option<&'static str>,
+    /// Why the host wasn't asked for WebTransport although it is chosen.
+    pub no_webtransport: Option<&'static str>,
     /// It was asked for in HDR.
     pub hdr: bool,
     /// Why it started by itself, if it did.
@@ -293,6 +295,10 @@ impl AudioSink for LaunchAudio {
         }
     }
 
+    fn reset_decoder(&mut self) -> Result<(), String> {
+        self.output.reset_decoder()
+    }
+
     fn cleanup(&mut self) {
         self.output.cleanup();
     }
@@ -311,6 +317,7 @@ mod tests {
             mouse_capture: false,
             codec: CodecPreference::Auto,
             hdr_fallback: None,
+            no_webtransport: None,
             hdr: false,
             restarted: None,
             preset: Preset::Custom,
@@ -353,6 +360,7 @@ mod tests {
             mouse_capture: false,
             codec: CodecPreference::Auto,
             hdr_fallback: None,
+            no_webtransport: None,
             hdr: false,
             restarted: None,
             preset: Preset::Balanced,
@@ -390,6 +398,7 @@ mod tests {
             mouse_capture: false,
             codec: CodecPreference::Auto,
             hdr_fallback: None,
+            no_webtransport: None,
             hdr: false,
             restarted: None,
             preset: Preset::Custom,
@@ -477,6 +486,7 @@ mod tests {
             mouse_capture: false,
             codec: CodecPreference::Auto,
             hdr_fallback: None,
+            no_webtransport: None,
             hdr: false,
             restarted: None,
             preset: Preset::Custom,

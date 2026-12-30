@@ -892,7 +892,7 @@ fn android_motion_sensors_can_be_lent_with_a_gamepad() {
     };
     press(Key::DownArrow);
     // To Diagnostics, whose first row follows this one.
-    for _ in 0..9 {
+    for _ in 0..10 {
         press(Key::PageDown);
     }
     press(Key::UpArrow);
@@ -952,7 +952,7 @@ fn linux_controller_source_can_be_changed_with_a_gamepad_and_saved() {
     press(Key::DownArrow);
     // Jump to Controllers, then move past the tester, the deadzones, the
     // virtual controller and the rumble switch.
-    for _ in 0..9 {
+    for _ in 0..10 {
         press(Key::PageDown);
     }
     for _ in 0..4 {
@@ -1007,7 +1007,7 @@ fn system_keys_follow_the_keyboard_shortcuts_on_the_desktop_only() {
 
     // To Keyboard shortcuts, then past its four fields.
     press(Key::DownArrow);
-    for _ in 0..7 {
+    for _ in 0..8 {
         press(Key::PageDown);
     }
     for _ in 0..4 {
@@ -1077,4 +1077,117 @@ fn the_microphone_is_off_until_turned_on_and_reachable_with_a_gamepad() {
     press(Key::UpArrow);
     press(Key::Return);
     assert!(ui.get_cfg_host_audio());
+}
+
+#[test]
+fn a_remote_reaches_the_streaming_protocol_between_its_neighbours() {
+    use slint::platform::{Key, WindowEvent};
+    use std::time::Duration;
+
+    i_slint_backend_testing::init_no_event_loop();
+    // What comes after it: a keyboard's shortcuts, or a controller's.
+    for (android, keyboard, host) in [
+        (false, true, ""),
+        (false, false, "Desktop"),
+        (true, false, ""),
+        (true, true, "Desktop"),
+    ] {
+        let ui = AppWindow::new().unwrap();
+        ui.set_starting(false);
+        ui.set_is_android(android);
+        ui.set_cfg_physical_keyboard(keyboard);
+        ui.set_cfg_host_name(host.into());
+        ui.set_screen(3);
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(960.0, 540.0));
+        ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let press = |keys: &[Key]| {
+            for key in keys.iter().copied() {
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                for ms in [32, 400] {
+                    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+                    slint::platform::update_timers_and_animations();
+                }
+            }
+        };
+        // The arrows change its value only where it has the focus.
+        let focused = |expected: bool, at: &str| {
+            assert_eq!(ui.get_cfg_streaming_protocol(), 0);
+            press(&[Key::RightArrow]);
+            let changed = ui.get_cfg_streaming_protocol() == 1;
+            press(&[Key::LeftArrow]);
+            assert_eq!(changed, expected, "{at}, Android {android}, keyboard {keyboard}");
+        };
+
+        press(&[Key::DownArrow]);
+        // Host options, then Network. A host's page starts with its profiles.
+        let sections = if host.is_empty() { 7 } else { 8 };
+        press(&vec![Key::PageDown; sections - 1]);
+        focused(false, "Host options");
+        press(&[Key::Return]);
+        assert!(ui.get_cfg_host_audio());
+        press(&[Key::PageDown]);
+        focused(true, "a page down from Host options");
+        row(&ui, "Streaming protocol (all hosts)", true);
+
+        // Up to the switch before it, and back.
+        press(&[Key::UpArrow, Key::Return]);
+        assert!(!ui.get_cfg_optimize());
+        press(&[Key::DownArrow]);
+        focused(true, "down from the row above");
+        // Down to the shortcuts, and back by arrow and by page.
+        press(&[Key::DownArrow]);
+        focused(false, "the row below");
+        press(&[Key::UpArrow]);
+        focused(true, "up from the row below");
+        press(&[Key::PageDown]);
+        focused(false, "the section below");
+        press(&[Key::PageUp]);
+        focused(true, "a page up from the section below");
+        press(&[Key::PageUp, Key::Return]);
+        assert!(!ui.get_cfg_host_audio(), "a page up goes to Host options");
+
+        // The list, with the focus on the current choice and back on the row.
+        press(&[Key::PageDown, Key::Return]);
+        for name in ["GameStream", "WebTransport (experimental)"] {
+            row(&ui, name, true);
+        }
+        press(&[Key::DownArrow, Key::Return]);
+        assert_eq!(ui.get_cfg_streaming_protocol(), 1);
+        press(&[Key::Return, Key::UpArrow, Key::Return]);
+        focused(true, "the row after its list");
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn a_tap_chooses_the_streaming_protocol() {
+    use slint::platform::PointerEventButton;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    ui.set_starting(false);
+    ui.set_is_android(true);
+    ui.set_screen(3);
+    ui.show().unwrap();
+    // Slint excludes clipped controls from accessibility queries.
+    ui.window().set_size(slint::LogicalSize::new(412.0, 6000.0));
+    let tap = |label: &str| {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+        slint::platform::update_timers_and_animations();
+        // The open list comes after the page.
+        ElementHandle::find_by_accessible_label(&ui, label)
+            .last()
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .mock_single_click(PointerEventButton::Left);
+        slint::platform::update_timers_and_animations();
+    };
+    assert_eq!(ui.get_cfg_streaming_protocol(), 0);
+    for (choice, expected) in [("WebTransport (experimental)", 1), ("GameStream", 0)] {
+        tap("Streaming protocol (all hosts)");
+        tap(choice);
+        assert_eq!(ui.get_cfg_streaming_protocol(), expected);
+    }
 }

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use hestia_core::nvhttp::{AppInfo, NvHttpError, PairingOutcome, PairingPin};
 use hestia_core::settings::ControllerDeadzones;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, ShortcutBinding, Shortcuts};
-use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, VideoRange, presets};
+use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, StreamingProtocol, VideoRange, presets};
 use log::{info, warn};
 
 use crate::presentation::GpuWindow;
@@ -38,6 +38,7 @@ mod profiles;
 mod report;
 #[cfg(test)]
 mod resume_tests;
+mod route;
 mod streaming;
 mod tools;
 
@@ -1297,6 +1298,7 @@ impl Controller {
                 mouse_capture: resume.as_ref().is_some_and(|r| r.mouse_capture),
                 codec: Default::default(),
                 hdr_fallback: None,
+                no_webtransport: None,
                 hdr: false,
                 restarted: resume.as_ref().map(|r| r.why),
                 preset: Default::default(),
@@ -1373,6 +1375,9 @@ impl Controller {
                     }
                     platform::stream_network_metered()
                 };
+                // Unknown here, so nothing depends on it.
+                #[cfg(not(target_os = "android"))]
+                let network_metered = || None;
                 #[cfg(target_os = "android")]
                 if settings.metered_bitrate_kbps != 0 {
                     let metered = network_metered();
@@ -1498,8 +1503,14 @@ impl Controller {
                                 resume.as_ref().and_then(|r| r.codec),
                                 |key| core.codec_check(key),
                             );
+                            // Asked each time: a resume may come in on another network.
+                            let metered = (effective.streaming_protocol == StreamingProtocol::WebTransport)
+                                .then(&network_metered)
+                                .flatten();
+                            let (media_mirror, why_not) = route::request(&effective, metered);
+                            launch.no_webtransport = why_not;
                             c.launch_asks(seq);
-                            Ok((effective, (decoder, codec_order)))
+                            Ok((effective, media_mirror, (decoder, codec_order)))
                         },
                     );
                     if let Err(CoreError::Host(NvHttpError::HdrRefused(why))) = &launched

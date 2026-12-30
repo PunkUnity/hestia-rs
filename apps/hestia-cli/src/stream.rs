@@ -454,6 +454,9 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     #[cfg(feature = "webtransport-video")]
     if let Some(mirror) = &mirror {
         mirror.record(&mut report, startup);
+        for line in mirror.sink_inputs() {
+            eprintln!("{line}");
+        }
     }
     if let Some(video) = totals.video {
         report.video_transport(&video);

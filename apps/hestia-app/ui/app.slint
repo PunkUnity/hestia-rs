@@ -370,6 +370,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-host-audio;
     in-out property <bool> cfg-microphone;
     in-out property <int> cfg-media-encryption;
+    in-out property <int> cfg-streaming-protocol;
     in-out property <bool> cfg-gamescope;
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-clipboard;
@@ -1030,6 +1031,7 @@ export component AppWindow inherits Window {
             host-audio <=> root.cfg-host-audio;
             microphone <=> root.cfg-microphone;
             media-encryption <=> root.cfg-media-encryption;
+            streaming-protocol <=> root.cfg-streaming-protocol;
             gamescope <=> root.cfg-gamescope;
             optimize <=> root.cfg-optimize;
             clipboard <=> root.cfg-clipboard;

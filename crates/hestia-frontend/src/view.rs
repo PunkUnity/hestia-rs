@@ -3,7 +3,7 @@
 use hestia_core::nvhttp::{AppInfo, codecs};
 use hestia_core::{
     AudioLayout, CodecPreference, HostRecord, HostSnapshot, LaunchMode, MediaEncryptionPolicy, Preset, StreamSettings,
-    VideoRange, VideoScale,
+    StreamingProtocol, VideoRange, VideoScale,
 };
 
 use crate::ui::{AppCard, HostCard, SettingsForm, View};
@@ -255,6 +255,11 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
                 .iter()
                 .position(|&policy| policy == s.media_encryption),
         ),
+        streaming_protocol: index(
+            StreamingProtocol::ALL
+                .iter()
+                .position(|&protocol| protocol == s.streaming_protocol),
+        ),
         gamescope: s.launch_mode == LaunchMode::Gamescope,
         optimize: s.optimize_game_settings,
         clipboard: s.clipboard_sync,
@@ -362,6 +367,10 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
             .get(form.media_encryption as usize)
             .copied()
             .unwrap_or(base.media_encryption),
+        streaming_protocol: StreamingProtocol::ALL
+            .get(form.streaming_protocol as usize)
+            .copied()
+            .unwrap_or(base.streaming_protocol),
         launch_mode: if form.gamescope {
             LaunchMode::Gamescope
         } else {
@@ -514,6 +523,7 @@ mod mode_tests {
         s.launch_mode = LaunchMode::Gamescope;
         s.gamepad_source = hestia_core::settings::GamepadSource::All;
         s.media_encryption = MediaEncryptionPolicy::Require;
+        s.streaming_protocol = StreamingProtocol::WebTransport;
         let form = settings_form_with(&s, native, true);
         assert_eq!(
             form.resolution_options[form.resolution as usize],
@@ -526,6 +536,7 @@ mod mode_tests {
             resolution: 99,
             fps: -1,
             media_encryption: -1,
+            streaming_protocol: -1,
             gamepad_source: -1,
             ..form
         };
@@ -533,6 +544,7 @@ mod mode_tests {
         assert_eq!((back.width, back.height), (s.width, s.height));
         assert_eq!(back.fps, 30, "a negative index picks the first rate");
         assert_eq!(back.media_encryption, MediaEncryptionPolicy::Require);
+        assert_eq!(back.streaming_protocol, StreamingProtocol::WebTransport);
         assert_eq!(back.gamepad_source, s.gamepad_source);
     }
 

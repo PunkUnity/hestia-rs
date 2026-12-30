@@ -2508,6 +2508,7 @@ dependencies = [
  "hestia-crypto",
  "hestia-media",
  "hestia-stream",
+ "hestia-webtransport",
  "image",
  "jni 0.21.1",
  "libc",
@@ -2515,6 +2516,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tokio",
  "wayland-protocols",
 ]
 

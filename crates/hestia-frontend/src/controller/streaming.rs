@@ -11,6 +11,7 @@ use hestia_core::report::StatsSample;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, Shortcuts};
 use hestia_core::stream::input::{GamepadInfo, GamepadState, Modifiers, MotionSensor};
 use hestia_core::stream::{InputEvent, SessionListener, StreamEvent, StreamStats};
+use hestia_core::webtransport_media::MirrorPlayback;
 use hestia_core::{CodecPreference, HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
 use hestia_core::{StatsLayout, TouchMode, VideoRange};
 use hestia_media::{DecodeStats, DecodingSink, VideoCodec, VideoFormat};
@@ -19,6 +20,7 @@ use log::{info, warn};
 use super::launch::{Launch, LaunchAudio, LaunchStatus, Restart, Resume};
 use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
+use super::route::{Routed, StreamRoute};
 use super::{Controller, Shared, shortcut_labels, spawn};
 use crate::controller_mouse::{self, ControllerMouse};
 use crate::gamepad::{MAX_CONTROLLERS, ShortcutState};
@@ -72,6 +74,9 @@ pub(super) struct ActiveStream {
     revealed: Arc<AtomicBool>,
     pub(super) generation: u64,
     out: Output,
+    /// Feeds the stream's decoders as well, so it stops before the session.
+    pub(super) webtransport: Option<MirrorPlayback>,
+    route: Arc<Option<StreamRoute>>,
     host_id: String,
     /// Type printable ASCII from the on-screen keyboard as key taps.
     ascii_as_keys: bool,
@@ -563,6 +568,8 @@ struct Listener {
     in_hardware: AtomicBool,
     /// "1920×1080 H264" etc.
     label: String,
+    /// Only where WebTransport is chosen.
+    route: Arc<Option<StreamRoute>>,
     stats_layout: StatsLayout,
     last: Mutex<Option<Totals>>,
     diagnosis: Mutex<diagnosis::DiagnosisTracker>,
@@ -826,8 +833,29 @@ impl Listener {
         }
     }
 
-    fn stats_line(&self, s: &StatsSample, verdict: &diagnosis::Diagnosis) -> String {
-        let mut line = format_stats(&self.label, self.present.gpu.ten_bit.latest(), s, self.stats_layout);
+    /// Once a second: the totals of the route that plays, and its name for the
+    /// overlay. A new route or reason goes to the report's events.
+    fn watch_route(&self, stats: StreamStats) -> (StreamStats, Option<String>) {
+        let Some(route) = self.route.as_ref() else {
+            return (stats, None);
+        };
+        let (stats, label, changed) = route.tick(stats);
+        if changed {
+            let message = format!("media route: {label}");
+            info!("{message}");
+            report::lock(&self.report).event(message);
+        }
+        (stats, Some(label))
+    }
+
+    fn stats_line(&self, route: Option<String>, s: &StatsSample, verdict: &diagnosis::Diagnosis) -> String {
+        let mut line = format_stats(
+            &self.label,
+            route,
+            self.present.gpu.ten_bit.latest(),
+            s,
+            self.stats_layout,
+        );
         let mut spikes = self.spikes.lock().unwrap_or_else(|p| p.into_inner());
         spikes.record(verdict.bottleneck);
         // The host's frame rate can be the game's own: stated without a warning.
@@ -846,7 +874,13 @@ impl Listener {
     }
 }
 
-fn format_stats(label: &str, ten_bit: Option<TenBitShown>, sample: &StatsSample, layout: StatsLayout) -> String {
+fn format_stats(
+    label: &str,
+    route: Option<String>,
+    ten_bit: Option<TenBitShown>,
+    sample: &StatsSample,
+    layout: StatsLayout,
+) -> String {
     let rates = match sample.direct_release_fps {
         Some(fps) => format!("{:.0} in / {fps:.0} released fps", sample.fps),
         None => format!("{:.0} fps", sample.decoded_fps.unwrap_or(sample.fps)),
@@ -859,6 +893,7 @@ fn format_stats(label: &str, ten_bit: Option<TenBitShown>, sample: &StatsSample,
     };
     let metrics = [
         Some(label.to_owned()),
+        route,
         ten_bit.map(|shown| shown.label().to_owned()),
         Some(rates),
         Some(mbps),
@@ -894,6 +929,7 @@ impl SessionListener for Listener {
                 #[cfg(target_os = "android")]
                 self.watch_display();
                 self.watch_ten_bit();
+                let (stats, route) = self.watch_route(stats);
                 if let Some((sample, verdict)) = self.sample(stats) {
                     // Frames arrive, none decode: say so on the picture even
                     // with statistics hidden (it says "Waiting for video").
@@ -914,7 +950,7 @@ impl SessionListener for Listener {
                         let status = format!("Video arrives but can't be decoded. {}", verdict.summary);
                         self.controller.ui(move |ui| ui.set_stream_status(status));
                     }
-                    let line = self.stats_line(&sample, &verdict);
+                    let line = self.stats_line(route, &sample, &verdict);
                     report::lock(&self.report).sample(sample);
                     self.controller.ui(move |ui| ui.set_stream_stats(line));
                 }
@@ -1073,6 +1109,7 @@ impl Controller {
         session_report: SharedReport,
         launch: Launch,
     ) -> Result<(), String> {
+        let core = self.core().ok_or("Hestia is still starting")?;
         let (decoder, formats) = video.decoder;
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
         let view_only = hestia_core::host_is_this_pc(&config.session_url);
@@ -1174,11 +1211,29 @@ impl Controller {
             )
         };
         let cursor = Arc::new(CursorShared::default());
+        let revealed = Arc::new(AtomicBool::new(false));
+        // The counting playback sink, held silent until the reveal.
+        let launch_audio = LaunchAudio {
+            output: audio_sink,
+            revealed: revealed.clone(),
+        };
+        let Routed {
+            video: video_sink,
+            audio: audio_sink,
+            route,
+            playback: webtransport,
+        } = StreamRoute::start(
+            &core,
+            launched,
+            launch.no_webtransport,
+            Box::new(sink),
+            Box::new(launch_audio),
+        );
+        let route = Arc::new(route);
         // Before direct video asks for the stream's rate, so that a switch to
         // it shows. Dropped with the stream, or here when the start fails.
         #[cfg(target_os = "android")]
         let display = platform::DisplayWatch::start(generation);
-        let revealed = Arc::new(AtomicBool::new(false));
         let listener = Arc::new(Listener {
             controller: self.clone(),
             launch_seq: launch.seq,
@@ -1187,6 +1242,7 @@ impl Controller {
             revealed: revealed.clone(),
             in_hardware: AtomicBool::new(false),
             label: size.clone(),
+            route: route.clone(),
             stats_layout: launched.settings.stats_layout,
             last: Mutex::new(None),
             diagnosis: Mutex::default(),
@@ -1246,13 +1302,8 @@ impl Controller {
             ui.set_stream_status("Waiting for video…".into());
             ui.set_shortcut_labels(shortcut_labels(shortcuts));
         });
-        // The counting playback sink, held silent until the reveal.
-        let launch_audio = LaunchAudio {
-            output: audio_sink,
-            revealed: revealed.clone(),
-        };
         let session = host
-            .connect(config, Box::new(sink), Box::new(launch_audio), listener.clone())
+            .connect(config, video_sink, audio_sink, listener.clone())
             .map_err(|e| {
                 present.close();
                 if direct {
@@ -1263,6 +1314,7 @@ impl Controller {
         let connected = Instant::now();
         if !self.launch_current(launch.seq) {
             present.close();
+            drop(webtransport);
             session.stop();
             if direct {
                 Self::stop_direct_video();
@@ -1270,6 +1322,9 @@ impl Controller {
             return Err("cancelled".into());
         }
         let details = session.details();
+        if let Some(route) = route.as_ref() {
+            let _ = route.format.set(details.video_format);
+        }
         listener.update_hdr(|status| {
             status.ten_bit = Some(details.video_format.ten_bit);
             status.hdr10plus_negotiated = details.hdr10plus;
@@ -1346,6 +1401,7 @@ impl Controller {
         if !self.launch_current(launch.seq) {
             drop(streams);
             present.close();
+            drop(webtransport);
             session.stop();
             platform::set_stream_mode(false, hestia_core::StreamOrientation::default(), 0);
             Self::stop_direct_video();
@@ -1377,6 +1433,8 @@ impl Controller {
                 controller_model: launched.settings.controller_model,
                 swallowed_keys: Mutex::new(HashSet::new()),
             },
+            webtransport,
+            route,
             host_id,
             ascii_as_keys: listener.ascii_as_keys,
             input,
@@ -1414,6 +1472,7 @@ impl Controller {
             previous.present.close();
             spawn("hestia-stream-stop", move || {
                 drop(previous.microphone);
+                drop(previous.webtransport);
                 previous.out.session.stop();
             });
         }
@@ -1657,6 +1716,8 @@ impl Controller {
             let _pending = pending;
             let ActiveStream {
                 out: Output { session, .. },
+                mut webtransport,
+                route,
                 host_id,
                 report: session_report,
                 decode,
@@ -1681,6 +1742,10 @@ impl Controller {
             #[cfg(target_os = "android")]
             let display = display.finish();
             drop(microphone);
+            // First: what the session's end leaves missing is no fallback.
+            if let Some(webtransport) = &mut webtransport {
+                webtransport.stop();
+            }
             let totals = session.stop_with_stats();
             let radio = std::mem::take(&mut *radio.lock().unwrap_or_else(|p| p.into_inner()));
             let radio_at_end = if radio.start.is_empty() {
@@ -1697,6 +1762,9 @@ impl Controller {
             }
             {
                 let mut r = report::lock(&session_report);
+                if let Some(route) = route.as_ref() {
+                    route.report(webtransport.as_ref(), launch.shown_at, &mut r);
+                }
                 if let Some(video) = totals.video {
                     r.video_transport(&video);
                 }
@@ -3098,7 +3166,7 @@ mod tests {
     #[test]
     fn statistics_say_how_ten_bit_video_is_shown() {
         let sample = StatsSample::default();
-        let line = |shown| super::format_stats("1920×1080 Hevc", shown, &sample, StatsLayout::Vertical);
+        let line = |shown| super::format_stats("1920×1080 Hevc", None, shown, &sample, StatsLayout::Vertical);
         assert_eq!(line(None).lines().nth(1), Some("0 fps"));
         for (shown, text) in [
             (TenBitShown::Hdr, "HDR"),

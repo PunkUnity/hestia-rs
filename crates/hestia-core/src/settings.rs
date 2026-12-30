@@ -290,6 +290,28 @@ impl StatsPosition {
     ];
 }
 
+/// What brings video and sound from the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamingProtocol {
+    #[default]
+    GameStream,
+    /// Experimental: WebTransport where the host offers it and the stream
+    /// allows it. GameStream runs next to it and takes over when it fails.
+    WebTransport,
+}
+
+impl StreamingProtocol {
+    pub const ALL: [Self; 2] = [Self::GameStream, Self::WebTransport];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GameStream => "GameStream",
+            Self::WebTransport => "WebTransport (experimental)",
+        }
+    }
+}
+
 /// Which Linux gamepads this device uses, independent of host profiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -382,6 +404,10 @@ pub struct StreamSettings {
     pub microphone: bool,
     /// Device policy that holds across hosts and quality profiles.
     pub media_encryption: MediaEncryptionPolicy,
+    /// Device choice like the encryption. One this version doesn't know, from
+    /// a newer one, is the default and leaves the other settings alone.
+    #[serde(deserialize_with = "known_or_default")]
+    pub streaming_protocol: StreamingProtocol,
     /// Apollo/Hermes: stream from a virtual display matching this client.
     pub virtual_display: bool,
     /// Prefer the Vulkan Video encoder when Hermes uses automatic selection.
@@ -497,6 +523,7 @@ impl Default for StreamSettings {
             play_audio_on_host: false,
             microphone: false,
             media_encryption: MediaEncryptionPolicy::default(),
+            streaming_protocol: StreamingProtocol::default(),
             virtual_display: true,
             prefer_vulkan_video: false,
             scale_factor: 100,
@@ -571,6 +598,7 @@ impl StreamSettings {
         r.field("Settings", "virtual display", self.virtual_display);
         r.field("Settings", "prefer Vulkan Video", self.prefer_vulkan_video);
         r.field("Settings", "launch mode", format!("{:?}", self.launch_mode));
+        r.field("Settings", "streaming protocol", self.streaming_protocol.label());
         r.field("Settings", "touch", self.touch().label());
         r.field("Settings", "orientation", self.orientation.label());
         r.field(
@@ -804,6 +832,36 @@ mod tests {
                 serde_json::from_str::<StreamSettings>(&saved).unwrap().media_encryption,
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn the_streaming_protocol_round_trips_and_an_unknown_one_costs_nothing() {
+        let load = |saved: &str| serde_json::from_str::<StreamSettings>(saved).unwrap();
+        for (saved, expected) in [
+            (r#"{"fps":120}"#, StreamingProtocol::GameStream),
+            (
+                r#"{"fps":120,"streaming_protocol":"gamestream"}"#,
+                StreamingProtocol::GameStream,
+            ),
+            (
+                r#"{"fps":120,"streaming_protocol":"webtransport"}"#,
+                StreamingProtocol::WebTransport,
+            ),
+            // A later version's, and damaged ones.
+            (
+                r#"{"fps":120,"streaming_protocol":"automatic"}"#,
+                StreamingProtocol::GameStream,
+            ),
+            (
+                r#"{"fps":120,"streaming_protocol":null}"#,
+                StreamingProtocol::GameStream,
+            ),
+            (r#"{"fps":120,"streaming_protocol":7}"#, StreamingProtocol::GameStream),
+        ] {
+            let loaded = load(saved);
+            assert_eq!((loaded.streaming_protocol, loaded.fps), (expected, 120), "{saved}");
+            assert_eq!(load(&serde_json::to_string(&loaded).unwrap()), loaded);
         }
     }
 

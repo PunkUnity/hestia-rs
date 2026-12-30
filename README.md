@@ -325,6 +325,13 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   create or edit its profiles. Use **Active profile** on the host page to
   switch between saved profiles and **Host defaults**. Hardware decoding,
   touch and orientation apply across hosts on this device.
+- **Network**: **Streaming protocol** is GameStream unless you choose
+  WebTransport, which is experimental and applies to all hosts. It needs a
+  Hermes with WebTransport turned on. GameStream keeps running next to it and
+  takes over when WebTransport fails, so it uses about twice the data for now.
+  HDR, AV1, PyroWave, surround sound and, on Android, metered networks stay on
+  GameStream. The statistics overlay and the session report say which one plays
+  and why.
 
 ### Controller tester
 

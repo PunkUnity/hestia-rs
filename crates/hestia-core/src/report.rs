@@ -310,6 +310,12 @@ impl StreamReport {
         self.requested_fps = Some(fps);
     }
 
+    /// The transport totals aren't those of the pictures shown: another route
+    /// brought some of them.
+    pub fn leave_out_frame_totals(&mut self) {
+        self.requested_fps = None;
+    }
+
     pub fn decoder_totals(&mut self, decoded: u64, time_us: u64, dropped: u64) {
         self.decoder_totals = Some((decoded, time_us, dropped));
     }

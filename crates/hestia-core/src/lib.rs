@@ -51,7 +51,7 @@ pub use hostaddr::HostAddress;
 pub use presets::Preset;
 pub use settings::{
     AudioLayout, CodecPreference, FramePacing, LaunchMode, StatsLayout, StatsPosition, StreamOrientation,
-    StreamSettings, TouchMode, VideoRange, VideoScale,
+    StreamSettings, StreamingProtocol, TouchMode, VideoRange, VideoScale,
 };
 pub use store::{CodecCheck, DebugOptions, Store};
 
@@ -1816,7 +1816,8 @@ impl HestiaClient {
     /// [`launch_with_video`](Self::launch_with_video) that waits only
     /// `answer_within` for the host to start or resume the app. Below
     /// [`LAUNCH_TIMEOUT`] the caller also asks again itself, so a host busy
-    /// with an earlier launch is an error right away.
+    /// with an earlier launch is an error right away. `select` also says which
+    /// media offer to ask the host for.
     pub fn launch_with_video_within<T>(
         &self,
         id: &str,
@@ -1824,17 +1825,9 @@ impl HestiaClient {
         device: &DeviceInfo,
         wanted: &dyn Fn() -> bool,
         answer_within: Duration,
-        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, MediaMirrorRequest, T)>,
     ) -> Result<(LaunchedSession, T)> {
-        self.launch_within(
-            id,
-            app_id,
-            device,
-            MediaMirrorRequest::Off,
-            wanted,
-            answer_within,
-            select,
-        )
+        self.launch_within(id, app_id, device, wanted, answer_within, select)
     }
 
     /// Opt in to an experimental mirrored media offer for this launch only.
@@ -1903,7 +1896,10 @@ impl HestiaClient {
         wanted: &dyn Fn() -> bool,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
-        self.launch_within(id, app_id, device, media_mirror, wanted, LAUNCH_TIMEOUT, select)
+        self.launch_within(id, app_id, device, wanted, LAUNCH_TIMEOUT, |info| {
+            let (settings, video) = select(info)?;
+            Ok((settings, media_mirror, video))
+        })
     }
 
     fn launch_within<T>(
@@ -1911,10 +1907,9 @@ impl HestiaClient {
         id: &str,
         app_id: u32,
         device: &DeviceInfo,
-        media_mirror: MediaMirrorRequest,
         wanted: &dyn Fn() -> bool,
         answer_within: Duration,
-        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, MediaMirrorRequest, T)>,
     ) -> Result<(LaunchedSession, T)> {
         let record = self.host(id)?;
         if !record.is_paired() {
@@ -1944,7 +1939,7 @@ impl HestiaClient {
             ));
         }
 
-        let (settings, video) = select(&server_info)?;
+        let (settings, media_mirror, video) = select(&server_info)?;
         if settings.codec == CodecPreference::PyroWave {
             if settings.video_range.is_hdr() && !server_info.pyrowave_hdr10 {
                 return Err(CoreError::Invalid(

@@ -650,6 +650,7 @@ impl View for SlintView<'_> {
         w.set_cfg_host_audio(form.host_audio);
         w.set_cfg_microphone(form.microphone);
         w.set_cfg_media_encryption(form.media_encryption);
+        w.set_cfg_streaming_protocol(form.streaming_protocol);
         w.set_cfg_gamescope(form.gamescope);
         w.set_cfg_optimize(form.optimize);
         w.set_cfg_clipboard(form.clipboard);
@@ -699,6 +700,7 @@ impl View for SlintView<'_> {
             host_audio: w.get_cfg_host_audio(),
             microphone: w.get_cfg_microphone(),
             media_encryption: w.get_cfg_media_encryption(),
+            streaming_protocol: w.get_cfg_streaming_protocol(),
             gamescope: w.get_cfg_gamescope(),
             optimize: w.get_cfg_optimize(),
             clipboard: w.get_cfg_clipboard(),

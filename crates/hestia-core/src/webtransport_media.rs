@@ -1,6 +1,6 @@
 //! Opt-in routing for paired WebTransport media and its GameStream fallback.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use crate::nvhttp::launch::WebTransportMediaOffer;
 use crate::report::StreamReport;
 use crate::stream::media_route::{AudioHandoff, OtherRoute, Route, VideoAction, VideoRoute};
 use crate::stream::sink::HdrMetadataSource;
+use crate::stream::thread_priority;
 use crate::stream::video::is_keyframe_bitstream;
 use crate::stream::{
     AudioFormat, AudioSink, EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat,
@@ -74,7 +75,21 @@ pub struct RouteStatus {
     pub playing: Route,
     /// `None` while WebTransport plays or may still take over.
     pub reason: Option<GameStreamReason>,
+    /// GameStream's pictures handed to the decoder.
+    pub gamestream_pictures: u32,
     pub webtransport: WebTransportCounters,
+}
+
+/// Reads the [`RouteStatus`] of a [`MirrorPlayback`] without keeping it alive.
+#[derive(Clone)]
+pub struct RouteMonitor(Weak<Mutex<RoutedVideo>>);
+
+impl RouteMonitor {
+    /// `None` once the stream is gone. Waits while a picture is handed to the
+    /// decoder, so not for drawing code.
+    pub fn status(&self) -> Option<RouteStatus> {
+        self.0.upgrade().map(|video| lock(&video).status())
+    }
 }
 
 type SharedVideo = Arc<Mutex<RoutedVideo>>;
@@ -108,6 +123,25 @@ struct RoutedVideo {
 }
 
 impl RoutedVideo {
+    fn status(&self) -> RouteStatus {
+        RouteStatus {
+            playing: self.playing,
+            reason: match self.playing {
+                Route::WebTransport => None,
+                Route::GameStream if self.mirror_frames != 0 => Some(GameStreamReason::FellBack),
+                Route::GameStream => self.reason,
+            },
+            gamestream_pictures: self.game_frames,
+            webtransport: WebTransportCounters {
+                pictures: self.mirror_frames,
+                bytes: self.mirror_bytes,
+                lost: self.mirror_lost,
+                repaired: self.repaired_fragments,
+                first_picture: self.first_mirror,
+            },
+        }
+    }
+
     fn mirror_ended(&mut self) {
         self.route.mirror_ended();
         if !self.closed {
@@ -377,6 +411,8 @@ impl MirrorPlayback {
         let thread = std::thread::Builder::new()
             .name("hestia-webtransport-media".into())
             .spawn(move || {
+                // It carries both tracks, so it runs like the audio receiver.
+                thread_priority::raise_current("hestia-webtransport-media", thread_priority::Role::Audio);
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -420,22 +456,29 @@ impl MirrorPlayback {
     }
 
     pub fn status(&self) -> RouteStatus {
+        lock(&self.video).status()
+    }
+
+    pub fn monitor(&self) -> RouteMonitor {
+        RouteMonitor(Arc::downgrade(&self.video))
+    }
+
+    /// What the decoders got from each route, a line per track.
+    pub fn sink_inputs(&self) -> Vec<String> {
         let video = lock(&self.video);
-        RouteStatus {
-            playing: video.playing,
-            reason: match video.playing {
-                Route::WebTransport => None,
-                Route::GameStream if video.mirror_frames != 0 => Some(GameStreamReason::FellBack),
-                Route::GameStream => video.reason,
-            },
-            webtransport: WebTransportCounters {
-                pictures: video.mirror_frames,
-                bytes: video.mirror_bytes,
-                lost: video.mirror_lost,
-                repaired: video.repaired_fragments,
-                first_picture: video.first_mirror,
-            },
+        let mut lines = vec![format!(
+            "video sink inputs: {} WebTransport, {} GameStream",
+            video.mirror_frames, video.game_frames
+        )];
+        drop(video);
+        if let Some(audio) = &self.audio {
+            let audio = lock(audio);
+            lines.push(format!(
+                "audio sink inputs: {} WebTransport, {} GameStream",
+                audio.mirror_packets, audio.game_packets
+            ));
         }
+        lines
     }
 
     pub fn record(&self, report: &mut StreamReport, startup: Instant) {
@@ -455,10 +498,6 @@ impl MirrorPlayback {
                 format!("{:.2} ms", first.duration_since(startup).as_secs_f64() * 1000.0),
             );
         }
-        eprintln!(
-            "video sink inputs: {} WebTransport, {} GameStream",
-            video.mirror_frames, video.game_frames
-        );
         let video_handoff = video.game_handoff;
         drop(video);
         if let Some(audio) = &self.audio {
@@ -508,10 +547,6 @@ impl MirrorPlayback {
                     format!("{:.2} ms", lead.as_secs_f64() * 1000.0),
                 );
             }
-            eprintln!(
-                "audio sink inputs: {} WebTransport, {} GameStream",
-                audio.mirror_packets, audio.game_packets
-            );
         }
     }
 

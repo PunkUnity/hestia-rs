@@ -18,7 +18,7 @@ vaapi = ["hestia-media/vaapi"]
 vulkan-video = ["hestia-media/vulkan-video"]
 
 [dependencies]
-hestia-core.workspace = true
+hestia-core = { workspace = true, features = ["webtransport-media"] }
 hestia-media.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -50,6 +50,9 @@ android-activity = { version = "0.6.1", features = ["native-activity"] }
 hestia-crypto.workspace = true
 hestia-stream = { workspace = true, features = ["mock-host"] }
 rustls.workspace = true
+# Its WebTransport side.
+hestia-webtransport = { path = "../hestia-webtransport" }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # What a compositor may answer, for the HDR check's tests.
