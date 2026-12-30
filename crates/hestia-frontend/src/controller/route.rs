@@ -10,13 +10,15 @@ use hestia_core::settings::AudioLayout;
 use hestia_core::stream::media_route::Route;
 use hestia_core::stream::{AudioSink, StreamStats, VideoCodec, VideoFormat, VideoSink};
 use hestia_core::webtransport_media::{GameStreamReason, MirrorPlayback, RouteMonitor, RouteStatus};
-use hestia_core::{CodecPreference, HestiaClient, LaunchedSession, StreamSettings, StreamingProtocol};
+use hestia_core::{HestiaClient, LaunchedSession, StreamSettings, StreamingProtocol};
 use log::info;
 
 const SECTION: &str = "Media route";
 
 /// What a launch asks the host for, and why that is GameStream alone although
-/// WebTransport is chosen. `settings` are those the stream runs with.
+/// WebTransport is chosen. `settings` are those the stream runs with. The video
+/// format isn't known before the host has answered: one that doesn't offer the
+/// chosen codec streams another.
 pub(super) fn request(settings: &StreamSettings, metered: Option<bool>) -> (MediaMirrorRequest, Option<&'static str>) {
     if settings.streaming_protocol != StreamingProtocol::WebTransport {
         return (MediaMirrorRequest::Off, None);
@@ -24,12 +26,6 @@ pub(super) fn request(settings: &StreamSettings, metered: Option<bool>) -> (Medi
     let why = if metered == Some(true) {
         // The host sends the stream on both routes.
         "metered network"
-    } else if settings.video_range.is_hdr() {
-        "no HDR over WebTransport"
-    } else if settings.codec == CodecPreference::Av1 {
-        "no AV1 over WebTransport"
-    } else if settings.codec == CodecPreference::PyroWave {
-        "no PyroWave over WebTransport"
     } else if settings.audio != AudioLayout::Stereo {
         "no surround sound over WebTransport"
     } else {
@@ -47,6 +43,10 @@ fn reason(why: GameStreamReason, format: Option<&VideoFormat>) -> String {
             Some(VideoFormat {
                 codec: VideoCodec::Av1, ..
             }) => "no AV1 over WebTransport".into(),
+            Some(VideoFormat {
+                codec: VideoCodec::PyroWave,
+                ..
+            }) => "no PyroWave over WebTransport".into(),
             Some(VideoFormat { ten_bit: true, .. }) => "no 10-bit video over WebTransport".into(),
             _ => "no WebTransport for this video format".into(),
         },
@@ -234,8 +234,8 @@ impl Counted {
 
 #[cfg(test)]
 mod tests {
-    use hestia_core::VideoRange;
     use hestia_core::webtransport_media::WebTransportCounters;
+    use hestia_core::{CodecPreference, VideoRange};
 
     use super::*;
 
@@ -247,9 +247,6 @@ mod tests {
             streaming_protocol: StreamingProtocol::WebTransport,
             ..off
         };
-        for metered in [None, Some(false)] {
-            assert_eq!(request(&on, metered), (MediaMirrorRequest::Native, None));
-        }
         let with = |change: fn(&mut StreamSettings)| {
             let mut settings = on.clone();
             change(&mut settings);
@@ -258,27 +255,23 @@ mod tests {
         for (settings, metered, why) in [
             (on.clone(), Some(true), "metered network"),
             (
-                with(|s| s.video_range = VideoRange::Hdr),
-                None,
-                "no HDR over WebTransport",
-            ),
-            (
-                with(|s| s.codec = CodecPreference::Av1),
-                None,
-                "no AV1 over WebTransport",
-            ),
-            (
-                with(|s| s.codec = CodecPreference::PyroWave),
-                None,
-                "no PyroWave over WebTransport",
-            ),
-            (
                 with(|s| s.audio = AudioLayout::Surround51),
                 None,
                 "no surround sound over WebTransport",
             ),
         ] {
             assert_eq!(request(&settings, metered), (MediaMirrorRequest::Off, Some(why)));
+        }
+        // The host may stream another format than these.
+        for settings in [
+            on.clone(),
+            with(|s| s.video_range = VideoRange::Hdr),
+            with(|s| s.codec = CodecPreference::Av1),
+            with(|s| s.codec = CodecPreference::PyroWave),
+        ] {
+            for metered in [None, Some(false)] {
+                assert_eq!(request(&settings, metered), (MediaMirrorRequest::Native, None));
+            }
         }
     }
 
@@ -287,6 +280,10 @@ mod tests {
         let format = |codec, ten_bit, yuv444| VideoFormat { codec, ten_bit, yuv444 };
         for (format, why) in [
             (format(VideoCodec::Av1, false, false), "no AV1 over WebTransport"),
+            (
+                format(VideoCodec::PyroWave, false, false),
+                "no PyroWave over WebTransport",
+            ),
             (
                 format(VideoCodec::Hevc, true, false),
                 "no 10-bit video over WebTransport",
