@@ -286,6 +286,7 @@ fn settings_follow_the_decoder_and_platform() {
     row(&ui, "Zero-copy video", false);
     row(&ui, "GPU colour conversion", true);
     row(&ui, "Allow tearing", true);
+    row(&ui, "Follow the game's rhythm (beta)", true);
     row(&ui, "HDR10 game tone mapping", true);
     row(&ui, "HDR10+", false);
     row(&ui, "Gamescope session", true);
@@ -296,6 +297,7 @@ fn settings_follow_the_decoder_and_platform() {
     row(&ui, "Zero-copy video", true);
     row(&ui, "GPU colour conversion", false);
     row(&ui, "Allow tearing", false);
+    row(&ui, "Follow the game's rhythm (beta)", false);
     row(&ui, "Gamescope session", true);
 
     // The model picker must update the property read by the settings form.

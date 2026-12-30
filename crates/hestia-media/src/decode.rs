@@ -42,6 +42,9 @@ pub struct DecodedFrame {
     pub decoded_at: Instant,
     /// See [`EncodedFrame::host_time`].
     pub host_time: Option<u32>,
+    /// Not to be shown before this (see [`crate::host_pacing`]). The presenter
+    /// sets it for every picture.
+    pub show_at: Option<Instant>,
     pub idr_requested_at: Option<Instant>,
     pub loss_detected_at: Option<Instant>,
 }
@@ -57,6 +60,7 @@ impl Default for DecodedFrame {
             received_at: now,
             decoded_at: now,
             host_time: None,
+            show_at: None,
             idr_requested_at: None,
             loss_detected_at: None,
         }

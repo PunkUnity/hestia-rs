@@ -664,6 +664,7 @@ impl View for SlintView<'_> {
         w.set_cfg_gpu_video(form.gpu_video);
         w.set_cfg_direct_video(form.direct_video);
         w.set_cfg_allow_tearing(form.allow_tearing);
+        w.set_cfg_follow_host_rhythm(form.follow_host_rhythm);
         w.set_cfg_system_keys(form.system_keys);
         w.set_cfg_controller_model(form.controller_model);
         w.set_cfg_controller_rumble(form.controller_rumble);
@@ -714,6 +715,7 @@ impl View for SlintView<'_> {
             gpu_video: w.get_cfg_gpu_video(),
             direct_video: w.get_cfg_direct_video(),
             allow_tearing: w.get_cfg_allow_tearing(),
+            follow_host_rhythm: w.get_cfg_follow_host_rhythm(),
             system_keys: w.get_cfg_system_keys(),
             controller_model: w.get_cfg_controller_model(),
             controller_rumble: w.get_cfg_controller_rumble(),

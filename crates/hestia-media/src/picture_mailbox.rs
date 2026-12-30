@@ -23,6 +23,8 @@ const MAX_DOUBLINGS: u32 = 5;
 /// Longer than a refresh: a picture decoded this long after the last draw has
 /// no queue in front of it, and one held to catch up is drawn after this long.
 pub const HOLD_AT_MOST: Duration = Duration::from_millis(40);
+/// Less than what makes motion uneven.
+const ALMOST_DUE: Duration = Duration::from_micros(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PictureKind {
@@ -39,6 +41,8 @@ pub struct PictureUpdate {
     pub superseded: Option<PictureKind>,
     /// The superseded picture was dropped to return to the lowest delay.
     pub caught_up: bool,
+    /// The picture is not to be shown before this. Request a redraw then.
+    pub later: Option<Instant>,
 }
 
 pub enum DisplayUpdate {
@@ -62,6 +66,8 @@ struct Pending {
     /// Pictures drawn in a row without a wait.
     quick_draws: u8,
     last_drawn: Option<Instant>,
+    /// Due pictures passed over for a newer due one, not yet reported.
+    skipped: u64,
     spare: Option<DecodedFrame>,
     scheduled: bool,
 }
@@ -72,6 +78,20 @@ impl Pending {
         self.last_drawn
             .is_some_and(|drawn| frame.decoded_at.saturating_duration_since(drawn) >= HOLD_AT_MOST)
     }
+
+    fn native_due(&self, now: Instant) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|latest| latest.rgba().is_none() && is_due(latest, now))
+    }
+}
+
+/// See [`DecodedFrame::show_at`]. A redraw that comes for something else just
+/// before that may take the picture along.
+fn is_due(frame: &DecodedFrame, now: Instant) -> bool {
+    frame
+        .show_at
+        .is_none_or(|at| at.saturating_duration_since(now) < ALMOST_DUE)
 }
 
 /// One stream's single pending picture, shared by the decoder and display.
@@ -82,6 +102,8 @@ impl Pending {
 /// except a late picture: each picture arrives while the one before it still
 /// has the refresh, and stays one behind. [`Self::catching_up`] drops one
 /// picture then.
+/// A picture with a [`DecodedFrame::show_at`] waits here until then, whatever
+/// the pacing, and so does the one before it.
 #[derive(Default)]
 pub struct PictureMailbox {
     pending: Mutex<Pending>,
@@ -140,7 +162,8 @@ impl PictureMailbox {
             pending.behind_since = None;
             pending.catch_up = false;
         }
-        let catch_up = native && pending.catch_up;
+        let later = frame.show_at.filter(|at| native && *at > Instant::now());
+        let catch_up = native && pending.catch_up && later.is_none();
         // To catch up, a picture that would wait for the next refresh anyway
         // asks for no redraw yet, so that the window is free to draw the one
         // that replaces it at once.
@@ -153,7 +176,7 @@ impl PictureMailbox {
             Some(older) if older.rgba().is_some() => (older, Some(PictureKind::Cpu), None),
             // Keep the undrawn picture for the next redraw; the one kept
             // before it, if still undrawn, is the one superseded.
-            Some(older) if self.keep_earlier && native && !catch_up => {
+            Some(older) if (self.keep_earlier || older.show_at.is_some()) && native && !catch_up => {
                 let dropped = pending.earlier.replace(older);
                 let superseded = dropped.is_some().then_some(PictureKind::Native);
                 if dropped.is_some() {
@@ -178,7 +201,7 @@ impl PictureMailbox {
             pending.catch_ups = pending.catch_ups.saturating_add(1);
             pending.quick_draws = 0;
         }
-        let schedule = !held && !std::mem::replace(&mut pending.scheduled, true);
+        let schedule = !held && later.is_none() && !std::mem::replace(&mut pending.scheduled, true);
         drop(pending);
         frame.discard_native();
         drop(release);
@@ -187,6 +210,7 @@ impl PictureMailbox {
             held,
             superseded,
             caught_up,
+            later,
         })
     }
 
@@ -225,12 +249,27 @@ impl PictureMailbox {
         if self.is_closed() {
             return None;
         }
+        let mut passed_over = None;
         let frame = match pending.earlier.take() {
-            Some(earlier) => earlier,
-            None => pending.latest.take_if(|latest| latest.rgba().is_none())?,
+            // It waited for its time, but the next one's has come as well:
+            // only a pacing that shows every picture still wants it.
+            Some(earlier) if !self.keep_earlier && pending.native_due(now) => {
+                pending.skipped += 1;
+                passed_over = Some(earlier);
+                pending.latest.take()?
+            }
+            Some(earlier) if is_due(&earlier, now) => earlier,
+            Some(earlier) => {
+                pending.earlier = Some(earlier);
+                return None;
+            }
+            None => pending
+                .latest
+                .take_if(|latest| latest.rgba().is_none() && is_due(latest, now))?,
         };
         if let Some(after) = self.catch_up_after {
-            if now.saturating_duration_since(frame.decoded_at) < WAITED {
+            let ready = frame.show_at.map_or(frame.decoded_at, |at| at.max(frame.decoded_at));
+            if now.saturating_duration_since(ready) < WAITED {
                 // Drawn almost at once: the queue is empty or was needed.
                 pending.behind_since = None;
                 pending.catch_up = false;
@@ -250,15 +289,22 @@ impl PictureMailbox {
             }
             pending.last_drawn = Some(now);
         }
+        drop(pending);
+        drop(passed_over);
         Some(frame)
     }
 
     /// Whether a native picture is still waiting to be drawn (after
     /// [`Self::take_native`] took a kept earlier one): the renderer should
-    /// draw again at the next refresh.
+    /// draw again at the next refresh. One that is not due yet doesn't count.
     pub fn native_waiting(&self) -> bool {
         let pending = self.lock();
-        !self.is_closed() && pending.latest.as_ref().is_some_and(|latest| latest.rgba().is_none())
+        !self.is_closed() && pending.native_due(Instant::now())
+    }
+
+    /// Pictures [`Self::take_native`] passed over since the last call.
+    pub fn take_skipped(&self) -> u64 {
+        std::mem::take(&mut self.lock().skipped)
     }
 
     /// Drops pending native frames when the renderer becomes unavailable.
@@ -362,6 +408,51 @@ mod tests {
         mailbox.push(&mut native_frame(7), || true);
         mailbox.discard_native();
         assert!(take(&mailbox).is_none());
+    }
+
+    #[test]
+    fn a_picture_waits_for_its_time() {
+        let start = Instant::now() + Duration::from_secs(60);
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let push = |mailbox: &PictureMailbox, number: u32, show_at: Option<Instant>| {
+            let mut frame = native_frame(number);
+            frame.show_at = show_at;
+            let update = mailbox.push(&mut frame, || true).unwrap();
+            assert_eq!(update.later, show_at, "asks for a redraw then, and not before");
+            assert_eq!(update.schedule, show_at.is_none());
+            assert!(!update.held);
+            update.superseded
+        };
+        let draw = |mailbox: &PictureMailbox, ms: u64| mailbox.take_native(at(ms)).map(|frame| frame.frame_number);
+
+        for mailbox in [
+            PictureMailbox::default(),
+            PictureMailbox::catching_up(),
+            PictureMailbox::keeping_earlier(),
+        ] {
+            push(&mailbox, 1, Some(at(4)));
+            assert!(!mailbox.native_waiting(), "another redraw would only spin");
+            assert_eq!(draw(&mailbox, 3), None);
+            // The next one comes before the first was shown.
+            assert_eq!(push(&mailbox, 2, Some(at(12))), None);
+            assert_eq!(draw(&mailbox, 3), None);
+            assert_eq!(draw(&mailbox, 4), Some(1));
+            assert_eq!(draw(&mailbox, 11), None);
+            assert_eq!(draw(&mailbox, 12), Some(2));
+            assert_eq!((draw(&mailbox, 20), mailbox.take_skipped()), (None, 0));
+        }
+
+        // The window was busy until both were due.
+        let newest = PictureMailbox::default();
+        push(&newest, 1, Some(at(4)));
+        push(&newest, 2, Some(at(12)));
+        assert_eq!(draw(&newest, 13), Some(2));
+        assert_eq!((draw(&newest, 13), newest.take_skipped()), (None, 1));
+        let every = PictureMailbox::keeping_earlier();
+        push(&every, 1, Some(at(4)));
+        push(&every, 2, Some(at(12)));
+        assert_eq!((draw(&every, 13), draw(&every, 13)), (Some(1), Some(2)));
+        assert_eq!(every.take_skipped(), 0);
     }
 
     #[test]

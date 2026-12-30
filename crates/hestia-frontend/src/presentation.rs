@@ -11,15 +11,17 @@
 //! is active.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use hestia_core::FramePacing;
+use hestia_media::host_pacing::{HostPacer, Pacing, PacingStats};
 use hestia_media::native_picture::{GpuOutput, GpuRendererStatus};
 use hestia_media::picture_mailbox::{DisplayUpdate, HOLD_AT_MOST, PictureKind, PictureMailbox, PictureUpdate};
 use hestia_media::rhythm::{GapStats, LastPicture};
 use hestia_media::{DecodedFrame, FramePresenter, LatencyHistogram, RecoveryLatency};
 
+use crate::platform;
 use crate::ui::{UiHandle, View};
 
 /// Pictures drawn by the window's own GPU renderer (Android hardware
@@ -32,6 +34,8 @@ pub struct GpuVideoStats {
     pub superseded: AtomicU64,
     /// Of those, the ones Balanced pacing dropped to catch up.
     pub caught_up: AtomicU64,
+    /// What following the host's rhythm did, when the user turned that on.
+    pub(crate) host_pacing: PacingStats,
     pub ready_to_draw: LatencyHistogram,
     /// Render-thread time to upload a copied (planar) picture's planes and
     /// submit its conversion: work the window's frame waits for.
@@ -243,6 +247,14 @@ impl GlassStats {
         self.discarded.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The latest picture was shown with variable refresh, as far as the
+    /// compositor says.
+    fn refreshes_variably(&self) -> bool {
+        self.presented.load(Ordering::Relaxed) > 0
+            && self.refresh_ns.load(Ordering::Relaxed) == 0
+            && !self.always_fixed_refresh.load(Ordering::Relaxed)
+    }
+
     /// For the report: whether the compositor reported variable refresh.
     #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn variable_refresh_text(&self) -> String {
@@ -428,7 +440,11 @@ impl Presentation {
 
     /// The next native picture, for the renderer to draw now.
     pub fn take_gpu(&self) -> Option<DecodedFrame> {
-        let frame = self.pictures.take_native(Instant::now())?;
+        let frame = self.pictures.take_native(Instant::now());
+        self.gpu
+            .superseded
+            .fetch_add(self.pictures.take_skipped(), Ordering::Relaxed);
+        let frame = frame?;
         self.gpu_available().then_some(frame)
     }
 
@@ -468,6 +484,99 @@ impl GpuWindow {
 pub(crate) struct UiPresenter {
     pub(crate) ui: Arc<dyn UiHandle>,
     pub(crate) presentation: Arc<Presentation>,
+    /// Shows native pictures in the host's rhythm where it can.
+    pub(crate) follower: Option<HostFollower>,
+}
+
+/// The stream's side of [`HostPacer`]: gives pictures their time, and asks for
+/// the redraws when it comes.
+pub(crate) struct HostFollower {
+    pacer: HostPacer,
+    top_rate: u32,
+    pictures: u32,
+    /// To the thread that waits. A UI timer is only good for whole
+    /// milliseconds. The thread ends with this.
+    redraw_at: mpsc::Sender<Instant>,
+}
+
+impl HostFollower {
+    /// The screen can change during a stream; this is how often to look.
+    const LOOK_EVERY: u32 = 120;
+
+    pub(crate) fn start(ui: Arc<dyn UiHandle>, presentation: Arc<Presentation>) -> Option<Self> {
+        let (redraw_at, times) = mpsc::channel::<Instant>();
+        std::thread::Builder::new()
+            .name("hestia-rhythm".into())
+            .spawn(move || {
+                for at in times {
+                    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                    show_next(&ui, &presentation);
+                }
+            })
+            .inspect_err(|e| log::warn!("pictures are shown as they come, not in the host's rhythm: {e}"))
+            .ok()?;
+        Some(Self {
+            pacer: HostPacer::new(Instant::now()),
+            top_rate: 0,
+            pictures: 0,
+            redraw_at,
+        })
+    }
+
+    fn show_at(&mut self, frame: &DecodedFrame, gpu: &GpuVideoStats) -> Option<Instant> {
+        if frame.rgba().is_some() {
+            return None;
+        }
+        if self.pictures.is_multiple_of(Self::LOOK_EVERY) {
+            self.top_rate = platform::native_display()
+                .filter(|_| platform::native_rate_known())
+                .map_or(0, |(_, _, rate)| rate);
+        }
+        self.pictures = self.pictures.wrapping_add(1);
+        let now = Instant::now();
+        let pacing = self
+            .pacer
+            .show(frame.host_time, now, gpu.glass.refreshes_variably(), self.top_rate);
+        gpu.host_pacing.record(pacing, now);
+        match pacing {
+            Pacing::At(at) => Some(at),
+            Pacing::FixedRefresh | Pacing::TooFast | Pacing::NoTime => None,
+        }
+    }
+}
+
+/// Has the UI thread show the next picture: an RGBA one itself, a native one
+/// by asking the window to draw.
+fn show_next(ui: &Arc<dyn UiHandle>, presentation: &Arc<Presentation>) {
+    let presentation = presentation.clone();
+    ui.run(Box::new(move |ui: &dyn View| {
+        let frame = match presentation.pictures.next_for_display(|| presentation.gpu_available()) {
+            Some(DisplayUpdate::Cpu(frame)) => frame,
+            Some(DisplayUpdate::RedrawNative) => {
+                presentation.gpu.redraw_requests.fetch_add(1, Ordering::Relaxed);
+                ui.request_redraw();
+                return;
+            }
+            None => return,
+        };
+        if frame.rgba().is_none() || presentation.pictures.is_closed() {
+            return;
+        }
+        ui.show_video_frame(&frame);
+        presentation.gpu.ten_bit.left_gpu();
+        let delivered_at = Instant::now();
+        presentation.recovery.record(frame.idr_requested_at, delivered_at);
+        presentation
+            .handoff
+            .record(delivered_at.duration_since(frame.decoded_at));
+        presentation
+            .receive_to_ui
+            .record(delivered_at.duration_since(frame.received_at));
+        if presentation.delivered.fetch_add(1, Ordering::Relaxed) == 0 {
+            ui.set_stream_status(String::new());
+        }
+        presentation.pictures.recycle_cpu(frame);
+    }));
 }
 
 impl FramePresenter for UiPresenter {
@@ -487,11 +596,20 @@ impl FramePresenter for UiPresenter {
             frame.discard_native();
             return;
         }
+        // A reused frame still has the time of the picture before.
+        frame.show_at = self
+            .follower
+            .as_mut()
+            .and_then(|follower| follower.show_at(frame, &self.presentation.gpu));
         let Some(update) = self.presentation.enqueue(frame) else {
             return;
         };
-        let presentation = self.presentation.clone();
+        if let (Some(at), Some(follower)) = (update.later, &self.follower) {
+            let _ = follower.redraw_at.send(at);
+            return;
+        }
         if update.held {
+            let presentation = self.presentation.clone();
             // Normally the next picture has replaced it by then.
             self.ui.run_after(
                 HOLD_AT_MOST,
@@ -506,34 +624,7 @@ impl FramePresenter for UiPresenter {
         if !update.schedule {
             return;
         }
-        self.ui.run(Box::new(move |ui: &dyn View| {
-            let frame = match presentation.pictures.next_for_display(|| presentation.gpu_available()) {
-                Some(DisplayUpdate::Cpu(frame)) => frame,
-                Some(DisplayUpdate::RedrawNative) => {
-                    presentation.gpu.redraw_requests.fetch_add(1, Ordering::Relaxed);
-                    ui.request_redraw();
-                    return;
-                }
-                None => return,
-            };
-            if frame.rgba().is_none() || presentation.pictures.is_closed() {
-                return;
-            }
-            ui.show_video_frame(&frame);
-            presentation.gpu.ten_bit.left_gpu();
-            let delivered_at = Instant::now();
-            presentation.recovery.record(frame.idr_requested_at, delivered_at);
-            presentation
-                .handoff
-                .record(delivered_at.duration_since(frame.decoded_at));
-            presentation
-                .receive_to_ui
-                .record(delivered_at.duration_since(frame.received_at));
-            if presentation.delivered.fetch_add(1, Ordering::Relaxed) == 0 {
-                ui.set_stream_status(String::new());
-            }
-            presentation.pictures.recycle_cpu(frame);
-        }));
+        show_next(&self.ui, &self.presentation);
     }
 }
 
@@ -585,6 +676,7 @@ mod tests {
         let mut presenter = UiPresenter {
             ui: ui.clone(),
             presentation: presentation.clone(),
+            follower: None,
         };
         let start = Instant::now();
         for number in 0..200 {
@@ -618,6 +710,80 @@ mod tests {
             }
         }
         panic!("no picture was held");
+    }
+
+    /// Counts the redraws asked for by the thread that waits, and by others.
+    #[derive(Default)]
+    struct Redraws {
+        in_time: AtomicU64,
+        at_once: AtomicU64,
+    }
+
+    impl UiHandle for Redraws {
+        fn run(&self, _: UiTask) {
+            let waited = std::thread::current().name() == Some("hestia-rhythm");
+            let counter = if waited { &self.in_time } else { &self.at_once };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        fn run_after(&self, _: Duration, _: UiTask) {
+            panic!("no picture is held to catch up");
+        }
+    }
+
+    #[test]
+    fn pictures_wait_for_the_hosts_rhythm_only_with_variable_refresh() {
+        for refresh_ns in [0, 6_944_444] {
+            let status = Arc::new(GpuRendererStatus::default());
+            status.ready();
+            let output = Arc::new(GpuOutput::new(status));
+            let presentation = Arc::new(Presentation::new(1, Some(output), false, FramePacing::MinLatency));
+            let ui = Arc::new(Redraws::default());
+            let mut follower = HostFollower::start(ui.clone(), presentation.clone()).unwrap();
+            // As if it had looked at the screen already.
+            (follower.top_rate, follower.pictures) = (144, 1);
+            let mut presenter = UiPresenter {
+                ui: ui.clone(),
+                presentation: presentation.clone(),
+                follower: Some(follower),
+            };
+            let start = Instant::now();
+            presentation
+                .gpu
+                .glass
+                .record_presented(start, start, None, screen(start, 0, None, None, refresh_ns));
+            for number in 0..60u32 {
+                // 100 a second, every other one 3 ms late.
+                let ready = start + Duration::from_millis(u64::from(number * 10 + number % 2 * 3));
+                std::thread::sleep(ready.saturating_duration_since(Instant::now()));
+                let picture = PlanarPicture::copy_from(
+                    &Arc::default(),
+                    (&[0; 4], &[0; 1], &[0; 1]),
+                    (2, 1, 1),
+                    2,
+                    2,
+                    Default::default(),
+                )
+                .unwrap();
+                presenter.present(&mut DecodedFrame {
+                    buffer: FrameBuffer::Native(NativePicture::Planar(picture)),
+                    host_time: Some(number * 900),
+                    ..DecodedFrame::default()
+                });
+                // The window is asleep: whatever is due was taken long ago.
+                presentation.pictures.next_for_display(|| true);
+                presentation.take_gpu();
+            }
+            // Ends the thread once it has done the last one.
+            drop(presenter);
+            std::thread::sleep(Duration::from_millis(50));
+            let in_time = ui.in_time.load(Ordering::Relaxed);
+            let report = presentation.gpu.host_pacing.report().unwrap();
+            if refresh_ns == 0 {
+                assert!(in_time > 5, "{in_time} waited: {report}");
+            } else {
+                assert_eq!((in_time, ui.at_once.load(Ordering::Relaxed)), (0, 60), "{report}");
+            }
+        }
     }
 
     #[test]

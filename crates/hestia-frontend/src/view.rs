@@ -23,6 +23,7 @@ pub fn mode_options(native: Option<(u32, u32, u32)>, s: &StreamSettings) -> (Vec
     if let Some((w, h, hz)) = native {
         sizes.push((w, h));
         rates.push(hz);
+        rates.extend(variable_refresh_rate(hz));
     }
     sizes.push((s.width, s.height));
     rates.push(s.fps);
@@ -31,6 +32,20 @@ pub fn mode_options(native: Option<(u32, u32, u32)>, s: &StreamSettings) -> (Vec
     rates.sort_unstable();
     rates.dedup();
     (sizes, rates)
+}
+
+/// The frame rate for variable refresh on a desktop screen of up to `hz`: a
+/// little slower, so that no picture has to queue for the screen.
+fn variable_refresh_rate(hz: u32) -> Option<u32> {
+    (cfg!(target_os = "linux") && (100..=600).contains(&hz)).then(|| hz - (hz * hz).div_ceil(3_600))
+}
+
+fn frame_rate_label(fps: u32, native: Option<(u32, u32, u32)>) -> String {
+    if native.is_some_and(|(_, _, hz)| variable_refresh_rate(hz) == Some(fps)) {
+        format!("{fps} fps (for variable refresh)")
+    } else {
+        format!("{fps} fps")
+    }
 }
 
 pub fn resolution_label((w, h): (u32, u32), native: Option<(u32, u32, u32)>) -> String {
@@ -216,7 +231,7 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
     let index = |found: Option<usize>| found.unwrap_or(0) as i32;
     SettingsForm {
         resolution_options: sizes.iter().map(|&m| resolution_label(m, native)).collect(),
-        fps_options: rates.iter().map(|f| format!("{f} fps")).collect(),
+        fps_options: rates.iter().map(|&fps| frame_rate_label(fps, native)).collect(),
         preset: index(Preset::ALL.iter().position(|&p| p == s.preset)),
         preset_hint: preset_hint(native),
         video_scale: s.video_scale.index(),
@@ -273,6 +288,7 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
         gpu_video: s.gpu_video,
         direct_video: s.direct_video,
         allow_tearing: s.allow_tearing,
+        follow_host_rhythm: s.follow_host_rhythm,
         system_keys: s.system_keys,
         controller_model: s.controller_model.map_or(0, |model| model as i32),
         controller_rumble: s.controller_rumble,
@@ -397,6 +413,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         gpu_video: form.gpu_video,
         direct_video: form.direct_video,
         allow_tearing: form.allow_tearing,
+        follow_host_rhythm: form.follow_host_rhythm,
         system_keys: form.system_keys,
         controller_model: hestia_core::stream::input::ControllerModel::ALL
             .into_iter()
@@ -461,7 +478,14 @@ mod mode_tests {
                 (3840, 2160)
             ]
         );
-        assert_eq!(rates, vec![30, 60, 90, 120, 144]);
+        assert_eq!(rates, vec![30, 60, 90, 116, 120, 144]);
+        for (hz, fps) in [(60, None), (120, Some(116)), (144, Some(138)), (240, Some(224))] {
+            assert_eq!(variable_refresh_rate(hz), fps);
+        }
+        let label = frame_rate_label(116, Some((2400, 1080, 120)));
+        assert_eq!(label, "116 fps (for variable refresh)");
+        assert_eq!(numbers(&label), vec![116]);
+        assert_eq!(frame_rate_label(120, Some((2400, 1080, 120))), "120 fps");
         assert_eq!(
             resolution_label((2400, 1080), Some((2400, 1080, 120))),
             "2400 × 1080 (native)"
@@ -508,6 +532,7 @@ mod mode_tests {
         s.gpu_video = false;
         s.direct_video = false;
         s.allow_tearing = true;
+        s.follow_host_rhythm = true;
         s.system_keys = false;
         s.frame_pacing = hestia_core::FramePacing::Balanced;
         s.controller_model = Some(hestia_core::stream::input::ControllerModel::DualShock4);

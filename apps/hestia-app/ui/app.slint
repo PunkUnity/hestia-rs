@@ -383,6 +383,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-gpu-video: true;
     in-out property <bool> cfg-direct-video: true;
     in-out property <bool> cfg-allow-tearing: false;
+    in-out property <bool> cfg-follow-host-rhythm: false;
     in-out property <bool> cfg-system-keys: true;
     in-out property <int> cfg-controller-model;
     in-out property <bool> cfg-controller-rumble: true;
@@ -1047,6 +1048,7 @@ export component AppWindow inherits Window {
             gpu-video <=> root.cfg-gpu-video;
             direct-video <=> root.cfg-direct-video;
             allow-tearing <=> root.cfg-allow-tearing;
+            follow-host-rhythm <=> root.cfg-follow-host-rhythm;
             system-keys <=> root.cfg-system-keys;
             controller-model <=> root.cfg-controller-model;
             controller-rumble <=> root.cfg-controller-rumble;

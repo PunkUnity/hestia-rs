@@ -26,7 +26,7 @@ use crate::controller_mouse::{self, ControllerMouse};
 use crate::gamepad::{MAX_CONTROLLERS, ShortcutState};
 use crate::input::{PointerPhase, RawPointer};
 use crate::pad_menu::{self, PadMenu};
-use crate::presentation::{Presentation, TenBitShown, UiPresenter};
+use crate::presentation::{HostFollower, Presentation, TenBitShown, UiPresenter};
 use crate::stream_input::{self, GestureAction, Held, ImeEvent, Picture, StreamInput, VideoRect};
 use crate::ui::{Screen, View};
 use crate::video_backend::StreamVideo;
@@ -1209,6 +1209,9 @@ impl Controller {
             Box::new(UiPresenter {
                 ui: self.handle(),
                 presentation: present.clone(),
+                follower: (cfg!(target_os = "linux") && launched.settings.follow_host_rhythm)
+                    .then(|| HostFollower::start(self.handle(), present.clone()))
+                    .flatten(),
             }),
         );
         sink.set_strict_gpu_only(launched.settings.strict_gpu_only);
@@ -2071,6 +2074,10 @@ impl Controller {
                     "variable refresh (as the compositor reports it)",
                     glass.variable_refresh_text(),
                 );
+                #[cfg(not(target_os = "android"))]
+                if let Some(followed) = gpu.host_pacing.report() {
+                    r.field("GPU video", "shown in the host's rhythm", followed);
+                }
                 #[cfg(not(target_os = "android"))]
                 let (shown, not_shown) = (&glass.rhythm, "no compositor feedback");
                 // Only direct video gets render times from the system.

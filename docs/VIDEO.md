@@ -492,6 +492,33 @@ draws (Direct video on Android has its own schedule, `pacing.rs`):
 
 Pictures converted on the CPU are not paced: the newest one is shown.
 
+### Variable refresh
+
+A screen with variable refresh (VRR, FreeSync, G-Sync) refreshes when a picture
+comes. That removes the wait for the next refresh, but every difference in how
+long pictures travel and decode then shows as uneven motion.
+
+Settings → Decoding → **Follow the game's rhythm (beta)** (desktop, off by
+default) shows each picture the same time after the host captured it
+(`host_pacing.rs`). Hestia learns from the last 240 pictures how long most of
+them need, and lets the early ones wait for that. No picture waits longer than
+4 ms or half the time between two pictures; one that comes later than planned is
+shown at once. This works on top of the frame pacing above and stops by itself,
+picture by picture, when
+
+* the compositor doesn't report variable refresh, or can't tell (gamescope),
+* the pictures come about as fast as the screen's highest rate. Choose the frame
+  rate marked *for variable refresh*, such as 116 fps on a 120 Hz screen,
+* the host sends no usable times.
+
+To use it, turn on variable refresh for the screen: in KDE Plasma under Display
+Configuration → Adaptive sync → Automatic, in Hyprland with `vrr = 2`. Then
+stream in full screen, at that frame rate. The report says *shown in the host's rhythm: X of Y
+pictures* with the reasons for the others, and *as they are shown* under **Frame
+rhythm** says how even it was. A simulation (not a measurement):
+`cargo test -p hestia-media motion_follows -- --nocapture`. This hasn't been
+tried on a real screen with variable refresh yet.
+
 A simulation (not a measurement) in `picture_mailbox.rs` compares the three:
 `cargo test -p hestia-media costs_less_delay -- --nocapture`.
 

@@ -53,6 +53,7 @@ pub mod dump;
 pub mod gpu_video;
 #[cfg(target_os = "linux")]
 mod gst_decoder;
+pub mod host_pacing;
 #[cfg(all(target_os = "linux", feature = "openh264"))]
 mod linux_decoder;
 #[cfg(target_os = "android")]

@@ -1568,6 +1568,7 @@ export component SettingsPage inherits Page {
     in-out property <bool> navigation-sounds;
     in property <bool> theme-save-failed;
     in-out property <bool> allow-tearing;
+    in-out property <bool> follow-host-rhythm;
     in-out property <bool> system-keys;
     in-out property <int> controller-model;
     in-out property <bool> controller-rumble;
@@ -1693,6 +1694,7 @@ export component SettingsPage inherits Page {
     property <int> menu-shortcut-row: 30;
     // Above the rows counted from gamepad-row, below the profiles' (100…).
     property <int> system-keys-row: 90;
+    property <int> rhythm-row: 93;
     property <[string]> media-encryption-names: ["Automatic", "Host requirements only", "Prefer encryption", "Require encryption"];
     property <[string]> protocol-names: ["GameStream", "WebTransport (experimental)"];
     property <string> custom-text;
@@ -1705,7 +1707,7 @@ export component SettingsPage inherits Page {
     // order: Theme (36), loading screen (37, 38), 0…3, Frame pacing (35), 4,
     // Metered bitrate (24), Codec (5), HDR (6), HDR10+ (41), Dolby Vision (42),
     // HDR10 game tone mapping (43), Speakers (15),
-    // 7, Direct video (19), 8, Allow tearing (34), Video through losses (28),
+    // 7, Direct video (19), 8, Allow tearing (34), Follow the game's rhythm (93), Video through losses (28),
     // Strict GPU-only (48), Vulkan Video decoding (49, desktop), 9…14,
     // Vulkan Video (47), Host audio (16), Microphone (29), Media encryption (44), Optimize (17), Streaming protocol (92), 18,
     // saved profiles (100…), keyboard shortcuts (25…27, 30, 90), controller shortcuts, tester, deadzones, model, rumble and source (50…59), Report (20),
@@ -1829,8 +1831,9 @@ export component SettingsPage inherits Page {
         if (from == 7 && dir < 0) { return 15; }
         if (from == 19) { return dir > 0 ? 8 : 7; }
         // The cursor row closes the Decoding group on both platforms.
-        if (from == 34) { return dir > 0 ? 28 : root.valid(8) ? 8 : 7; }
-        if (from == 28) { return dir > 0 ? root.strict-gpu-row : !root.android ? 34 : root.valid(8) ? 8 : 7; }
+        if (from == 34) { return dir > 0 ? root.rhythm-row : root.valid(8) ? 8 : 7; }
+        if (from == root.rhythm-row) { return dir > 0 ? 28 : 34; }
+        if (from == 28) { return dir > 0 ? root.strict-gpu-row : !root.android ? root.rhythm-row : root.valid(8) ? 8 : 7; }
         if (from == root.strict-gpu-row) { return dir > 0 ? (root.android ? root.cursor-row : root.vulkan-decode-row) : 28; }
         if (from == root.vulkan-decode-row) { return dir > 0 ? root.cursor-row : root.strict-gpu-row; }
         if (from == root.cursor-row) { return dir > 0 ? 9 : (root.android ? root.strict-gpu-row : root.vulkan-decode-row); }
@@ -1862,6 +1865,7 @@ export component SettingsPage inherits Page {
         let shortcuts = root.physical-keyboard ? 25 : root.gamepad-row;
         if (from == root.cursor-row) { return forward ? 9 : 0; }
         if (from == root.protocol-row) { return forward ? shortcuts : 16; }
+        if (from == root.rhythm-row) { return forward ? 9 : 0; }
         if (from < 0) { return forward ? first : -3; }
         if (from == 18 || from >= 100) { return forward ? root.theme-row : -3; }
         if (from == root.theme-row || from == root.sounds-row) { return forward ? root.launch-row : first == 18 ? 18 : -3; }
@@ -2391,6 +2395,14 @@ export component SettingsPage inherits Page {
                             want-focus: root.at(34);
                             nav(k) => { return root.move(34, k); }
                             entered => { root.nav = 34; }
+                        }
+                        if !root.android: SwitchRow {
+                            label: "Follow the game's rhythm (beta)";
+                            hint: "For screens with variable refresh (VRR, FreeSync, G-Sync), in full screen. Each picture waits up to 4 ms so that uneven network and decoding times show less. Does nothing while the screen refreshes at a fixed rate";
+                            checked <=> root.follow-host-rhythm;
+                            want-focus: root.at(root.rhythm-row);
+                            nav(k) => { return root.move(root.rhythm-row, k); }
+                            entered => { root.nav = root.rhythm-row; }
                         }
                         SwitchRow {
                             label: "Keep video moving after a loss";

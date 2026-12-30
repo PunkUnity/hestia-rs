@@ -200,6 +200,7 @@ pub struct SettingsForm {
     pub gpu_video: bool,
     pub direct_video: bool,
     pub allow_tearing: bool,
+    pub follow_host_rhythm: bool,
     pub system_keys: bool,
     pub frame_pacing: i32,
     pub controller_model: i32,
