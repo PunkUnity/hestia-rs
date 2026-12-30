@@ -1,7 +1,7 @@
 //! Turns Hermes API answers (free-form JSON, permission sets) into short
 //! text for the tools screen.
 
-use hestia_core::api::{HostDiagnostics, PermissionSet, Preflight, StreamReadiness};
+use hestia_core::api::{HostDiagnostics, HostScreen, PermissionSet, Preflight, StreamReadiness};
 use serde_json::Value;
 
 fn scalar(value: &Value) -> Option<String> {
@@ -243,6 +243,45 @@ pub fn stream_banner(r: &StreamReadiness, video: &str, rtt_ms: Option<u32>) -> S
     parts.join(" · ")
 }
 
+/// What the banner says about the stream: the capture check's text, with the
+/// host's screen next to the mode that was asked for. Only the latter when the
+/// check was not for this stream, and nothing without either.
+pub fn provenance(
+    readiness: Option<&StreamReadiness>,
+    video: &str,
+    screen_note: Option<&str>,
+    rtt_ms: Option<u32>,
+) -> Option<String> {
+    let video = match screen_note {
+        Some(note) => format!("{video} · {note}"),
+        None if readiness.is_none() => return None,
+        None => video.to_owned(),
+    };
+    Some(match readiness {
+        Some(r) => stream_banner(r, &video, rtt_ms),
+        None => video,
+    })
+}
+
+/// The host's screen, when it is not what the stream asked for: another size,
+/// or too slow for the frame rate. A faster one is no loss. The host's reason
+/// is not known here, so this states no more than the fact.
+pub fn host_screen_note(screen: &HostScreen, (width, height, fps): (u32, u32, u32)) -> Option<String> {
+    let known = screen.width > 0 && screen.height > 0;
+    let resized = known && (screen.width, screen.height) != (width, height);
+    // 59.94 and 119.88 Hz can be told as 59 and 119.
+    let slow = screen.refresh_hz > 0 && screen.refresh_hz + 1 < fps;
+    match (resized, slow) {
+        (false, false) => None,
+        (false, true) => Some(format!("host screen {} Hz", screen.refresh_hz)),
+        (true, _) if screen.refresh_hz > 0 => Some(format!(
+            "host screen {}×{} at {} Hz",
+            screen.width, screen.height, screen.refresh_hz
+        )),
+        (true, _) => Some(format!("host screen {}×{}", screen.width, screen.height)),
+    }
+}
+
 /// Whether a Vulkan Video preference was not used: the stream's capture
 /// check passed with another encoder. Hermes falls back to its regular
 /// encoders when Vulkan can't capture this stream, and a host with a fixed
@@ -375,6 +414,55 @@ mod tests {
         assert_eq!(
             stream_banner(&failed, "", None),
             "Hermes capture check failed: no frames"
+        );
+    }
+
+    #[test]
+    fn the_banner_names_the_host_screen_also_without_a_capture_check() {
+        let check = StreamReadiness {
+            ok: true,
+            capture: "Display [DP-1]".into(),
+            ..Default::default()
+        };
+        let (video, note) = ("2560×1440@120 HEVC", Some("host screen 60 Hz"));
+        // A host that does not report its screen: the text as it always was.
+        assert_eq!(
+            provenance(Some(&check), video, None, Some(3)),
+            Some(stream_banner(&check, video, Some(3)))
+        );
+        assert_eq!(
+            provenance(Some(&check), video, note, None).as_deref(),
+            Some("Display [DP-1] · 2560×1440@120 HEVC · host screen 60 Hz")
+        );
+        assert_eq!(
+            provenance(None, video, note, Some(3)).as_deref(),
+            Some("2560×1440@120 HEVC · host screen 60 Hz")
+        );
+        assert_eq!(provenance(None, video, None, Some(3)), None);
+    }
+
+    #[test]
+    fn the_host_screen_is_named_when_it_is_not_what_was_asked_for() {
+        let note = |width, height, refresh_hz, asked| {
+            host_screen_note(
+                &HostScreen {
+                    width,
+                    height,
+                    refresh_hz,
+                },
+                asked,
+            )
+        };
+        let asked = (2560, 1440, 120);
+        for refresh_hz in [120, 119, 144, 0] {
+            assert_eq!(note(2560, 1440, refresh_hz, asked), None, "{refresh_hz} Hz");
+        }
+        assert_eq!(note(0, 0, 0, asked), None);
+        assert_eq!(note(2560, 1440, 60, asked).as_deref(), Some("host screen 60 Hz"));
+        assert_eq!(note(3840, 2160, 0, asked).as_deref(), Some("host screen 3840×2160"));
+        assert_eq!(
+            note(1920, 1080, 144, asked).as_deref(),
+            Some("host screen 1920×1080 at 144 Hz")
         );
     }
 

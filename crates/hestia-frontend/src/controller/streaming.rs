@@ -578,6 +578,10 @@ struct Listener {
     /// How 10-bit pictures were shown a second ago.
     ten_bit_shown: Mutex<Option<TenBitShown>>,
     target_fps: u32,
+    /// The size the stream asked for.
+    asked_size: (u32, u32),
+    /// The host's screen, once Hermes said it is not what was asked for.
+    host_screen: Arc<std::sync::OnceLock<String>>,
     /// PyroWave spends as much on a still picture as on a moving one.
     intra_only: bool,
     spikes: Mutex<SpikeHistory>,
@@ -684,6 +688,8 @@ impl Listener {
         let video = self.video.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let generation = self.generation;
         let prefers_vulkan = self.prefers_vulkan;
+        let asked = (self.asked_size.0, self.asked_size.1, self.target_fps);
+        let host_screen = self.host_screen.clone();
         spawn("hestia-stream-info", move || {
             let Some(core) = c.core() else { return };
             let info = match core.with_api(&host_id, |api| api.stream_info()) {
@@ -691,20 +697,35 @@ impl Listener {
                 Ok(Err(e)) => return log::debug!("Hermes stream info unavailable: {e}"),
                 Err(e) => return log::debug!("Hermes stream info unavailable: {e}"),
             };
+            let readiness = info.readiness.as_ref();
             {
                 let mut r = report::lock(&report);
-                r.field("Hermes stream", "capture check", if info.ok { "ok" } else { "FAILED" });
-                r.field("Hermes stream", "capture", &info.capture);
-                r.field("Hermes stream", "encoder", info.encoder_name());
-                r.field("Hermes stream", "GPU", info.gpu_name());
-                r.field("Hermes stream", "frame seen", info.frame_seen);
-                if !info.failure.is_empty() {
-                    r.field("Hermes stream", "failure", &info.failure);
+                if let Some(check) = readiness {
+                    r.field("Hermes stream", "capture check", if check.ok { "ok" } else { "FAILED" });
+                    r.field("Hermes stream", "capture", &check.capture);
+                    r.field("Hermes stream", "encoder", check.encoder_name());
+                    r.field("Hermes stream", "GPU", check.gpu_name());
+                    r.field("Hermes stream", "frame seen", check.frame_seen);
+                    if !check.failure.is_empty() {
+                        r.field("Hermes stream", "failure", &check.failure);
+                    }
+                }
+                if let Some(screen) = info.screen {
+                    r.field("Hermes stream", "host screen", screen);
                 }
             }
-            let mut text = hostinfo::stream_banner(&info, &video, Some(rtt_ms).filter(|&r| r > 0));
-            if hostinfo::vulkan_preference_unused(&info, prefers_vulkan) {
-                let notice = format!("Vulkan Video not used: the host encodes with {}", info.encoder_name());
+            let screen_note = info
+                .screen
+                .and_then(|screen| hostinfo::host_screen_note(&screen, asked));
+            if let Some(note) = &screen_note {
+                let _ = host_screen.set(note.clone());
+            }
+            let rtt = Some(rtt_ms).filter(|&r| r > 0);
+            let Some(mut text) = hostinfo::provenance(readiness, &video, screen_note.as_deref(), rtt) else {
+                return log::debug!("Hermes has no capture check for this stream");
+            };
+            if let Some(check) = readiness.filter(|check| hostinfo::vulkan_preference_unused(check, prefers_vulkan)) {
+                let notice = format!("Vulkan Video not used: the host encodes with {}", check.encoder_name());
                 report::lock(&report).event(notice.clone());
                 text = format!("{notice} · {text}");
             }
@@ -851,6 +872,7 @@ impl Listener {
     fn stats_line(&self, route: Option<String>, s: &StatsSample, verdict: &diagnosis::Diagnosis) -> String {
         let mut line = format_stats(
             &self.label,
+            self.host_screen.get().map(String::as_str),
             route,
             self.present.gpu.ten_bit.latest(),
             s,
@@ -876,6 +898,7 @@ impl Listener {
 
 fn format_stats(
     label: &str,
+    host_screen: Option<&str>,
     route: Option<String>,
     ten_bit: Option<TenBitShown>,
     sample: &StatsSample,
@@ -893,6 +916,7 @@ fn format_stats(
     };
     let metrics = [
         Some(label.to_owned()),
+        host_screen.map(str::to_owned),
         route,
         ten_bit.map(|shown| shown.label().to_owned()),
         Some(rates),
@@ -1249,6 +1273,8 @@ impl Controller {
             report: session_report.clone(),
             present: present.clone(),
             target_fps: config.fps,
+            asked_size: (config.width, config.height),
+            host_screen: Arc::default(),
             intra_only: launched.settings.codec == hestia_core::CodecPreference::PyroWave,
             ten_bit_shown: Mutex::new(None),
             spikes: Mutex::new(SpikeHistory::default()),
@@ -3166,7 +3192,7 @@ mod tests {
     #[test]
     fn statistics_say_how_ten_bit_video_is_shown() {
         let sample = StatsSample::default();
-        let line = |shown| super::format_stats("1920×1080 Hevc", None, shown, &sample, StatsLayout::Vertical);
+        let line = |shown| super::format_stats("1920×1080 Hevc", None, None, shown, &sample, StatsLayout::Vertical);
         assert_eq!(line(None).lines().nth(1), Some("0 fps"));
         for (shown, text) in [
             (TenBitShown::Hdr, "HDR"),

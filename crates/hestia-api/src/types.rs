@@ -611,10 +611,33 @@ impl StreamReadiness {
     }
 }
 
+/// The host screen the running stream captures, in capture pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct HostScreen {
+    pub width: u32,
+    pub height: u32,
+    /// 0 when the host's capture can't tell.
+    pub refresh_hz: u32,
+}
+
+impl std::fmt::Display for HostScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}×{}", self.width, self.height)?;
+        match self.refresh_hz {
+            0 => write!(f, ", rate unknown"),
+            hz => write!(f, " at {hz} Hz"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct StreamInfoEnvelope {
+pub struct StreamInfo {
+    /// Missing when the last capture check was not for this stream.
     pub readiness: Option<StreamReadiness>,
+    /// Missing on hosts that don't report it.
+    pub screen: Option<HostScreen>,
 }
 
 /// Size cap for `GET /diagnostics/report` (as Hestia desktop).
@@ -624,6 +647,23 @@ pub const MAX_DIAGNOSTIC_REPORT_BYTES: usize = 4 * 1024 * 1024;
 mod diagnostics_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stream_info_of_old_and_new_hosts() {
+        let parse = |v| serde_json::from_value::<StreamInfo>(v).unwrap();
+        let old = parse(json!({"ok": true, "readiness": {"ok": true, "width": 1920, "fps": 60}}));
+        assert!(old.readiness.is_some_and(|r| r.ok) && old.screen.is_none());
+
+        let joined = parse(json!({"ok": true, "readiness": null,
+            "screen": {"width": 1920, "height": 1080, "refresh_hz": 60, "later": 1}}));
+        assert!(joined.readiness.is_none());
+        assert_eq!(joined.screen.unwrap().to_string(), "1920×1080 at 60 Hz");
+
+        let starting = parse(json!({"ok": true, "readiness": null, "screen": null}));
+        assert!(starting.readiness.is_none() && starting.screen.is_none());
+        let evdi = parse(json!({"screen": {"width": 1920, "height": 1080, "refresh_hz": 0}}));
+        assert_eq!(evdi.screen.unwrap().to_string(), "1920×1080, rate unknown");
+    }
 
     #[test]
     fn parses_diagnostics_sections() {
