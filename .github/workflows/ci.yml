@@ -180,6 +180,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Test the nightly publishing script
+        run: scripts/tests/publish-nightly.sh
       - uses: dtolnay/rust-toolchain@stable
       - name: ENet client against the C ENet server
         run: tools/enet-interop/run.sh
@@ -615,7 +617,4 @@ jobs:
               git log --no-merges --format='- %s (%h)' -15
             fi
           } > notes.md
-          gh release delete nightly --yes --cleanup-tag 2>/dev/null || true
-          git push origin :refs/tags/nightly 2>/dev/null || true
-          gh release create nightly dist/* --prerelease --target "$GITHUB_SHA" \
-            --title "Nightly $(date -u +%Y-%m-%d) ($short)" --notes-file notes.md
+          scripts/publish-nightly.sh "Nightly $(date -u +%Y-%m-%d) ($short)" notes.md dist/*
