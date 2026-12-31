@@ -237,7 +237,7 @@ fn not_shown(
         return Some("This window can't show HDR. Streaming in SDR.");
     }
     Some(if colour.as_ref().is_ok_and(|c| c.takes_hdr_video()) {
-        "No screen of this device is in HDR mode. Turn on HDR in its display settings. Streaming in SDR."
+        super::hdr_check::HdrSwitch::here().notice()
     } else {
         "This desktop can't show HDR from apps. KDE Plasma 6 and recent GNOME can, on Wayland. Streaming in SDR."
     })

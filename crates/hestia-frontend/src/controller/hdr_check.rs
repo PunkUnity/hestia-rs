@@ -10,6 +10,8 @@ use crate::presentation::GpuWindow;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::Client;
+#[cfg(target_os = "linux")]
+pub(super) use linux::HdrSwitch;
 
 /// Only Linux asks the device beforehand.
 #[cfg(not(target_os = "linux"))]

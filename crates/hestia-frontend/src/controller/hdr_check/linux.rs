@@ -115,7 +115,7 @@ impl Client {
         if let Some(note) = self.output.note() {
             lines.push(format!("Test override: {note}."));
         }
-        lines.extend(screens(&self.compositor));
+        lines.extend(screens(&self.compositor, HdrSwitch::here()));
         if let Some(window) = &self.window {
             lines.push(match window {
                 Ok(found) => format!("10-bit surface for the window: {found}."),
@@ -344,8 +344,84 @@ fn missing(settings: &StreamSettings, renderer: &GpuOutput, devices: &[Device]) 
     missing
 }
 
+/// Where a desktop has the switch for a screen's HDR mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::controller) enum HdrSwitch {
+    DisplaySettings,
+    /// `cm` of the monitor in its config. Hyprland's own switch to HDR
+    /// (`render.cm_auto_hdr`) waits for an app that shows HDR, which Hestia
+    /// only does on a screen in HDR mode.
+    Hyprland,
+    /// `output <name> hdr on`, in its config or through swaymsg.
+    Sway,
+}
+
+impl HdrSwitch {
+    /// On the desktop Hestia runs on.
+    pub(in crate::controller) fn here() -> Self {
+        if cfg!(test) {
+            // The same on every desktop.
+            return Self::DisplaySettings;
+        }
+        match std::env::var("XDG_CURRENT_DESKTOP") {
+            Ok(desktop) if !desktop.is_empty() => Self::of(&desktop),
+            // Sway started without a login screen doesn't set it.
+            _ if std::env::var_os("SWAYSOCK").is_some() => Self::Sway,
+            _ => Self::DisplaySettings,
+        }
+    }
+
+    /// `desktop`: `XDG_CURRENT_DESKTOP`, names separated by colons.
+    fn of(desktop: &str) -> Self {
+        let is = |name: &str| desktop.split(':').any(|d| d.eq_ignore_ascii_case(name));
+        if is("Hyprland") {
+            Self::Hyprland
+        } else if is("sway") {
+            Self::Sway
+        } else {
+            Self::DisplaySettings
+        }
+    }
+
+    /// For the notice of a launch.
+    pub(in crate::controller) fn notice(self) -> &'static str {
+        match self {
+            Self::DisplaySettings => {
+                "No screen of this device is in HDR mode. Turn on HDR in its display settings. Streaming in SDR."
+            }
+            Self::Hyprland => {
+                "No screen of this device is in HDR mode. In Hyprland's config, set cm to hdr for the monitor. \
+                 Streaming in SDR."
+            }
+            Self::Sway => {
+                "No screen of this device is in HDR mode. In Sway, turn it on with: output <name> hdr on. \
+                 Streaming in SDR."
+            }
+        }
+    }
+
+    /// For the compatibility check.
+    fn how(self) -> &'static str {
+        match self {
+            Self::DisplaySettings => {
+                "To use HDR, turn it on for the screen in the display settings (KDE Plasma 6: System Settings → \
+                 Display → Enable HDR; GNOME: Settings → Displays → HDR). A screen without that switch has no HDR here."
+            }
+            Self::Hyprland => {
+                "To use HDR, set cm to hdr for the monitor in Hyprland's config (hyprland.lua: cm = \"hdr\" in \
+                 hl.monitor; hyprland.conf: cm, hdr at the end of the monitor line). Hyprland's automatic HDR doesn't \
+                 start for Hestia, which waits for a screen in HDR mode."
+            }
+            Self::Sway => {
+                "To use HDR, turn it on for the screen in Sway: output <name> hdr on, in its config or after swaymsg. \
+                 The screen and Sway's renderer must support it."
+            }
+        }
+    }
+}
+
 /// The screens and what the compositor does with HDR video.
-fn screens(compositor: &Result<ColourManagement, String>) -> Vec<String> {
+fn screens(compositor: &Result<ColourManagement, String>, switch: HdrSwitch) -> Vec<String> {
     let colour = match compositor {
         Ok(colour) => colour,
         Err(why) => {
@@ -387,11 +463,7 @@ fn screens(compositor: &Result<ColourManagement, String>) -> Vec<String> {
                 .into(),
         );
     } else if hdr.is_empty() {
-        lines.push(
-            "To use HDR, turn it on for the screen in the display settings (KDE Plasma 6: System Settings → Display → \
-             Enable HDR; GNOME: Settings → Displays → HDR). A screen without that switch has no HDR here."
-                .into(),
-        );
+        lines.push(switch.how().into());
     } else {
         lines.push(match colour.video_peak() {
             Some(peak) => format!("HDR video may get up to {peak} cd/m² bright on the dimmest screen in HDR mode."),
@@ -531,6 +603,23 @@ mod tests {
                 "A stream now: SDR, because this device has no HDR10 now",
             ],
         );
+    }
+
+    #[test]
+    fn the_advice_fits_the_desktop() {
+        for (desktop, switch, part) in [
+            ("", HdrSwitch::DisplaySettings, "display settings"),
+            ("KDE", HdrSwitch::DisplaySettings, "display settings"),
+            ("ubuntu:GNOME", HdrSwitch::DisplaySettings, "display settings"),
+            ("Hyprland", HdrSwitch::Hyprland, "set cm to hdr"),
+            ("sway:wlroots", HdrSwitch::Sway, "output <name> hdr on"),
+        ] {
+            assert_eq!(HdrSwitch::of(desktop), switch, "{desktop}");
+            assert!(switch.notice().contains(part) && switch.notice().ends_with("Streaming in SDR."));
+            assert!(screens(&sdr_desktop(), switch).iter().any(|line| line.contains(part)));
+            let hdr = screens(&hdr_desktop(), switch);
+            assert!(!hdr.iter().any(|line| line.contains(part)), "{hdr:?}");
+        }
     }
 
     #[test]

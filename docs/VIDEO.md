@@ -178,7 +178,8 @@ HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia offers
 * the window's GPU renderer draws 10-bit pictures (16-bit textures);
 * the compositor has colour management (`wp_color_manager_v1`) that takes PQ
   BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
-  Display → Enable HDR; GNOME: Settings → Displays → HDR);
+  Display → Enable HDR; GNOME: Settings → Displays → HDR; for Hyprland and Sway
+  see below);
 * the window can have a 10-bit surface for it, and that surface has not failed
   since Hestia started.
 
@@ -193,6 +194,18 @@ stream makes for the resolution, also when no screen is in HDR mode. For Vulkan
 Video that trial doesn't ask for the size, so only a stream can tell whether it
 works there. The check names what is missing. HDR10+ isn't shown on Linux: there
 it is HDR10.
+
+Hyprland and Sway have no such switch. It is a line in their config:
+
+* Hyprland: `cm = "hdr"` and `bitdepth = 10` in the monitor's `hl.monitor({ … })`
+  in `hyprland.lua`, or `bitdepth, 10, cm, hdr` at the end of its `monitor` line in
+  `hyprland.conf`. Hyprland's automatic HDR (`render.cm_auto_hdr`) doesn't
+  help: it waits for an app that shows HDR, and Hestia waits for a screen in HDR
+  mode.
+* Sway 1.12 and later: `output <name> hdr on`. The screen and Sway's renderer
+  must support it.
+
+HDR in Hestia hasn't been tried on either of them yet.
 
 For testing, the environment variable `HESTIA_HDR_OUTPUT` overrides the
 compositor's part:
