@@ -214,7 +214,8 @@ impl EncodedSource {
         timestamp_us: u64,
         payload: impl AsRef<[u8]> + Send + 'static,
     ) -> Result<(), EnqueueError> {
-        self.try_enqueue(Track::Video, sequence, timestamp_us, payload.as_ref().len(), || payload)
+        let size = payload.as_ref().len();
+        self.try_enqueue(Track::Video, None, sequence, timestamp_us, size, || payload)
     }
 
     /// Transfer ownership of an Opus packet under the same rules as video.
@@ -224,14 +225,17 @@ impl EncodedSource {
         timestamp_us: u64,
         payload: impl AsRef<[u8]> + Send + 'static,
     ) -> Result<(), EnqueueError> {
-        self.try_enqueue(Track::Opus, sequence, timestamp_us, payload.as_ref().len(), || payload)
+        let size = payload.as_ref().len();
+        self.try_enqueue(Track::Opus, None, sequence, timestamp_us, size, || payload)
     }
 
     /// Take ownership only after the queue reserves a slot. A foreign
-    /// producer retains ownership when admission fails.
+    /// producer retains ownership when admission fails. A video producer that
+    /// does not know whether the picture is a keyframe passes `None`.
     pub(crate) fn try_enqueue<P: AsRef<[u8]> + Send + 'static>(
         &self,
         track: Track,
+        keyframe: Option<bool>,
         sequence: u32,
         timestamp_us: u64,
         size: usize,
@@ -253,7 +257,7 @@ impl EncodedSource {
         })?;
         let payload = Box::new(payload());
         let keyframe = match track {
-            Track::Video => h264_keyframe((*payload).as_ref()),
+            Track::Video => keyframe.or_else(|| h264_keyframe((*payload).as_ref())),
             Track::Opus => None,
         };
         if keyframe == Some(true) {

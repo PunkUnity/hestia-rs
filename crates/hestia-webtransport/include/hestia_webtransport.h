@@ -123,6 +123,14 @@ enum {
     HESTIA_WEBTRANSPORT_MEDIA_TICKET_BYTES = 16,
 };
 
+/* Submit each picture as VIDEO_KEYFRAME or VIDEO_DELTA, in any format. A
+ * decoder can start at a keyframe and show every picture after it. After a
+ * loss the QUIC sender drops deltas until the next keyframe. VIDEO is for a
+ * host that does not know. The sender then recognises H.264 keyframes only.
+ * These are macros, so a host can test whether its adapter has them. */
+#define HESTIA_WEBTRANSPORT_VIDEO_KEYFRAME 3
+#define HESTIA_WEBTRANSPORT_VIDEO_DELTA 4
+
 typedef struct {
     uint8_t bytes[HESTIA_WEBTRANSPORT_MEDIA_TICKET_BYTES];
 } hestia_webtransport_media_ticket;

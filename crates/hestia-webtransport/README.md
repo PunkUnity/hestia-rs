@@ -80,6 +80,12 @@ The test covers an occupied port, the authenticated status request, a media
 offer and live origin policy, shutdown, and rebinding the UDP port. It needs
 IPv6 on the test machine.
 
+A host that knows which pictures are keyframes submits each picture as
+`HESTIA_WEBTRANSPORT_VIDEO_KEYFRAME` or `HESTIA_WEBTRANSPORT_VIDEO_DELTA`. After
+a loss, the QUIC sender then drops the pictures that need the lost one until
+the next keyframe. `HESTIA_WEBTRANSPORT_VIDEO` still works, but the sender can
+recognise only H.264 keyframes by itself.
+
 ### Browser status C ABI
 
 `hestia_webtransport_browser_start` takes one short-lived browser TLS leaf,

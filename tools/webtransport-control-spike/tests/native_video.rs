@@ -2,6 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use hestia_webtransport::abi::{VIDEO, VIDEO_DELTA, VIDEO_KEYFRAME};
 use hestia_webtransport::encoded::encoded_channel;
 use hestia_webtransport::media::{VIDEO_DATAGRAM, VideoFrameAssembler};
 use webtransport_control_spike::browser_auth_fixture::{receive, send};
@@ -127,5 +128,37 @@ async fn native_video_reassembles_and_decodes_the_browser_fixture() -> Result<()
         transport.as_secs_f64() * 1000.0,
         decode_time.as_secs_f64() * 1000.0,
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pictures_marked_by_the_host_wait_for_a_keyframe_after_a_loss() -> Result<()> {
+    // The sender cannot tell the pictures of this HEVC stream apart by itself.
+    for (keyframe_kind, delta_kind, expected) in [
+        (VIDEO, VIDEO, &[0, 1, 3, 4, 5, 6][..]),
+        (VIDEO_KEYFRAME, VIDEO_DELTA, &[0, 1, 5, 6]),
+    ] {
+        let (_client, session, sender) = connect_local(move |session| async move {
+            let (input, sender) = encoded_channel();
+            let (key, delta) = ((keyframe_kind, 0x26), (delta_kind, 0x02));
+            // The queue refused picture 2.
+            for (number, (kind, slice)) in [(0, key), (1, delta), (3, delta), (4, delta), (5, key), (6, delta)] {
+                submit_media(&input, kind, number, number.into(), vec![0, 0, 0, 1, slice, 1])?;
+            }
+            drop(input);
+            sender.send(&session).await?;
+            session.closed().await;
+            Ok(())
+        })
+        .await?;
+        let mut numbers = Vec::new();
+        while numbers.last() != Some(&6) {
+            let packet = tokio::time::timeout(Duration::from_secs(2), session.recv_datagram()).await??;
+            numbers.push(u32::from_le_bytes(packet[1..5].try_into()?));
+        }
+        assert_eq!(numbers, expected);
+        session.close(0, "test complete");
+        sender.await??;
+    }
     Ok(())
 }

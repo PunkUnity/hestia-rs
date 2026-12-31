@@ -17,7 +17,6 @@ use crate::browser_auth::{CERTIFICATE_HASH_LEN, PUBLIC_KEY_LEN};
 use crate::browser_listener::{BrowserListener, BrowserOrigin};
 use crate::encoded::{EncodedSource, EnqueueError, MediaSenderStats, Track};
 use crate::gamepad::{GamepadEvent, GamepadInput, GamepadState};
-use crate::media::{OPUS_DATAGRAM, VIDEO_DATAGRAM};
 use crate::native::Listener;
 use crate::offer::{BrowserMediaOffers, MAX_CERTIFICATE_BYTES, MediaOffers};
 use crate::{MEDIA_TICKET_BYTES, MediaTicket};
@@ -32,6 +31,12 @@ const MEDIA_SOURCE_CLOSED: u32 = 6;
 const MEDIA_OWNER_DENIED: u32 = 7;
 const WEBSOCKET_UNAVAILABLE: u32 = 8;
 const MAX_PEM: usize = 1024 * 1024;
+
+// What a host submits. These are not the datagram kinds of the wire format.
+pub const VIDEO: u8 = 1;
+pub const OPUS: u8 = 2;
+pub const VIDEO_KEYFRAME: u8 = 3;
+pub const VIDEO_DELTA: u8 = 4;
 
 pub type Authorize = extern "C" fn(*const u8, usize, *const c_char, usize) -> u8;
 
@@ -777,6 +782,8 @@ impl Drop for ForeignMedia {
 /// Submit a source-relative video or Opus packet to an established source.
 /// Success transfers ownership and schedules exactly one release. An error
 /// leaves ownership with the caller and no release occurs.
+/// `VIDEO` recognises H.264 keyframes only. `VIDEO_KEYFRAME` and `VIDEO_DELTA`
+/// state what the picture is, in any format.
 ///
 /// # Safety
 ///
@@ -794,9 +801,11 @@ pub unsafe extern "C" fn hestia_webtransport_submit_media(
     timestamp_us: u64,
     buffer: *const MediaBuffer,
 ) -> u32 {
-    let track = match kind {
-        VIDEO_DATAGRAM => Track::Video,
-        OPUS_DATAGRAM => Track::Opus,
+    let (track, keyframe) = match kind {
+        VIDEO => (Track::Video, None),
+        VIDEO_KEYFRAME => (Track::Video, Some(true)),
+        VIDEO_DELTA => (Track::Video, Some(false)),
+        OPUS => (Track::Opus, None),
         _ => return INVALID_ARGUMENT,
     };
     if source.is_null() || !source.is_aligned() || buffer.is_null() || !buffer.is_aligned() {
@@ -809,7 +818,7 @@ pub unsafe extern "C" fn hestia_webtransport_submit_media(
     };
     let len = buffer.len;
     let context = buffer.context;
-    match source.try_enqueue(track, sequence, timestamp_us, len, || ForeignMedia {
+    match source.try_enqueue(track, keyframe, sequence, timestamp_us, len, || ForeignMedia {
         data,
         len,
         context,
@@ -864,23 +873,27 @@ mod media_tests {
             (status, descriptor.context)
         };
 
-        let (invalid, invalid_context) = submit(0);
-        assert_eq!(invalid, INVALID_ARGUMENT);
-        assert_eq!(released.load(Ordering::Relaxed), 0);
-        release(invalid_context);
+        for kind in [0, 5] {
+            let (invalid, invalid_context) = submit(kind);
+            assert_eq!(invalid, INVALID_ARGUMENT);
+            release(invalid_context);
+        }
+        assert_eq!(released.load(Ordering::Relaxed), 2);
+        assert_eq!(submit(VIDEO_KEYFRAME).0, OK);
+        assert_eq!(submit(VIDEO_DELTA).0, OK);
         let full_context = loop {
-            let (status, context) = submit(VIDEO_DATAGRAM);
+            let (status, context) = submit(VIDEO);
             if status == MEDIA_QUEUE_FULL {
                 break context;
             }
             assert_eq!(status, OK);
             assert!(allocations.load(Ordering::Relaxed) < 1_000);
         };
-        assert_eq!(released.load(Ordering::Relaxed), 1);
+        assert_eq!(released.load(Ordering::Relaxed), 2);
         release(full_context);
-        assert_eq!(submit(OPUS_DATAGRAM).0, OK);
+        assert_eq!(submit(OPUS).0, OK);
         std::thread::spawn(move || drop(sender)).join().unwrap();
-        let (closed, closed_context) = submit(OPUS_DATAGRAM);
+        let (closed, closed_context) = submit(OPUS);
         assert_eq!(closed, MEDIA_SOURCE_CLOSED);
         assert_eq!(
             released.load(Ordering::Relaxed) + 1,
