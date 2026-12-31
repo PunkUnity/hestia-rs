@@ -44,6 +44,9 @@ const CLIENT_RECEIVE_BUFFER: usize = 8 << 20;
 /// default resends after one second, later than a client waits to attach.
 const INITIAL_RTT: Duration = Duration::from_millis(100);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
+/// What the host enforces. It is shorter because a request can travel faster
+/// than the one before it, and the client repeats an ignored one only later.
+const MIN_KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type PairingCheck = dyn Fn(&[u8], Option<SocketAddr>) -> bool + Send + Sync;
@@ -436,7 +439,7 @@ pub(crate) async fn send_authorized_media(
                 continue;
             }
             let now = Instant::now();
-            if now.duration_since(last_request) < KEYFRAME_REQUEST_INTERVAL
+            if now.duration_since(last_request) < MIN_KEYFRAME_REQUEST_INTERVAL
                 || keyframe_in_flight.answers_request_at(now)
             {
                 continue;
@@ -527,5 +530,39 @@ mod tests {
         let text = path.to_string();
         assert!(text.ends_with("closed: listener stopped"), "{text}");
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_keyframe_request_that_travels_faster_than_the_last_one_counts() {
+        let host = ClientIdentity::generate().unwrap();
+        let client = ClientIdentity::generate().unwrap();
+        let listener = Listener::bind(
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            vec![CertificateDer::from(host.cert_der().to_vec())],
+            PrivateKeyDer::try_from(host.key_der().to_vec()).unwrap(),
+            |_, _| true,
+        )
+        .unwrap();
+        let url = format!("https://{}{CONTROL_PATH}", listener.local_addr().unwrap());
+        let (ticket, source) = listener.media_offers().prepare(client.cert_der()).unwrap();
+        let running = tokio::spawn(listener.run(std::future::pending()));
+        let local = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+        let session = paired_client(local, &client, host.cert_der())
+            .unwrap()
+            .connect(url.parse().unwrap())
+            .await
+            .unwrap();
+        assert!(crate::attach_media_with_video_repair(&session, ticket).await.unwrap());
+        assert!(source.take_keyframe_request());
+
+        // The client waits 250 ms. The first request took 25 ms longer.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for wait in [0, 225] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            crate::request_keyframe(&session).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(source.take_keyframe_request(), "after {wait} ms");
+        }
+        running.abort();
     }
 }

@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hestia_crypto::ClientIdentity;
@@ -96,8 +98,8 @@ fn produce(source: &EncodedSource, scenario: Scenario, epoch: Instant) -> Report
 }
 
 /// Forward one client's packets. Those toward the client share a bottleneck
-/// that drops what its queue cannot hold.
-async fn relay(client_side: UdpSocket, host: SocketAddr, mbps: f64) -> std::io::Result<()> {
+/// that drops what its queue cannot hold. An outage drops all packets.
+async fn relay(client_side: UdpSocket, host: SocketAddr, mbps: f64, outage: Arc<AtomicBool>) -> std::io::Result<()> {
     let host_side = UdpSocket::bind(LOCAL).await?;
     host_side.connect(host).await?;
     let (down, mut down_rx) = mpsc::unbounded_channel::<(Instant, SocketAddr, Vec<u8>)>();
@@ -111,13 +113,16 @@ async fn relay(client_side: UdpSocket, host: SocketAddr, mbps: f64) -> std::io::
                 received = client_side.recv_from(&mut from_client) => {
                     let (size, address) = received?;
                     client = Some(address);
+                    if outage.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let _ = up.send((Instant::now() + ONE_WAY_DELAY, from_client[..size].to_vec()));
                 }
                 received = host_side.recv(&mut from_host) => {
                     let size = received?;
                     let now = Instant::now();
                     let start = free_at.max(now);
-                    let Some(client) = client.filter(|_| start - now <= LINK_QUEUE) else { continue };
+                    let Some(client) = client.filter(|_| start - now <= LINK_QUEUE && !outage.load(Ordering::Relaxed)) else { continue };
                     // The IPv4 and UDP headers use the link too.
                     free_at = start + Duration::from_secs_f64((size + 28) as f64 * 8.0 / (mbps * 1e6));
                     let _ = down.send((free_at + ONE_WAY_DELAY, client, from_host[..size].to_vec()));
@@ -161,6 +166,13 @@ fn on_own_thread<F: Future<Output = ()>>(
 /// Claim a media offer from a host, through a relay if the link has a limit.
 /// Dropping the first value stops the host.
 async fn attach(link_mbps: Option<f64>) -> Result<([Option<oneshot::Sender<()>>; 2], EncodedSource, Session)> {
+    attach_with_outage(link_mbps, Arc::default()).await
+}
+
+async fn attach_with_outage(
+    link_mbps: Option<f64>,
+    outage: Arc<AtomicBool>,
+) -> Result<([Option<oneshot::Sender<()>>; 2], EncodedSource, Session)> {
     let host = ClientIdentity::generate()?;
     let owner = ClientIdentity::generate()?;
     let (certificate, key) = (host.cert_der().to_vec(), host.key_der().to_vec());
@@ -183,7 +195,7 @@ async fn attach(link_mbps: Option<f64>) -> Result<([Option<oneshot::Sender<()>>;
             let socket = UdpSocket::bind(LOCAL).await.unwrap();
             let _ = ready.send(socket.local_addr().unwrap());
             tokio::select! {
-                result = relay(socket, address, mbps) => result.unwrap(),
+                result = relay(socket, address, mbps, outage) => result.unwrap(),
                 _ = stopped => {}
             }
         }));
@@ -302,5 +314,60 @@ async fn pictures_larger_than_the_send_buffer_keep_their_repair_packets() -> Res
         let packet = tokio::time::timeout(Duration::from_secs(2), session.recv_datagram()).await;
         packet.map_err(|_| format!("{received} of {expected} packets arrived"))??;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_outage_costs_few_keyframes_and_ends_with_a_new_one() -> Result<()> {
+    let outage = Arc::new(AtomicBool::new(false));
+    let (_host, source, session) = attach_with_outage(Some(50.0), outage.clone()).await?;
+    let epoch = Instant::now();
+    let (keyframes, mut taken) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for number in 0..270 {
+            let keyframe = source.take_keyframe_request();
+            let size = if keyframe { 60_000 } else { 20_000 };
+            if keyframe {
+                let _ = keyframes.send(epoch.elapsed());
+            }
+            let _ = source.try_video(number, u64::from(number), picture(keyframe, size));
+            std::thread::sleep(PICTURE_INTERVAL);
+        }
+    });
+    // The sender must recover alone, because this receiver requests nothing.
+    let mut first_after = None;
+    let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
+    let receive = async {
+        loop {
+            let packet = session.recv_datagram().await?;
+            assembler.insert_recovering(&packet)?;
+            while let Some(frame) = assembler.take_next_recovering(is_keyframe) {
+                let now = epoch.elapsed();
+                if now > Duration::from_millis(2_100) && first_after.is_none() {
+                    first_after = Some(now);
+                }
+            }
+        }
+    };
+    let timeline = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        outage.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        outage.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        Result::Ok(())
+    };
+    tokio::select! {
+        result = receive => result,
+        result = timeline => result,
+    }?;
+    let mut requests = Vec::new();
+    while let Ok(request) = taken.try_recv() {
+        requests.push(request);
+    }
+    println!("keyframes {requests:?}, first picture after the outage {first_after:?}");
+    let during = |at: &&Duration| (Duration::from_millis(500)..Duration::from_secs(2)).contains(*at);
+    assert!(requests.iter().filter(during).count() <= 2, "{requests:?}");
+    assert!(first_after.is_some(), "{requests:?}");
     Ok(())
 }

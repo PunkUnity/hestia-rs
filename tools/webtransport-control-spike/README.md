@@ -440,7 +440,7 @@ The sender asks its encoder for an IDR when the receiver claims the offer.
 The browser waits for a complete IDR at startup and after a frame gap.
 While media arrives and the browser is waiting for an IDR, it can retry
 once every 500 ms over a reliable WebTransport stream. The host rechecks
-permission and accepts at most one request per 250 ms for the claimed source.
+permission and accepts at most one request per 200 ms for the claimed source.
 The audio receiver starts at the first packet it receives and reorders
 within its usual window. A jump beyond that window starts a new run at the received sequence and
 timestamp. Callers can use that jump to rebase their audio schedule. Decoder

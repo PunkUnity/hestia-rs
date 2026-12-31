@@ -20,8 +20,14 @@ use crate::media::{
 // cannot prevent the producer from handing off an audio packet.
 pub(crate) const ACTIVE_AUTH_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const LIVE_VIDEO_MAX_AGE: Duration = Duration::from_millis(100);
+/// The same limit on the reliable route. TCP takes the data in bursts, so a
+/// picture can wait longer although the link is fast enough.
+const RELIABLE_VIDEO_MAX_AGE: Duration = Duration::from_millis(500);
 const RELIABLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const EXPIRY_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
+/// The same interval when nothing has arrived from the receiver since the last
+/// request. The new keyframe would expire like the last one.
+const SILENT_KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 /// Extra time to hand off each byte of a picture, so a large keyframe can
 /// finish on any link that carries about 3 Mbps of video.
 const VIDEO_TIME_PER_BYTE: Duration = Duration::from_nanos(2_600);
@@ -458,11 +464,21 @@ impl EncodedSender {
 
                 lost = true;
                 self.counters.expired_video_units.fetch_add(1, Ordering::Relaxed);
+                let received = quinn::Connection::stats(session).udp_rx.datagrams;
                 if !keyframe_waiting
-                    && last_keyframe_request.is_none_or(|last| now.duration_since(last) >= EXPIRY_KEYFRAME_INTERVAL)
+                    && last_keyframe_request.is_none_or(|(last, received_then)| {
+                        // On a longer path the answer can still be on its way.
+                        let silent = received == received_then && session.rtt() < EXPIRY_KEYFRAME_INTERVAL;
+                        let interval = if silent {
+                            SILENT_KEYFRAME_INTERVAL
+                        } else {
+                            EXPIRY_KEYFRAME_INTERVAL
+                        };
+                        now.duration_since(last) >= interval
+                    })
                 {
                     self.keyframe_requested.store(true, Ordering::Relaxed);
-                    last_keyframe_request = Some(now);
+                    last_keyframe_request = Some((now, received));
                 }
             }
             crate::Result::Ok(())
@@ -551,13 +567,17 @@ async fn send_reliable_track(
     let mut last_keyframe_request = None;
     let mut next_video_sequence = None;
     let mut needs_keyframe = false;
+    let mut catch_up = Duration::ZERO;
     tokio::time::timeout(RELIABLE_WRITE_TIMEOUT, stream.write_all(&[tag])).await??;
 
     while let Some(packet) = queue.recv().await {
         let started = Instant::now();
         let age = started - packet.queued_at;
+        let payload = packet.payload.as_ref().as_ref();
+        // A large picture and those behind it get more time, as on the QUIC route.
+        let allowance = catch_up.max(VIDEO_TIME_PER_BYTE * payload.len() as u32);
         if matches!(track, Track::Video) {
-            let expired = age >= LIVE_VIDEO_MAX_AGE;
+            let expired = age >= RELIABLE_VIDEO_MAX_AGE + allowance;
             let gap = next_video_sequence.is_some_and(|expected| expected != packet.sequence);
             next_video_sequence = Some(packet.sequence.wrapping_add(1));
             needs_keyframe |= expired || gap;
@@ -583,7 +603,6 @@ async fn send_reliable_track(
         }
 
         // One complete access unit per record. All integers are big-endian.
-        let payload = packet.payload.as_ref().as_ref();
         let size = u32::try_from(payload.len()).map_err(io::Error::other)?;
         let mut header = [0u8; 16];
         header[..4].copy_from_slice(&size.to_be_bytes());
@@ -602,6 +621,12 @@ async fn send_reliable_track(
         })
         .await??;
         counters_track.record_submission(age, started.elapsed());
+        let age = packet.queued_at.elapsed();
+        catch_up = if age > RELIABLE_VIDEO_MAX_AGE {
+            allowance.min(age)
+        } else {
+            Duration::ZERO
+        };
     }
     Ok(())
 }
@@ -659,12 +684,16 @@ mod tests {
         bytes: Vec<u8>,
         writes: Vec<usize>,
         stall_payload: bool,
+        time_per_byte: Duration,
     }
 
     impl ReliableMediaStream for TestStream {
         async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
             if self.stall_payload && self.bytes.len() == 17 {
                 std::future::pending::<()>().await;
+            }
+            if !self.time_per_byte.is_zero() {
+                tokio::time::sleep(self.time_per_byte * bytes.len() as u32).await;
             }
             self.bytes.extend_from_slice(bytes);
             self.writes.push(bytes.len());
@@ -715,7 +744,7 @@ mod tests {
         let (source, mut sender) = encoded_channel();
         source.try_video(0, 0, vec![1, 2, 3]).unwrap();
         let mut queued = sender.video.try_recv().unwrap();
-        queued.queued_at -= LIVE_VIDEO_MAX_AGE;
+        queued.queued_at -= RELIABLE_VIDEO_MAX_AGE + VIDEO_TIME_PER_BYTE * 3;
         source.video.try_send(queued).ok().unwrap();
         let counters = source.counters.clone();
         drop(source);
@@ -726,6 +755,44 @@ mod tests {
         assert_eq!(video.bytes, b"V");
         assert_eq!(sent.video.submitted, 0);
         assert_eq!(counters.expired_video_units.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn reliable_video_keeps_a_packet_that_waited_for_the_tcp_buffer() {
+        let (source, mut sender) = encoded_channel();
+        source.try_video(0, 0, vec![1, 2, 3]).unwrap();
+        let mut queued = sender.video.try_recv().unwrap();
+        queued.queued_at -= Duration::from_millis(300);
+        source.video.try_send(queued).ok().unwrap();
+        drop(source);
+
+        let (mut video, mut opus) = (TestStream::default(), TestStream::default());
+        let sent = sender.send_reliable(&mut video, &mut opus, || true).await.unwrap();
+        assert_eq!(sent.video.submitted, 1);
+    }
+
+    #[tokio::test]
+    async fn pictures_behind_a_large_reliable_keyframe_are_sent() {
+        let (source, sender) = encoded_channel();
+        let producer = async move {
+            let mut keyframes = 0;
+            for sequence in 0..60 {
+                let keyframe = source.take_keyframe_request();
+                keyframes += usize::from(keyframe);
+                let picture = vec![1; if keyframe { 300_000 } else { 1_000 }];
+                source.try_video(sequence, 0, picture).unwrap();
+                tokio::time::sleep(Duration::from_millis(17)).await;
+            }
+            keyframes
+        };
+        // The keyframe takes 660 ms.
+        let mut video = TestStream {
+            time_per_byte: Duration::from_nanos(2_200),
+            ..TestStream::default()
+        };
+        let mut opus = TestStream::default();
+        let (keyframes, sent) = tokio::join!(producer, sender.send_reliable(&mut video, &mut opus, || true));
+        assert_eq!((keyframes, sent.unwrap().video.submitted), (1, 60));
     }
 
     #[tokio::test]
