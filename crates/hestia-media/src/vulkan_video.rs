@@ -266,9 +266,10 @@ impl Device {
             release(hw);
             return Err(format!("{name} gave no queue {family}:0"));
         }
+        // HEVC first, as with VA-API: Auto keeps this order on a tie.
         let codecs = [
-            (DECODE_H264, VideoCodec::H264),
             (DECODE_H265, VideoCodec::Hevc),
+            (DECODE_H264, VideoCodec::H264),
             (DECODE_AV1, VideoCodec::Av1),
         ]
         .into_iter()

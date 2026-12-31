@@ -595,6 +595,23 @@ impl VideoFrame for VaFrame {
     }
 }
 
+/// The codecs a device with these profiles decodes, HEVC first: Auto keeps
+/// this order when they are about as fast, and HEVC looks better than H.264
+/// at the same bitrate. (Android's order is the same.)
+fn eight_bit_codecs(decodes: impl Fn(libva::VAProfile::Type) -> bool) -> Vec<VideoCodec> {
+    let mut codecs = Vec::new();
+    if decodes(libva::VAProfile::VAProfileHEVCMain) {
+        codecs.push(VideoCodec::Hevc);
+    }
+    if decodes(libva::VAProfile::VAProfileH264Main) || decodes(libva::VAProfile::VAProfileH264High) {
+        codecs.push(VideoCodec::H264);
+    }
+    if decodes(libva::VAProfile::VAProfileAV1Profile0) {
+        codecs.push(VideoCodec::Av1);
+    }
+    codecs
+}
+
 /// What one VA-API device decodes.
 struct Capabilities {
     vendor: String,
@@ -619,16 +636,7 @@ impl Capabilities {
                     .query_config_entrypoints(profile)
                     .is_ok_and(|e| e.contains(&libva::VAEntrypoint::VAEntrypointVLD))
         };
-        let mut codecs = Vec::new();
-        if decodes(libva::VAProfile::VAProfileH264Main) || decodes(libva::VAProfile::VAProfileH264High) {
-            codecs.push(VideoCodec::H264);
-        }
-        if decodes(libva::VAProfile::VAProfileHEVCMain) {
-            codecs.push(VideoCodec::Hevc);
-        }
-        if decodes(libva::VAProfile::VAProfileAV1Profile0) {
-            codecs.push(VideoCodec::Av1);
-        }
+        let codecs = eight_bit_codecs(decodes);
         if codecs.is_empty() {
             return Err(format!("{vendor}: no supported hardware profiles"));
         }
@@ -1978,12 +1986,25 @@ mod tests {
             PathBuf::from("/dev/dri/renderD128"),
             Capabilities {
                 vendor: "test".into(),
-                codecs: vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+                codecs: eight_bit_codecs(|_| true),
                 ten_bit,
             },
             Colorimetry::Bt709Limited,
             None,
         )
+    }
+
+    #[test]
+    fn hevc_is_offered_before_h264() {
+        let codecs = |formats: Vec<VideoFormat>| formats.into_iter().map(|f| f.codec).collect::<Vec<_>>();
+        assert_eq!(
+            codecs(decoder(vec![]).formats()),
+            [VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1]
+        );
+        // A device without HEVC keeps H.264 first.
+        let old = eight_bit_codecs(|p| p == libva::VAProfile::VAProfileH264High);
+        assert_eq!(old, [VideoCodec::H264]);
+        assert!(eight_bit_codecs(|_| false).is_empty());
     }
 
     #[test]

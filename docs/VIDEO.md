@@ -123,14 +123,16 @@ or 30 fps) that one takes, and a notice says so.
 ### Codec "Auto"
 
 With **Codec** on Auto and at least two SDR codecs shared with the host, Hestia
-decodes a short bundled clip in each of them and offers the fastest first. That
-runs while the host starts the app, and must end within 3 seconds of the launch
-page. A quick host can be ready earlier, so the stream may wait for it. The
-result is therefore stored (`codec-checks.json` in the data directory) and used
-for the next launches, until one of these changes: the Hestia build, the Android
-build or Linux kernel, the video driver or codec components, the resolution or
-frame rate, the codecs shared with the host, or where the decoded pictures go
-(direct video, GPU, CPU, Strict GPU-only).
+decodes a short bundled clip in each of them and offers the fastest first. When
+they are about as fast (within 1 ms or 20%), HEVC goes before H.264, because it
+looks better at the same bitrate. The measurement runs while the host starts the
+app, and must end within 3 seconds of the launch page. A quick host can be ready
+earlier, so the stream may wait for it. The result is therefore stored
+(`codec-checks.json` in the data directory) and used for the next launches,
+until one of these changes: the Hestia build, the Android build or Linux kernel,
+the video driver or codec components, the resolution or frame rate, the codecs
+shared with the host, or where the decoded pictures go (direct video, GPU, CPU,
+Strict GPU-only).
 
 Nothing is measured or stored when the decoder offers 10 bits for one of these
 codecs. That is so for HDR streams, and on Linux also for SDR streams while the
