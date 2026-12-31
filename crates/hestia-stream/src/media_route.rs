@@ -73,12 +73,8 @@ pub struct GameStart {
 impl GameStart {
     /// GameStream took over from the mirror, which played on `route`.
     pub fn after(route: VideoRoute) -> Self {
-        let offset = match route {
-            VideoRoute::CatchingUp(mirror, _) | VideoRoute::WebTransport(mirror) => mirror.offset,
-            _ => None,
-        };
         Self {
-            offset,
+            offset: route.offset(),
             ..Self::default()
         }
     }
@@ -215,6 +211,15 @@ impl VideoRoute {
             Self::Starting(GameStart::default())
         } else {
             Self::FallbackPending
+        }
+    }
+
+    /// GameStream's number for a picture minus the mirror's, if that is known
+    /// while the mirror plays.
+    pub fn offset(&self) -> Option<u32> {
+        match self {
+            Self::CatchingUp(mirror, _) | Self::WebTransport(mirror) => mirror.offset,
+            _ => None,
         }
     }
 

@@ -78,8 +78,8 @@ pub struct WebTransportCounters {
     pub pictures: u32,
     /// Video datagrams' bytes, also while GameStream played.
     pub bytes: u64,
-    /// Pictures missing since the first complete one: lost, or unusable until
-    /// the next keyframe.
+    /// Pictures that neither route showed: lost, or unusable until the next
+    /// keyframe. Not those lost while GameStream played, which counts its own.
     pub lost: u64,
     /// Lost video fragments that were rebuilt.
     pub repaired: u64,
@@ -94,6 +94,8 @@ pub struct RouteStatus {
     pub playing: Route,
     /// `None` while WebTransport plays or may still take over.
     pub reason: Option<GameStreamReason>,
+    /// WebTransport won't be tried again in this stream.
+    pub gave_up: bool,
     /// GameStream's pictures handed to the decoder.
     pub gamestream_pictures: u32,
     pub webtransport: WebTransportCounters,
@@ -137,9 +139,15 @@ struct RoutedVideo {
     playing: Route,
     /// Why WebTransport hasn't played.
     reason: Option<GameStreamReason>,
+    gave_up: bool,
     mirror_frames: u32,
     mirror_bytes: u64,
     mirror_lost: u64,
+    /// Since WebTransport took over, until GameStream plays again: its number
+    /// for the next picture that isn't shown or counted as lost yet.
+    next_mirror: Option<u32>,
+    /// GameStream's number for a picture minus WebTransport's, if known.
+    offset: Option<u32>,
     first_mirror: Option<Instant>,
     repaired_fragments: u64,
     keyframe_requests: u64,
@@ -165,6 +173,7 @@ impl RoutedVideo {
                 Route::GameStream if self.mirror_frames != 0 => Some(GameStreamReason::FellBack),
                 Route::GameStream => self.reason,
             },
+            gave_up: self.gave_up,
             gamestream_pictures: self.game_frames,
             webtransport: WebTransportCounters {
                 pictures: self.mirror_frames,
@@ -185,13 +194,37 @@ impl RoutedVideo {
         }
     }
 
+    /// No attempt follows.
+    fn give_up(&mut self) {
+        self.mirror_ended();
+        self.gave_up = !self.closed;
+    }
+
+    /// Neither route showed WebTransport's pictures before `next` that are
+    /// still open.
+    fn missing_before(&mut self, next: u32) {
+        if let Some(open) = &mut self.next_mirror {
+            let missing = next.wrapping_sub(*open) as i32;
+            if missing > 0 {
+                self.mirror_lost += missing as u64;
+                *open = next;
+            }
+        }
+    }
+
     fn submit(&mut self, source: Route, mut frame: EncodedFrame) -> SubmitResult {
         if self.closed {
             return SubmitResult::Ok;
         }
         let now = Instant::now();
         let before = self.route;
-        match self.route.select(source, &frame, now) {
+        let action = self.route.select(source, &frame, now);
+        self.offset = self.route.offset().or(self.offset);
+        if let (VideoRoute::Starting(_), VideoRoute::CatchingUp(_, last)) = (before, self.route) {
+            // GameStream is dropped from here on.
+            self.next_mirror = Some(last.wrapping_add(1));
+        }
+        match action {
             VideoAction::Skip => return SubmitResult::Ok,
             VideoAction::RequestKeyframe => return SubmitResult::NeedKeyframe(KeyframeCause::Error),
             VideoAction::Decode => {}
@@ -202,6 +235,16 @@ impl RoutedVideo {
                 self.mirror.played(frame.keyframe, now);
             }
             self.first_mirror.get_or_insert(now);
+            if self.playing == Route::GameStream {
+                self.offset = self.route.offset();
+            }
+            self.missing_before(frame.frame_number);
+            self.next_mirror = Some(frame.frame_number.wrapping_add(1));
+        } else {
+            if let Some(offset) = self.offset {
+                self.missing_before(frame.frame_number.wrapping_sub(offset));
+            }
+            self.next_mirror = None;
         }
         match source {
             Route::WebTransport if self.mirror_frames == 0 => self.start_frames = self.game_frames,
@@ -437,9 +480,12 @@ impl MirrorPlayback {
             leaving: false,
             playing: Route::GameStream,
             reason: None,
+            gave_up: false,
             mirror_frames: 0,
             mirror_bytes: 0,
             mirror_lost: 0,
+            next_mirror: None,
+            offset: None,
             first_mirror: None,
             repaired_fragments: 0,
             keyframe_requests: 0,
@@ -491,13 +537,13 @@ impl MirrorPlayback {
                     }),
                     Err(error) => log::warn!("WebTransport media could not start: {error}"),
                 }
-                lock(&worker_video).mirror_ended();
+                lock(&worker_video).give_up();
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
             Err(error) => {
                 log::warn!("WebTransport media worker could not start: {error}");
-                lock(&video).mirror_ended();
+                lock(&video).give_up();
                 None
             }
         };
@@ -640,26 +686,6 @@ struct PathLog(NetworkPath);
 impl Drop for PathLog {
     fn drop(&mut self) {
         log::info!("WebTransport path at the end: {}", self.0);
-    }
-}
-
-/// The pictures taken from the assembler, to tell how many are missing.
-#[derive(Default)]
-struct Taken {
-    first: Option<u64>,
-    count: u64,
-}
-
-impl Taken {
-    fn add(&mut self, picture: u32) {
-        self.first.get_or_insert(picture.into());
-        self.count += 1;
-    }
-
-    /// Also counts while nothing plays because a keyframe is missing.
-    fn lost(&self, assembler: &VideoFrameAssembler) -> u64 {
-        self.first
-            .map_or(0, |first| assembler.next_picture() - first - self.count)
     }
 }
 
@@ -862,7 +888,6 @@ async fn receive(
     let mut keyframes = KeyframeRequests::after_attach();
     let mut decoder_needs_keyframe = false;
     let mut reported_repairs = 0;
-    let mut taken = Taken::default();
     // Earlier connections of this stream count too.
     let before = lock(video).status().webtransport;
     let (mut bytes, mut requests) = (before.bytes, before.keyframe_requests);
@@ -887,7 +912,8 @@ async fn receive(
         let (closed, game_video, started) = {
             let mut video = lock(video);
             video.mirror_bytes = bytes;
-            video.mirror_lost = before.lost + taken.lost(&assembler);
+            // Also while nothing plays because a keyframe is missing.
+            video.missing_before(assembler.next_picture() as u32);
             video.keyframe_requests = requests;
             (
                 video.closed,
@@ -977,7 +1003,6 @@ async fn receive(
                 }
                 let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, format.codec);
                 while let Some(picture) = assembler.take_next_recovering(keyframe) {
-                    taken.add(picture.number);
                     if let Some(pause) = &mut pause {
                         pause.picture(picture.number, picture.timestamp_us, Instant::now());
                         if yielding == Some(Yielding::NoPicture) {
@@ -1109,9 +1134,12 @@ mod tests {
                 leaving: false,
                 playing: Route::WebTransport,
                 reason: None,
+                gave_up: false,
                 mirror_frames: 1,
                 mirror_bytes: 0,
                 mirror_lost: 0,
+                next_mirror: Some(0),
+                offset: None,
                 first_mirror: None,
                 repaired_fragments: 0,
                 keyframe_requests: 0,
@@ -1129,24 +1157,25 @@ mod tests {
         }
     }
 
+    fn picture_of(frame_number: u32, keyframe: bool, data: &[u8]) -> EncodedFrame {
+        EncodedFrame {
+            frame_number,
+            keyframe,
+            data: data.to_vec().into(),
+            received_at: Instant::now(),
+            idr_requested_at: None,
+            loss_detected_at: None,
+            host_latency: None,
+            host_time: None,
+        }
+    }
+
     /// Ends the mirror as its worker does, then delivers one GameStream
     /// picture and packet. Returns the GameStream counts and the switch gap.
     fn gamestream_after_the_mirror_ends(playback: &MirrorPlayback) -> (u32, u64, Option<Duration>) {
         let audio = playback.audio.as_ref().unwrap();
         lock(&playback.video).mirror_ended();
-        lock(&playback.video).submit(
-            Route::GameStream,
-            EncodedFrame {
-                frame_number: 1,
-                keyframe: true,
-                data: Vec::new().into(),
-                received_at: Instant::now(),
-                idr_requested_at: None,
-                loss_detected_at: None,
-                host_latency: None,
-                host_time: None,
-            },
-        );
+        lock(&playback.video).submit(Route::GameStream, picture_of(1, true, &[]));
         submit_audio(audio, &playback.video, Route::GameStream, &[1]);
         let audio = lock(audio);
         (
@@ -1215,15 +1244,21 @@ mod tests {
     #[test]
     fn pictures_count_as_lost_while_a_keyframe_is_awaited() {
         let mut assembler = VideoFrameAssembler::waiting_for_keyframe();
-        let mut taken = Taken::default();
+        let playback = playback_on_webtransport();
+        let mut video = lock(&playback.video);
+        (video.playing, video.next_mirror) = (Route::GameStream, None);
         let mut arrive = |number: u32, picture: &[u8]| {
             for packet in hestia_webtransport::media::frame_datagrams(number, 0, picture).unwrap() {
                 assembler.insert_recovering(&packet).unwrap();
             }
             while let Some(picture) = assembler.take_next_recovering(|bytes| bytes[0] == 5) {
-                taken.add(picture.number);
+                video.submit(
+                    Route::WebTransport,
+                    picture_of(picture.number, picture.bytes[0] == 5, &picture.bytes),
+                );
             }
-            taken.lost(&assembler)
+            video.missing_before(assembler.next_picture() as u32);
+            video.mirror_lost
         };
         // What was sent before the first keyframe isn't lost.
         assert_eq!(arrive(7, &[1]), 0);
@@ -1236,6 +1271,64 @@ mod tests {
         assert_eq!(arrive(30, &[1]), 16);
         assert_eq!(arrive(31, &[5]), 20);
         assert_eq!(arrive(32, &[1]), 20);
+    }
+
+    #[test]
+    fn only_pictures_that_neither_route_showed_count_as_lost() {
+        let playback = playback_on_webtransport();
+        let mut video = lock(&playback.video);
+        (video.playing, video.next_mirror) = (Route::GameStream, None);
+        video.route = VideoRoute::new(true);
+        // GameStream's number is one higher. It has the first keyframe first.
+        video.submit(Route::GameStream, picture_of(1, true, &[5]));
+        video.submit(Route::WebTransport, picture_of(0, true, &[5]));
+        video.submit(Route::WebTransport, picture_of(1, false, &[1]));
+        assert_eq!((video.playing, video.mirror_lost), (Route::WebTransport, 0));
+        // Two are known to be missing when WebTransport ends, and twelve more
+        // go by before GameStream has a keyframe.
+        video.missing_before(4);
+        assert_eq!(video.mirror_lost, 2);
+        video.mirror_ended();
+        video.submit(Route::GameStream, picture_of(10, false, &[1]));
+        assert_eq!(video.mirror_lost, 2);
+        video.submit(Route::GameStream, picture_of(17, true, &[5]));
+        assert_eq!((video.playing, video.mirror_lost), (Route::GameStream, 14));
+        // GameStream counts its own, and WebTransport's hidden losses are none.
+        video.submit(Route::GameStream, picture_of(20, false, &[1]));
+        video.missing_before(100);
+        assert_eq!(video.mirror_lost, 14);
+    }
+
+    #[test]
+    fn pictures_count_as_lost_when_webtransport_fails_before_its_first_one() {
+        let playback = playback_on_webtransport();
+        let mut video = lock(&playback.video);
+        (video.playing, video.next_mirror) = (Route::GameStream, None);
+        video.route = VideoRoute::new(true);
+        video.submit(Route::GameStream, picture_of(1, true, &[5]));
+        video.submit(Route::GameStream, picture_of(2, false, &[1]));
+        // From here on GameStream's pictures are dropped.
+        video.submit(Route::WebTransport, picture_of(0, true, &[5]));
+        video.submit(Route::GameStream, picture_of(3, false, &[1]));
+        assert_eq!((video.playing, video.mirror_lost), (Route::GameStream, 0));
+        video.mirror_ended();
+        video.submit(Route::GameStream, picture_of(4, false, &[1]));
+        video.submit(Route::GameStream, picture_of(9, true, &[5]));
+        assert_eq!((video.game_frames, video.mirror_lost), (3, 6));
+    }
+
+    #[test]
+    fn webtransport_is_given_up_only_when_no_attempt_follows() {
+        let playback = playback_on_webtransport();
+        lock(&playback.video).mirror_ended();
+        assert!(!playback.status().gave_up);
+        lock(&playback.video).give_up();
+        assert!(playback.status().gave_up);
+        // The end of the stream is no failure.
+        let mut playback = playback_on_webtransport();
+        playback.stop();
+        lock(&playback.video).give_up();
+        assert!(!playback.status().gave_up);
     }
 
     #[test]

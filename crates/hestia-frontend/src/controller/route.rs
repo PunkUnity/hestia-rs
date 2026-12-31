@@ -36,7 +36,9 @@ pub(super) fn request(settings: &StreamSettings, metered: Option<bool>) -> (Medi
     (MediaMirrorRequest::Off, Some(why))
 }
 
-fn reason(why: GameStreamReason, format: Option<&VideoFormat>) -> String {
+/// `gave_up` means that only another connection to the host tries WebTransport again.
+fn reason(why: GameStreamReason, gave_up: bool, format: Option<&VideoFormat>) -> String {
+    let what_helps = if gave_up { ": leave and resume" } else { "" };
     match why {
         GameStreamReason::NotOffered => "the host does not offer WebTransport".into(),
         GameStreamReason::NoAnswer { port } => format!("UDP port {port} did not answer"),
@@ -52,8 +54,9 @@ fn reason(why: GameStreamReason, format: Option<&VideoFormat>) -> String {
             Some(VideoFormat { ten_bit: true, .. }) => "no 10-bit video over WebTransport".into(),
             _ => "no WebTransport for this video format".into(),
         },
-        GameStreamReason::NotReady => "WebTransport did not start".into(),
-        GameStreamReason::FellBack => "WebTransport stopped".into(),
+        GameStreamReason::NotReady => format!("WebTransport did not start{what_helps}"),
+        GameStreamReason::FellBack => format!("WebTransport stopped{what_helps}"),
+        GameStreamReason::TooLossy if gave_up => format!("WebTransport too lossy{what_helps}"),
         GameStreamReason::TooLossy => "WebTransport lost or delayed too much".into(),
     }
 }
@@ -116,7 +119,7 @@ impl StreamRoute {
         let offer = match (kept, &launched.response.webtransport_media) {
             (None, Some(offer)) => offer.clone(),
             (why, _) => {
-                let why = why.map_or_else(|| reason(GameStreamReason::NotOffered, None), str::to_owned);
+                let why = why.map_or_else(|| reason(GameStreamReason::NotOffered, false, None), str::to_owned);
                 return game_stream(video, audio, route(Some(why), None));
             }
         };
@@ -155,8 +158,12 @@ impl StreamRoute {
                 playing: Route::WebTransport,
                 ..
             }) => "WebTransport".into(),
-            Some(RouteStatus { reason: Some(why), .. }) => {
-                format!("GameStream ({})", reason(*why, self.format.get()))
+            Some(RouteStatus {
+                reason: Some(why),
+                gave_up,
+                ..
+            }) => {
+                format!("GameStream ({})", reason(*why, *gave_up, self.format.get()))
             }
             _ => "GameStream (trying WebTransport)".into(),
         }
@@ -200,6 +207,7 @@ impl StreamRoute {
 impl Counted {
     /// Adds what the playing route did since the last time. Both send the same
     /// stream, so what the other one received or lost was not on screen.
+    /// WebTransport's losses are only those that GameStream didn't show either.
     fn count(&mut self, game: StreamStats, now: RouteStatus) -> StreamStats {
         let (game_before, before) = self.before.replace((game, now)).unwrap_or((
             StreamStats::default(),
@@ -212,12 +220,17 @@ impl Counted {
         let since = |field: fn(&StreamStats) -> u64| field(&game).saturating_sub(field(&game_before));
         let (web, web_before) = (now.webtransport, before.webtransport);
         let web_pictures = web.pictures.wrapping_sub(web_before.pictures);
+        let web_lost = web.lost.saturating_sub(web_before.lost);
         let mut shown = self.shown;
+        // Around a change to GameStream both can miss the same pictures.
+        shown.lost_frames += match now.playing {
+            Route::WebTransport => web_lost,
+            Route::GameStream => web_lost.max(since(|s| s.lost_frames)),
+        };
         match now.playing {
             Route::GameStream if web_pictures == 0 => {
                 shown.frames += since(|s| s.frames);
                 shown.bytes += since(|s| s.bytes);
-                shown.lost_frames += since(|s| s.lost_frames);
                 shown.recovered_packets += since(|s| s.recovered_packets);
                 shown.dropped_waiting_idr += since(|s| s.dropped_waiting_idr);
                 shown.idr_requests += since(|s| s.idr_requests);
@@ -228,12 +241,10 @@ impl Counted {
                 shown.frames += u64::from(web_pictures) + u64::from(game_pictures);
                 if playing == Route::WebTransport {
                     shown.bytes += web.bytes.saturating_sub(web_before.bytes);
-                    shown.lost_frames += web.lost.saturating_sub(web_before.lost);
                     shown.recovered_packets += web.repaired.saturating_sub(web_before.repaired);
                     shown.idr_requests += web.keyframe_requests.saturating_sub(web_before.keyframe_requests);
                 } else {
                     shown.bytes += since(|s| s.bytes);
-                    shown.lost_frames += since(|s| s.lost_frames);
                     shown.recovered_packets += since(|s| s.recovered_packets);
                     shown.idr_requests += since(|s| s.idr_requests);
                 }
@@ -326,7 +337,38 @@ mod tests {
                 "no 4:4:4 video over WebTransport",
             ),
         ] {
-            assert_eq!(reason(GameStreamReason::UnsupportedFormat, Some(&format)), why);
+            assert_eq!(reason(GameStreamReason::UnsupportedFormat, true, Some(&format)), why);
+        }
+    }
+
+    #[test]
+    fn the_player_is_told_what_helps_once_webtransport_gave_up() {
+        use GameStreamReason::*;
+        for (why, retrying, gave_up) in [
+            (
+                FellBack,
+                "WebTransport stopped",
+                "WebTransport stopped: leave and resume",
+            ),
+            (
+                TooLossy,
+                "WebTransport lost or delayed too much",
+                "WebTransport too lossy: leave and resume",
+            ),
+            (
+                NotReady,
+                "WebTransport did not start",
+                "WebTransport did not start: leave and resume",
+            ),
+            // Another connection doesn't help here.
+            (
+                NoAnswer { port: 48_010 },
+                "UDP port 48010 did not answer",
+                "UDP port 48010 did not answer",
+            ),
+        ] {
+            assert_eq!(reason(why, false, None), retrying);
+            assert_eq!(reason(why, true, None), gave_up);
         }
     }
 
@@ -345,6 +387,7 @@ mod tests {
             let status = RouteStatus {
                 playing,
                 reason: None,
+                gave_up: false,
                 gamestream_pictures: played,
                 webtransport: WebTransportCounters {
                     pictures: web[0] as u32,
@@ -359,16 +402,22 @@ mod tests {
         };
         use Route::{GameStream, WebTransport};
         assert_eq!(tick(GameStream, [60, 600, 1], 60, [0, 90, 0]), [60, 600, 1]);
-        assert_eq!(tick(GameStream, [120, 1200, 1], 120, [0, 700, 5]), [120, 1200, 1]);
+        assert_eq!(tick(GameStream, [120, 1200, 1], 120, [0, 700, 0]), [120, 1200, 1]);
         // It takes over in the middle of a second.
-        assert_eq!(tick(WebTransport, [180, 1800, 1], 150, [30, 1300, 5]), [180, 1800, 1]);
+        assert_eq!(tick(WebTransport, [180, 1800, 1], 150, [30, 1300, 0]), [180, 1800, 1]);
         // Losses on the copy that isn't shown don't count, and those shown do.
-        assert_eq!(tick(WebTransport, [190, 1900, 51], 150, [88, 1900, 7]), [238, 2400, 3]);
+        assert_eq!(tick(WebTransport, [190, 1900, 51], 150, [88, 1900, 2]), [238, 2400, 3]);
         // GameStream paused or blocked: the pictures still come.
-        assert_eq!(tick(WebTransport, [190, 1900, 51], 150, [148, 2500, 7]), [298, 3000, 3]);
-        // Back on GameStream.
-        assert_eq!(tick(GameStream, [240, 2400, 51], 180, [160, 2600, 7]), [340, 3500, 3]);
-        assert_eq!(tick(GameStream, [300, 3000, 53], 240, [160, 2600, 9]), [400, 4100, 5]);
+        assert_eq!(tick(WebTransport, [190, 1900, 51], 150, [148, 2500, 2]), [298, 3000, 3]);
+        // Back on GameStream after a gap of 15 pictures, 9 of which GameStream lost too.
+        assert_eq!(tick(GameStream, [240, 2400, 60], 180, [160, 2600, 17]), [340, 3500, 18]);
+        assert_eq!(tick(GameStream, [300, 3000, 62], 240, [160, 2600, 17]), [400, 4100, 20]);
+        // A gap that began in the second before.
+        assert_eq!(
+            tick(WebTransport, [300, 3000, 62], 240, [220, 3200, 17]),
+            [460, 4700, 20]
+        );
+        assert_eq!(tick(GameStream, [345, 3450, 62], 285, [220, 3200, 32]), [505, 5150, 35]);
     }
 
     #[test]
@@ -376,6 +425,7 @@ mod tests {
         let status = |playing, gamestream_pictures, pictures, lost, keyframe_requests| RouteStatus {
             playing,
             reason: None,
+            gave_up: false,
             gamestream_pictures,
             webtransport: WebTransportCounters {
                 pictures,

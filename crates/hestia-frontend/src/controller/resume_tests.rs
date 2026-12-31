@@ -966,11 +966,13 @@ fn a_stream_on_webtransport_goes_on_when_that_is_blocked() {
 
     let mirror_blocked = app.host.state().mirror.as_ref().unwrap().blocked.clone();
     mirror_blocked.store(true, Ordering::Relaxed);
-    app.wait_stats("GameStream (WebTransport stopped)");
+    app.wait_stats("GameStream (WebTransport stopped: leave and resume)");
     app.settle();
     let (rate_after, lost_after) = app.rate_and_losses();
     assert!(rate_after > 20, "{rate_after} fps after the fallback");
-    assert!(lost_after >= lost, "the total goes on: {lost_after} after {lost}");
+    // Those that nobody showed before GameStream took over.
+    let gap = lost_after - lost;
+    assert!((1..60).contains(&gap), "the total goes on: {lost_after} after {lost}");
     assert_eq!(app.shown().screen, Screen::Stream);
     assert_eq!(app.host.requests(), ["launch"]);
 
@@ -980,7 +982,7 @@ fn a_stream_on_webtransport_goes_on_when_that_is_blocked() {
     let report = &app.reports()[0];
     for text in [
         "media route: WebTransport",
-        "media route: GameStream (WebTransport stopped)",
+        "media route: GameStream (WebTransport stopped: leave and resume)",
         "WebTransport pictures submitted",
         "at the end",
         "WebTransport video received",

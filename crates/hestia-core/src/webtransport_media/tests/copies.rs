@@ -265,6 +265,18 @@ impl Host {
         assert!(pictures.is_sorted_by(|a, b| a < b), "{pictures:?}");
     }
 
+    /// The pictures missing on screen are those that count as lost, but for up
+    /// to `skipped` ones of GameStream at each return.
+    fn assert_lost(&self, skipped: u32) {
+        let played = lock(&self.recorder.0);
+        let shown = played.pictures.iter().map(|picture| picture.0);
+        let missing = shown.clone().max().unwrap() + 1 - shown.count() as u32;
+        drop(played);
+        let lost = self.mirror.playback.status().webtransport.lost as u32;
+        let range = missing.saturating_sub(skipped)..=missing;
+        assert!(range.contains(&lost), "{missing} missing on screen, {lost} counted");
+    }
+
     fn playing(&self) -> (Route, bool) {
         (
             self.mirror.playback.status().playing,
@@ -345,6 +357,7 @@ async fn gamestream_comes_back_when_webtransport_goes_silent() {
     assert!(sound < Duration::from_millis(300), "{sound:?}");
     println!("{} keyframes", host.keyframes.len() - keyframes);
     host.assert_in_order();
+    host.assert_lost(0);
 }
 
 #[tokio::test]
@@ -364,6 +377,7 @@ async fn webtransport_plays_on_after_a_short_outage() {
         assert!(video < limit && sound < limit, "{outage} ms: {video:?} {sound:?}");
         // GameStream may have filled in for a second.
         assert_eq!(host.playing().0, Route::WebTransport);
+        host.assert_lost(0);
     }
     host.assert_in_order();
 }
@@ -412,6 +426,7 @@ async fn a_link_that_keeps_losing_pictures_is_left() {
     );
     assert_eq!(host.keyframes.len(), keyframes);
     host.assert_in_order();
+    host.assert_lost(0);
 }
 
 #[tokio::test]
@@ -454,6 +469,7 @@ async fn come_back_with_a_new_ticket(game_behind: usize) {
         "{video:?} {sound:?}"
     );
     host.assert_in_order();
+    host.assert_lost(game_behind as u32);
     assert_eq!(host.tickets_seen, 1);
     let played = lock(&host.recorder.0);
     let played: Vec<_> = played
@@ -527,6 +543,8 @@ async fn a_host_that_gives_no_new_ticket_is_asked_only_now_and_then() {
     // The second wait begins when the first answer is overdue.
     assert_eq!(asked, [5, 23]);
     assert_eq!(host.playing(), ON_GAMESTREAM);
+    // One more try follows.
+    assert!(!host.mirror.playback.status().gave_up);
 }
 
 #[tokio::test]
@@ -536,6 +554,7 @@ async fn a_host_that_cannot_pause_is_not_asked_for_a_ticket() {
     host.run(8 * S, WEB_DOWN).await;
     assert_eq!(host.playing(), ON_GAMESTREAM);
     assert_eq!(*lock(&host.tickets_asked), []);
+    assert!(host.mirror.playback.status().gave_up);
 }
 
 #[tokio::test]
@@ -550,5 +569,6 @@ async fn a_short_outage_before_the_first_pause_needs_no_new_ticket() {
         host.until_back().await;
         assert_eq!(host.tickets_seen, 0, "{outage} ms");
         host.assert_in_order();
+        host.assert_lost(0);
     }
 }
